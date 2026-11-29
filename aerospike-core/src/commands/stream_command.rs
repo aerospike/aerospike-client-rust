@@ -29,6 +29,8 @@ use crate::value::bytes_to_particle;
 use aerospike_rt::Mutex;
 use crate::{Key, Record, ResultCode, Value};
 
+const TOP_K_DEFAULT_READ_TIMEOUT_MS: u32 = 10_000;
+
 pub struct StreamCommand {
     node: Arc<Node>,
     /// The owning cluster, surfaced via [`Command::cluster`] so the retry loop
@@ -498,21 +500,13 @@ impl Command for StreamCommand {
     }
 }
 
-const TOP_K_DEFAULT_READ_TIMEOUT_MS: u32 = 10_000;
-
 /// The connection read timeout for a Top-K whose socket and total timeouts are both 0.
 fn top_k_read_timeout(is_top_k: bool, no_timeouts: bool) -> Option<u32> {
     (is_top_k && no_timeouts).then_some(TOP_K_DEFAULT_READ_TIMEOUT_MS)
 }
 
-/// Whether a failed reply ends a Top-K query instead of being retried.
-///
-/// `parse_result` runs only after the request was written, so the node has
-/// received the Top-K and run (or is running) its whole scan. An error that
-/// the command loop would otherwise retry — a socket timeout, a closed or
-/// reset connection, a retryable server code — would re-run that scan on
-/// every node. A plain query or scan resumes from its cursor instead, so it
-/// keeps retrying.
+/// Whether a failed Top-K reply ends the query: the node already ran its scan,
+/// so a retry would run it again. Plain queries and scans keep retrying.
 fn top_k_reply_lost(is_top_k: bool, err: &Error) -> bool {
     is_top_k && crate::commands::should_retry(err)
 }

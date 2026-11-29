@@ -115,6 +115,36 @@ impl Drop for CloseSinkOnExit {
     }
 }
 
+/// What a query round does with one node's failed command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeFailure {
+    /// Run the node's partitions again in the next round.
+    Retry,
+    /// The result stream was ended early: report it; the round isn't complete.
+    Terminated,
+    /// A failure a retry wouldn't fix: report it.
+    Fatal,
+    /// A Top-K that can't go on: report the error, no rows, no next round.
+    TopKStopped,
+}
+
+impl NodeFailure {
+    /// `reply_lost`: the node's Top-K reply failed after the request was sent.
+    fn classify(is_top_k: bool, reply_lost: bool, err: &Error) -> Self {
+        if reply_lost {
+            return Self::TopKStopped;
+        }
+        match err.kind() {
+            // Failed before sending, or a plain query/scan reply failed: retry.
+            ErrorKind::Timeout | ErrorKind::Io(_) | ErrorKind::Connection => Self::Retry,
+            ErrorKind::StreamTerminated => Self::Terminated,
+            // A server rejection (212, 22, ...): other nodes' rows would be partial.
+            _ if is_top_k => Self::TopKStopped,
+            _ => Self::Fatal,
+        }
+    }
+}
+
 impl Client {
     /// Initializes Aerospike client with suitable hosts to seed the cluster map. The client policy
     /// is used to set defaults and size internal data structures. For each host connection that
@@ -2415,7 +2445,7 @@ impl Client {
                             // must not be treated as cleanly complete — the
                             // cursor's `done` flag is a promise that a resume
                             // has nothing left to fetch.
-                            NodeFailure::Faulted => {
+                            NodeFailure::Terminated => {
                                 faulted = true;
                                 tracker.partition_error();
                                 err_sink.err(e).await;
@@ -2424,9 +2454,7 @@ impl Client {
                                 tracker.partition_error();
                                 err_sink.err(e).await;
                             }
-                            // The app gets this node's error and nothing
-                            // else: one error per query, and no rows from
-                            // the nodes that did answer.
+                            // One error to the app, no rows from other nodes.
                             NodeFailure::TopKStopped => {
                                 tracker.partition_error();
                                 if !top_k_stopped {
@@ -2442,8 +2470,7 @@ impl Client {
                 }
             };
 
-            // The error is already with the app; a partial Top-K must not
-            // follow it, and the query must not run again.
+            // A stopped Top-K sends no partial rows and runs no next round.
             if top_k_stopped {
                 return;
             }
@@ -3905,43 +3932,6 @@ impl Client {
     }
 }
 
-/// What a query round does with one node's failed command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NodeFailure {
-    /// Run the node's partitions again in the next round.
-    Retry,
-    /// The stream was cancelled or aborted: report it, and don't call the
-    /// round complete.
-    Faulted,
-    /// A failure a retry wouldn't fix: report it.
-    Fatal,
-    /// A Top-K query that can't go on: report the error, deliver no rows
-    /// and run no further round.
-    TopKStopped,
-}
-
-impl NodeFailure {
-    /// `reply_lost` is the node's [`NodePartitions::top_k_reply_lost`]: its
-    /// Top-K reply failed after the request was sent.
-    fn classify(is_top_k: bool, reply_lost: bool, err: &Error) -> Self {
-        if reply_lost {
-            return Self::TopKStopped;
-        }
-        match err.kind() {
-            // Failures before the request reached the node (no node for a
-            // partition, the error-rate breaker, no connection, a failed
-            // write) and, for a plain query or scan, failures reading the
-            // reply. Socket I/O errors surface as `Connection`.
-            ErrorKind::Timeout | ErrorKind::Io(_) | ErrorKind::Connection => Self::Retry,
-            ErrorKind::StreamTerminated => Self::Faulted,
-            // A server rejection (212, 22, ...) on one node: the other
-            // nodes' rows would be a partial Top-K.
-            _ if is_top_k => Self::TopKStopped,
-            _ => Self::Fatal,
-        }
-    }
-}
-
 #[cfg(test)]
 mod top_k_execution_tests {
     //! Tests for the Top-K query's client-side checks and result delivery.
@@ -4052,9 +4042,7 @@ mod top_k_execution_tests {
 
     #[test]
     fn a_top_k_that_failed_before_sending_is_retried() {
-        // No node for a partition, the error-rate breaker, no connection,
-        // a failed write: SingleCommand wraps each as Timeout and the flag
-        // stays unset.
+        // Pre-send failures are wrapped as Timeout and leave the flag unset.
         for cause in [
             Error::connection("connect refused"),
             Error::client_error("max error rate"),
@@ -4092,7 +4080,7 @@ mod top_k_execution_tests {
         );
         assert_eq!(
             NodeFailure::classify(false, false, &Error::stream_terminated(None)),
-            NodeFailure::Faulted
+            NodeFailure::Terminated
         );
     }
 
