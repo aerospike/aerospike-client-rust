@@ -17,7 +17,7 @@
 //!
 //! Query vectors use the complete little-endian VECTOR wire value.
 //! Incomparable vector operands evaluate as unknown. For an expression read,
-//! use [`ExpReadFlags::EvalNoFail`](crate::operations::exp::ExpReadFlags::EvalNoFail)
+//! use [`ExpReadFlags::EVAL_NO_FAIL`](crate::operations::exp::ExpReadFlags::EVAL_NO_FAIL)
 //! to receive that as an absent result instead of `OpNotApplicable`.
 
 use crate::expressions::{ExpOp, Expression};
