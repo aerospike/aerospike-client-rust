@@ -459,7 +459,9 @@ impl Builder {
     /// Resolver addresses, each an IP address with an optional port
     /// (`ip[:port]`, an IPv6 address in brackets when a port is given:
     /// `[2001:db8::1]:53`), tried in order. Default: the system resolvers,
-    /// read once by [`build`](Self::build).
+    /// read once by [`build`](Self::build): the `nameserver` entries of
+    /// `/etc/resolv.conf`, or on Windows the DNS servers of the network
+    /// adapters that are up.
     #[must_use]
     pub fn servers<I, S>(mut self, servers: I) -> Self
     where
@@ -581,7 +583,8 @@ fn parse_server(server: &str) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-/// The `nameserver` entries of `/etc/resolv.conf`.
+/// The system DNS servers: the `nameserver` entries of `/etc/resolv.conf`.
+#[cfg(not(windows))]
 fn system_resolvers() -> Result<Vec<SocketAddr>> {
     let text = std::fs::read_to_string("/etc/resolv.conf").map_err(|e| {
         Error::client_error(format!(
@@ -600,11 +603,56 @@ fn system_resolvers() -> Result<Vec<SocketAddr>> {
         .map(|ip| SocketAddr::new(ip, DNS_PORT))
         .collect();
     if resolvers.is_empty() {
-        return Err(Error::client_error(
-            "DNS seed provider: no system DNS server found. Set servers",
-        ));
+        return Err(no_system_resolver());
     }
     Ok(resolvers)
+}
+
+/// The system DNS servers: those of every network adapter that is up, in
+/// the order Windows lists the adapters, as `GetAdaptersAddresses` reports
+/// them. Windows has no `/etc/resolv.conf`.
+#[cfg(windows)]
+fn system_resolvers() -> Result<Vec<SocketAddr>> {
+    let adapters = ipconfig::get_adapters().map_err(|e| {
+        Error::client_error(format!(
+            "DNS seed provider: failed to read system DNS servers from the network adapters: {e}"
+        ))
+    })?;
+    let resolvers = adapter_resolvers(
+        adapters
+            .iter()
+            .filter(|adapter| adapter.oper_status() == ipconfig::OperStatus::IfOperStatusUp)
+            .flat_map(|adapter| adapter.dns_servers().iter().copied()),
+    );
+    if resolvers.is_empty() {
+        return Err(no_system_resolver());
+    }
+    Ok(resolvers)
+}
+
+/// The DNS servers of the network adapters that are usable here, without
+/// repeats. An IPv6 link-local address needs the adapter's scope, which a
+/// resolver address does not carry, and Windows lists the deprecated
+/// site-local `fec0:0:0:ffff::1` to `::3` on an adapter with no IPv6 DNS
+/// server; both are left out.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn adapter_resolvers(servers: impl IntoIterator<Item = IpAddr>) -> Vec<SocketAddr> {
+    let mut resolvers: Vec<SocketAddr> = Vec::new();
+    for ip in servers {
+        let scoped = match ip {
+            IpAddr::V6(v6) => matches!(v6.segments()[0] & 0xffc0, 0xfe80 | 0xfec0),
+            IpAddr::V4(_) => false,
+        };
+        let resolver = SocketAddr::new(ip, DNS_PORT);
+        if !scoped && !resolvers.contains(&resolver) {
+            resolvers.push(resolver);
+        }
+    }
+    resolvers
+}
+
+fn no_system_resolver() -> Error {
+    Error::client_error("DNS seed provider: no system DNS server found. Set servers")
 }
 
 /// Why a name did not resolve.
@@ -1391,5 +1439,41 @@ mod tests {
         let decoded = decode_reply(&reply, 7, TYPE_A).unwrap();
         assert_eq!(decoded.into_values().unwrap(), vec!["10.0.0.1"]);
         assert!(decode_reply(&reply, 8, TYPE_A).is_err());
+    }
+
+    /// The adapter list keeps order, drops repeats, and leaves out the IPv6
+    /// addresses that need a scope: link-local, and the site-local
+    /// placeholders Windows lists on an adapter with no IPv6 DNS server.
+    #[test]
+    fn adapter_resolvers_drop_repeats_and_scoped_addresses() {
+        let ips: Vec<IpAddr> = [
+            "10.0.0.2",
+            "fec0:0:0:ffff::1",
+            "fe80::1",
+            "2001:db8::53",
+            "10.0.0.2",
+            "10.0.0.3",
+        ]
+        .iter()
+        .map(|ip| ip.parse().unwrap())
+        .collect();
+        let resolvers: Vec<String> =
+            adapter_resolvers(ips).iter().map(ToString::to_string).collect();
+        assert_eq!(resolvers, vec!["10.0.0.2:53", "[2001:db8::53]:53", "10.0.0.3:53"]);
+    }
+
+    /// Without `servers` the provider asks the system DNS servers, which on
+    /// Windows come from the network adapters.
+    #[cfg(windows)]
+    #[aerospike_macro::test]
+    async fn system_resolvers_answer_without_servers_on_windows() {
+        let provider = DnsSeedCandidateProvider::builder()
+            .names(["github.com"])
+            .timeout(5000)
+            .build()
+            .expect("the adapters list a DNS server");
+        assert!(provider.servers().is_empty());
+        let hosts = provider.refresh_seed_candidates(&ctx()).await.unwrap();
+        assert!(!hosts.is_empty());
     }
 }

@@ -148,6 +148,12 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-5989] On Windows, a `dns` seed candidate provider built without `servers` failed with
+    "failed to read system DNS servers from /etc/resolv.conf": the system DNS servers were read from
+    that file only. On Windows they are now the DNS servers of the network adapters that are up, read
+    with `GetAdaptersAddresses` through the `ipconfig` crate (a Windows-only dependency, default
+    features off). `servers` still overrides them, and a host with none still fails with "no system
+    DNS server found. Set servers".
   * [CLIENT-5992] A node that joined the cluster could have its partitions unowned in the client for
     a tend or more after the old owners gave them up. A node that has just joined lists no peers until
     the server has delivered its peers' service lists, and the split-cluster guard skips the
