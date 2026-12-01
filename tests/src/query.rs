@@ -222,6 +222,11 @@ async fn query_timeout() {
     let mut qpolicy = QueryPolicy::default();
     qpolicy.base_policy.total_timeout = 5;
     qpolicy.base_policy.socket_timeout = 5;
+    // The server paces the query at one record a second, so it cannot
+    // finish inside the timeout however little the namespace holds. Left to
+    // run at full speed, a query over this set can complete in under 5 ms
+    // on a freshly truncated namespace, and then nothing times out.
+    qpolicy.records_per_second = 1;
 
     // Filter Query
     let statement = Statement::new(namespace, &set_name, Bins::All);
