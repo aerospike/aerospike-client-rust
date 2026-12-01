@@ -839,6 +839,19 @@ mod tests {
         }
     }
 
+    /// Tends until the discovery task has published `expected`. A list an
+    /// earlier refresh published and no tend has taken yet comes first: a
+    /// refresh counts as returned before its list is published.
+    async fn published(r: &SeedRefresher, expected: &[Host]) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if next_published(r).await == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {expected:?}");
+        }
+    }
+
     fn calls(provider: &Scripted) -> usize {
         provider.calls.load(Ordering::SeqCst)
     }
@@ -967,7 +980,7 @@ mod tests {
         until("the urgent refresh", || calls(&provider) == 3).await;
         assert!(begin.elapsed() < Duration::from_millis(200), "{:?}", begin.elapsed());
         until("the urgent refresh to return", || returned(&provider) == 3).await;
-        assert_eq!(next_published(&r).await, vec![h("c")]);
+        published(&r, &[h("c")]).await;
 
         // Paced: a second request within the refresh interval starts none.
         aerospike_rt::sleep(Duration::from_millis(20)).await;
@@ -1017,7 +1030,7 @@ mod tests {
         assert_eq!(r.overrun_count(), 1);
         // A late empty answer is an answer too: under replace, no seed.
         until("the fourth refresh to return", || returned(&provider) == 4).await;
-        assert_eq!(next_published(&r).await, vec![]);
+        published(&r, &[]).await;
         // A late failure publishes nothing.
         until("the sixth refresh", || calls(&provider) == 6).await;
         assert_eq!(r.tend(1, 1000).await, Refresh::Keep);
