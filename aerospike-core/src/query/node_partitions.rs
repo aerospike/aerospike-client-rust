@@ -41,6 +41,8 @@ pub struct NodePartitions {
     pub(crate) record_max: u64,
     pub(crate) disallowed_count: u64,
     pub(crate) parts_unavailable: u64,
+    /// The Top-K reply failed after the node got the request; don't send it again.
+    pub(crate) top_k_reply_lost: bool,
     /// The id of `parts[0]`: a partition's id is its offset plus this, fixed
     /// at construction, so the request builder reads it without a lock.
     partition_begin: usize,
@@ -63,6 +65,7 @@ impl NodePartitions {
             record_max: 0,
             disallowed_count: 0,
             parts_unavailable: 0,
+            top_k_reply_lost: false,
             partition_begin,
         }
     }
