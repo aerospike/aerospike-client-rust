@@ -41,9 +41,11 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: aerospike/aerospike-client-conformance
-          # main at VERSION 1.1.0, the version tests/conformance.rs pins;
-          # repin to the v1.1.0 tag once the fixture set is tagged.
-          ref: f66304f36d1cded608e4d6c199622266e2db1dc3
+          # main at VERSION 1.1.0, the version tests/conformance.rs pins, with
+          # the merge-policy rows of CLIENT-5946 (an empty refresh under
+          # replace publishes an empty list); repin to the v1.1.0 tag once the
+          # fixture set is tagged.
+          ref: a30c0787dede434f15be3622e7007dc57b55209d
           path: conformance
 
       - name: Install Rust 1.87 (MSRV)

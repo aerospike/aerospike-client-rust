@@ -206,6 +206,12 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// [`ClientResultCode::SeedDiscoveryFailed`](crate::ClientResultCode::SeedDiscoveryFailed).
     /// An error on a periodic refresh is logged at warning level and the
     /// previous seed list is kept.
+    ///
+    /// An empty list is an answer, not a failure: the merge policy is
+    /// applied to it like any other, so under
+    /// [`SeedMergePolicy::Replace`] an empty refresh leaves the client with
+    /// no seed until a later one returns hosts. A host with port 0 is
+    /// dropped with a warning (a port is 1 to 65535) and the others are used.
     async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>>;
 
     /// Whether the candidates can change and must be refreshed periodically.
@@ -218,7 +224,13 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// honours a deadline: it either does no I/O or bounds all of its I/O so
     /// that it returns within a caller-supplied time limit. Only such a
     /// provider may need periodic refresh. Called once, at construction.
-    fn supports_deadline(&self) -> bool;
+    ///
+    /// Optional. The default is `false`: a provider makes no promise about
+    /// deadlines unless it overrides this, and one that needs periodic
+    /// refresh must.
+    fn supports_deadline(&self) -> bool {
+        false
+    }
 
     /// The longest one refresh can take, when the provider bounds its I/O by
     /// a configured timeout. Checked at client construction against
@@ -273,6 +285,9 @@ pub trait AddressTranslator: Send + Sync {
     /// it equals the advertised host and port. The client applies
     /// [`ClientPolicy::translation_on_miss`](crate::ClientPolicy::translation_on_miss)
     /// to a miss.
+    ///
+    /// The returned port is 1 to 65535; a host with port 0 is taken as a
+    /// miss, with a warning.
     ///
     /// Runs on the cluster tend task and must be in memory only: no I/O of
     /// any kind, including name resolution.
@@ -541,7 +556,22 @@ pub fn translate(
     on_miss: TranslationMissMode,
     advertised: &Endpoint,
 ) -> Result<Host> {
-    match translator.translate(advertised) {
+    // A port is 1 to 65535. A translator that answers port 0 has named no
+    // address to connect to, which is a miss, not a host.
+    let answer = translator.translate(advertised).filter(|host| {
+        if host.port == 0 {
+            warn!(
+                "Address translator {} returned {} with port 0, outside 1-65535, for {}:{}. \
+                 Treated as a miss",
+                translator.name(),
+                host.name,
+                advertised.host,
+                advertised.port
+            );
+        }
+        host.port != 0
+    });
+    match answer {
         Some(mut host) => {
             if host.tls_name != advertised.tls_name {
                 host.tls_name.clone_from(&advertised.tls_name);
@@ -1045,6 +1075,45 @@ mod tests {
         assert!(msg.contains(&Renamer.name()), "{msg}");
         let std_err = translate(&Renamer, TranslationMissMode::Strict, &ep("n", "miss", 1)).unwrap_err();
         assert!(std_err.to_string().contains("in the standard list"));
+    }
+
+    /// A translator's answer with port 0 names no address to connect to: it
+    /// is a miss, and the miss mode decides what follows.
+    #[test]
+    fn a_translation_to_port_zero_is_a_miss() {
+        struct ToPortZero;
+        impl AddressTranslator for ToPortZero {
+            fn translate(&self, _: &Endpoint) -> Option<Host> {
+                Some(Host::new("lb", 0))
+            }
+        }
+        let advertised = ep("n", "10.0.0.1", 3000);
+
+        let err = translate(&ToPortZero, TranslationMissMode::Strict, &advertised).unwrap_err();
+        assert!(matches!(err.kind(), crate::ErrorKind::TranslationMiss), "{err}");
+
+        let got = translate(&ToPortZero, TranslationMissMode::PassThrough, &advertised).unwrap();
+        assert_eq!(got, Host::new("10.0.0.1", 3000), "the advertised address, not port 0");
+    }
+
+    /// A provider that says nothing about deadlines does not support them.
+    #[test]
+    fn supports_deadline_defaults_to_false() {
+        struct Minimal;
+        #[async_trait::async_trait]
+        impl SeedCandidateProvider for Minimal {
+            async fn refresh_seed_candidates(&self, _: &SeedCandidateContext) -> Result<Vec<Host>> {
+                Ok(vec![])
+            }
+            fn needs_periodic_refresh(&self) -> bool {
+                false
+            }
+        }
+        assert!(!Minimal.supports_deadline());
+        assert!(
+            StaticSeedCandidateProvider::new(vec![]).supports_deadline(),
+            "the built-in static provider does no I/O and says so"
+        );
     }
 
     #[test]

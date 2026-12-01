@@ -528,6 +528,37 @@ async fn periodic_refresh_runs_on_the_tend_and_applies_the_merge_policy() {
     }
 }
 
+// An empty refresh is an answer. Under replace it leaves the client with no
+// seed, where it used to keep the list of the refresh before; the node the
+// client is on stays, since a seed list is only what a re-seed starts from.
+// A host with port 0 in an answer is dropped and the rest are used.
+#[aerospike_macro::test]
+async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
+    let a = FakeNode::start("BB9A").await;
+    let c = Host::new("192.0.2.9", 3000);
+    let provider = Scripted::new(
+        vec![
+            Ok(vec![Host::new("192.0.2.8", 0), a.host()]),
+            Ok(vec![c.clone(), Host::new("192.0.2.7", 0)]),
+            Ok(vec![]),
+        ],
+        true,
+    );
+    let p = ClientPolicy {
+        seed_candidate_provider: Some(provider.clone()),
+        discovery_merge_policy: SeedMergePolicy::Replace,
+        discovery_refresh_interval: 250,
+        discovery_tend_refresh_deadline: 100,
+        ..policy()
+    };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(client.seeds(), vec![a.host()], "the host with port 0 is not a seed");
+    wait_for("the second answer, less its port-0 host", || client.seeds() == vec![c.clone()]).await;
+    wait_for("the empty answer", || client.seeds().is_empty()).await;
+    assert_eq!(node_names(&client), vec!["BB9A"], "the cluster is still served");
+    client.close().await.unwrap();
+}
+
 #[aerospike_macro::test]
 async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds() {
     let a = FakeNode::start("BB9A").await;

@@ -84,6 +84,17 @@
     used to copy and compare the expression 500 times per request.
 
 * **Changes**
+  * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
+    like any other, as the tech spec requires: the merge policy is applied to it, so under
+    `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and
+    the previous list kept. `Merge` and `DiscoveryOnly` still leave the static seeds, and an empty
+    answer at construction still leaves them under every policy.
+  * [CLIENT-5975] `SeedCandidateProvider::supports_deadline` is optional and defaults to `false`.
+    A provider that needs periodic refresh must still return `true`.
+  * [CLIENT-5975] A host with port 0 from a seed candidate provider is dropped with a warning and
+    the provider's other hosts are used; an address translator's answer with port 0 counts as a
+    miss, so `translation_on_miss` decides what follows. A port is 1 to 65535. The built-in `dns`
+    and `aws-tags` providers already refused port 0 when built.
   * [CLIENT-5862] `max_retries = 0` on a query or scan now means one attempt and no retry, as it
     does for a single-record command and a batch, and in the Java and Go clients. It used to switch
     the retry limit off: such a query retried until its total timeout, and without one (the query

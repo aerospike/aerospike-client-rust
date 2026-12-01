@@ -64,9 +64,10 @@ impl std::fmt::Debug for SeedRefresher {
 /// What one tend refresh decided.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refresh {
-    /// Not due, disabled, failed, overran or merged to nothing: keep the list.
+    /// Not due, disabled, failed or overran: keep the list.
     Keep,
-    /// Publish this list.
+    /// Publish this list. It may be empty: an empty answer is an answer, and
+    /// under `Replace` it leaves the client with no seed.
     Publish(Vec<Host>),
 }
 
@@ -109,7 +110,7 @@ impl SeedRefresher {
     pub(crate) async fn initial(&self) -> (Vec<Host>, Option<Error>) {
         let ctx = SeedCandidateContext::new(self.cluster_name.clone(), self.static_seeds.clone(), 0);
         match self.provider.refresh_seed_candidates(&ctx).await {
-            Ok(hosts) => (hosts, None),
+            Ok(hosts) => (self.usable(hosts), None),
             Err(e) => {
                 warn!(
                     "Seed candidate provider {} failed: {e}",
@@ -160,19 +161,37 @@ impl SeedRefresher {
         self.overrun_count.store(0, Ordering::Relaxed);
 
         match result.expect("checked above") {
-            Ok(hosts) => {
-                let seeds = self.merge(&hosts, false);
-                if seeds.is_empty() {
-                    Refresh::Keep
-                } else {
-                    Refresh::Publish(seeds)
-                }
-            }
+            // Whatever the merge leaves is published, an empty list too. An
+            // empty answer says there is no candidate now, which is not the
+            // same as no answer; keeping the previous list in its place
+            // would have the client re-seed from hosts the provider has
+            // withdrawn.
+            Ok(hosts) => Refresh::Publish(self.merge(&self.usable(hosts), false)),
             Err(e) => {
                 warn!("Seed candidate refresh failed: {e}");
                 Refresh::Keep
             }
         }
+    }
+
+    /// The hosts of a provider's answer that can be connected to. A port is
+    /// 1 to 65535, and a `Host` holds any `u16`, so 0 is the one value to
+    /// refuse: the host is dropped with a warning, and the rest are used.
+    fn usable(&self, hosts: Vec<Host>) -> Vec<Host> {
+        hosts
+            .into_iter()
+            .filter(|host| {
+                if host.port == 0 {
+                    warn!(
+                        "Seed candidate provider {} returned host {} with port 0, outside \
+                         1-65535. Host dropped",
+                        self.provider.name(),
+                        host.name
+                    );
+                }
+                host.port != 0
+            })
+            .collect()
     }
 
     /// Closes the provider. Call once, after the last `tend` has returned.
@@ -285,7 +304,7 @@ mod tests {
     }
 
     #[aerospike_macro::test]
-    async fn a_failing_or_empty_refresh_keeps_the_list() {
+    async fn a_failing_refresh_keeps_the_list_and_an_empty_one_is_published() {
         let provider = scripted(vec![Step::Fail, Step::Hosts(vec![])]);
         let p = ClientPolicy {
             discovery_merge_policy: SeedMergePolicy::Replace,
@@ -295,8 +314,47 @@ mod tests {
         r.start(vec![h("s1")]);
         assert_eq!(r.tend(1, 1000).await, Refresh::Keep);
         assert_eq!(r.overrun_count(), 0);
-        // REPLACE after init with an empty result: nothing to publish.
-        assert_eq!(r.tend(2, 1000).await, Refresh::Keep);
+        // REPLACE after init with an empty result: an empty list is a valid
+        // answer, and it is the seed list from here on.
+        assert_eq!(r.tend(2, 1000).await, Refresh::Publish(vec![]));
+    }
+
+    /// What an empty refresh leaves under each merge policy: the static
+    /// seeds where the policy still uses them, nothing under `Replace`.
+    #[aerospike_macro::test]
+    async fn an_empty_refresh_publishes_what_the_merge_policy_leaves() {
+        for (merge, left) in [
+            (SeedMergePolicy::Merge, vec![h("s1")]),
+            (SeedMergePolicy::DiscoveryOnly, vec![h("s1")]),
+            (SeedMergePolicy::Replace, vec![]),
+        ] {
+            let provider = scripted(vec![Step::Hosts(vec![])]);
+            let p = ClientPolicy {
+                discovery_merge_policy: merge,
+                ..policy(1000, 100)
+            };
+            let r = SeedRefresher::new(provider, &p, vec![h("s1")]);
+            r.start(vec![h("s1")]);
+            assert_eq!(r.tend(1, 1000).await, Refresh::Publish(left), "{merge:?}");
+        }
+    }
+
+    /// A host with port 0 cannot be connected to: it is dropped, at
+    /// construction and on a refresh, and the other hosts are used.
+    #[aerospike_macro::test]
+    async fn a_host_with_port_zero_is_dropped() {
+        let zero = Host::new("d0", 0);
+        let provider = scripted(vec![
+            Step::Hosts(vec![zero.clone(), h("d1")]),
+            Step::Hosts(vec![h("d2"), zero]),
+        ]);
+        let r = SeedRefresher::new(provider, &policy(1000, 100), vec![h("s1")]);
+
+        let (hosts, error) = r.initial().await;
+        assert!(error.is_none());
+        assert_eq!(hosts, vec![h("d1")]);
+        r.start(vec![h("s1"), h("d1")]);
+        assert_eq!(r.tend(1, 1000).await, Refresh::Publish(vec![h("s1"), h("d2")]));
     }
 
     #[aerospike_macro::test]
