@@ -754,6 +754,9 @@ impl PartitionTracker {
 
     /// The next round assigns every partition: a node task ended without
     /// handing its partitions back, so they cannot be marked one by one.
+    /// Only tokio reports a dead task to the executor; async-std carries the
+    /// panic through, so nothing calls this there.
+    #[cfg_attr(not(feature = "rt-tokio"), allow(dead_code))]
     pub(crate) const fn rerun_all_partitions(&mut self) {
         self.rerun_all = true;
     }
