@@ -634,8 +634,12 @@ impl PartitionTracker {
             return Ok(true);
         }
 
-        // Check if limits have been reached.
-        if policy.max_retries() > 0 && self.iteration > policy.max_retries() {
+        // Check if limits have been reached. `max_retries` rounds follow the
+        // first, so 0 is one round: what it means to a single-record command
+        // and a batch, and to the Java and Go trackers. (It was skipped at 0,
+        // which made 0 the one setting with no limit: a query with no total
+        // timeout then retried for ever.)
+        if self.iteration > policy.max_retries() {
             return Err(self.exhausted(Error::max_retries_exceeded(format!(
                 "Max retries exceeded: {}",
                 policy.max_retries()
@@ -800,6 +804,28 @@ mod tests {
         assert!(matches!(cause.kind(), crate::ErrorKind::Timeout), "{cause}");
         assert_eq!(cause.result_code(), 9, "{cause}");
         assert!(err.to_string().contains("Max retries exceeded: 2"), "{err}");
+    }
+
+    #[test]
+    fn no_retries_is_one_round() {
+        let (mut tracker, policy) = tracker_with(0);
+
+        tracker.add_error(Error::timeout("socket timeout").with_node("A 10.0.0.1:3000"));
+        let err = tracker
+            .is_complete(&policy, true, false)
+            .expect_err("max_retries = 0 ends the query after its first round");
+
+        assert_eq!(
+            err.client_result_code(),
+            Some(crate::ClientResultCode::MaxRetriesExceeded),
+            "{err}"
+        );
+        assert_eq!(err.iteration(), Some(1), "{err}");
+        assert!(err.sub_errors().is_empty(), "one round, one failure, the cause: {err}");
+
+        // A round that completes is not a retry: nothing to refuse.
+        let (mut tracker, policy) = tracker_with(0);
+        assert!(matches!(tracker.is_complete(&policy, false, false), Ok(true)));
     }
 
     #[test]

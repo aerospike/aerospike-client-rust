@@ -346,6 +346,11 @@ pub struct BasePolicy {
     /// If `max_retries` is exceeded, the abort will occur even if the timeout
     /// has not yet been exceeded.
     ///
+    /// `0` is one attempt and no retry, for every command: a single-record
+    /// command, a batch, and a query or scan, whose retries are whole rounds
+    /// over the partitions still to do. When the attempts are used up the
+    /// command fails with [`ClientResultCode::MaxRetriesExceeded`](crate::ClientResultCode::MaxRetriesExceeded).
+    ///
     /// Default: 2
     pub max_retries: usize,
 

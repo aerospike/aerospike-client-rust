@@ -71,6 +71,11 @@
     used to copy and compare the expression 500 times per request.
 
 * **Changes**
+  * [CLIENT-5862] `max_retries = 0` on a query or scan now means one attempt and no retry, as it
+    does for a single-record command and a batch, and in the Java and Go clients. It used to switch
+    the retry limit off: such a query retried until its total timeout, and without one (the query
+    default) for ever. A query or scan that relied on 0 for unlimited retries should set a large
+    `max_retries` with a `total_timeout`. The default, 5, is unchanged.
   * `Client::new` with `fail_if_not_connected` now fails with `Peers not reachable: <host> <port>, ...`
     when the seed pass left exactly one node and at least one host it tried could not be reached, as
     the Java client does: a seed reached through an endpoint that does not front its peers is an

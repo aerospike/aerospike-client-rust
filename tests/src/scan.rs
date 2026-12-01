@@ -321,6 +321,37 @@ async fn scan_out_of_retries_reports_the_node_failures() {
         started.elapsed() < std::time::Duration::from_secs(10),
         "three rounds of 150 ms, not a run to some other limit"
     );
+
+    // No retries is one round, as for a single-record command, and with no
+    // total timeout it still ends. (At 0 the budget was not checked at all:
+    // this scan retried until its total timeout, or for ever without one.)
+    qpolicy.base_policy.max_retries = 0;
+    let started = Instant::now();
+    let stmt = Statement::new(namespace, &set_name, Bins::All);
+    let rs = client
+        .query(&qpolicy, PartitionFilter::all(), stmt)
+        .await
+        .unwrap();
+    let mut stream = rs.into_stream();
+    let mut failure = None;
+    while let Some(item) = stream.next().await {
+        if let Err(e) = item {
+            failure = Some(e);
+        }
+    }
+    let err = failure.expect("one round, and it fails");
+
+    assert_eq!(
+        err.client_result_code(),
+        Some(ClientResultCode::MaxRetriesExceeded),
+        "{err}"
+    );
+    assert_eq!(err.iteration(), Some(1), "max_retries = 0 is one round: {err}");
+    assert!(err.sub_errors().is_empty(), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "one round of 150 ms"
+    );
 }
 
 /// A query with `Replica::Random` is refused on the first call with a
