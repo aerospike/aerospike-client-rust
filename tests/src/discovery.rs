@@ -1616,3 +1616,59 @@ async fn a_write_retried_after_a_client_timeout_stays_on_the_master() {
     assert_eq!(b.data_messages.load(Ordering::SeqCst), 0, "no attempt on the replica: {err}");
     client.close().await.unwrap();
 }
+
+// CLIENT-5990: a node that joined the cluster moments before the client is
+// created, and has not reported its partition map yet, does not fail
+// `Client::new`. The node's map is picked up once it has one.
+//
+// Two ways to get there: the reported sequence, where the node answers
+// partition-generation -1 to its first validation, is validated by a
+// background retry a tend later and then lists no peer yet (the server has
+// not delivered the peers' service lists), so its map is skipped as a
+// possible split node; and a node whose map cannot be read at all yet.
+#[aerospike_macro::test]
+async fn a_node_without_a_partition_map_yet_does_not_fail_construction() {
+    for reported_sequence in [true, false] {
+        let a = FakeNode::start("BB9A").await;
+        let b = FakeNode::start("BB9B").await;
+        a.peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()));
+        b.claims_no_partitions();
+        if reported_sequence {
+            b.set("partition-generation", "-1");
+            // A real generation once B has answered its first request.
+            let (responses, requests) = (b.responses.clone(), b.requests.clone());
+            tokio::spawn(async move {
+                while requests.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_micros(200)).await;
+                }
+                responses.lock().unwrap().insert("partition-generation".into(), "1".into());
+            });
+        } else {
+            b.responses.lock().unwrap().remove("replicas");
+        }
+        let p = ClientPolicy {
+            fail_if_not_connected: true,
+            ..policy()
+        };
+        let client = Client::new(&p, &vec![a.host()])
+            .await
+            .unwrap_or_else(|e| panic!("reported_sequence={reported_sequence}: {e}"));
+        assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
+        // A owns every partition, so the client routes from the start.
+        assert!(all_mastered_by(&client, "BB9A"));
+
+        // B catches up: it lists its peer and reports a map.
+        b.set("replicas", &format!("test:0,1,{}", bitmap(false)));
+        b.change_peers(&format!("[[BB9A,,[127.0.0.1:{}]]]", a.port()), 6);
+        let node = client.get_node("BB9B").unwrap();
+        wait_for("B's partition map", || node.partition_generation() != -1).await;
+        client.close().await.unwrap();
+    }
+}
+
+/// Every master of namespace `test` is the node named `name`.
+fn all_mastered_by(client: &Client, name: &str) -> bool {
+    client.partition_masters("test").is_some_and(|masters| {
+        masters.len() == 4096 && masters.iter().all(|m| m.as_ref().is_some_and(|n| n.name() == name))
+    })
+}

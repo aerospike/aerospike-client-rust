@@ -285,12 +285,15 @@ impl Cluster {
             if let Some(err) = cluster.peers_not_reachable() {
                 return Err(err);
             }
-            if !cluster.partition_map_ready() {
-                // Nodes are reachable but the cluster never produced a
-                // routable partition map. Returning here would hand back a
-                // client that looks healthy (`is_connected` is true) yet
-                // fails every command with "partition map empty", so report
-                // it as the connection failure it is.
+            if cluster.partition_map.load().is_empty() {
+                // Nodes are reachable but none produced a partition map.
+                // Returning here would hand back a client that looks healthy
+                // (`is_connected` is true) yet fails every command with
+                // "partition map empty", so report it as the connection
+                // failure it is. A map from some of the nodes is enough to
+                // route: a node that joined the cluster moments ago answers
+                // before it reports its own map, and it owns nothing until
+                // it does; its map comes in on a later tend.
                 let state = cluster.convergence_state();
                 return Err(Error::connection(format!(
                     "Connected to {} node(s) but the partition table never formed \
@@ -303,12 +306,21 @@ impl Cluster {
                     state.namespaces,
                 )));
             }
-        } else if !cluster.partition_map_ready() {
+        } else if cluster.partition_map.load().is_empty() {
             warn!(
                 "Cluster is not routable after initial stabilization; \
                  `fail_if_not_connected` is disabled, so returning a client \
                  whose commands will fail until the tend thread fills the \
                  partition map in"
+            );
+        }
+        if !cluster.partition_map.load().is_empty() && !cluster.partition_map_ready() {
+            let state = cluster.convergence_state();
+            warn!(
+                "{} of {} node(s) have not reported a partition map yet; the client starts \
+                 with the others, and picks the rest up on later tends",
+                state.node_names.len() - state.nodes_with_map,
+                state.node_names.len(),
             );
         }
 
@@ -1367,10 +1379,11 @@ impl Cluster {
     /// `STABILIZATION_MAX_TENDS` for one whose view never settles at all.
     ///
     /// Returning here does not by itself mean success — it means "converged
-    /// or stopped converging". [`Cluster::new`] inspects
-    /// [`partition_map_ready`](Self::partition_map_ready) afterwards and
-    /// decides according to
-    /// [`fail_if_not_connected`](field@crate::ClientPolicy::fail_if_not_connected).
+    /// or stopped converging". [`Cluster::new`] fails afterwards, under
+    /// [`fail_if_not_connected`](field@crate::ClientPolicy::fail_if_not_connected),
+    /// only when no node produced a partition map at all; a node that has
+    /// not reported its own map yet (one that joined the cluster moments
+    /// ago) is picked up by later tends.
     async fn wait_till_stabilized(cluster: Arc<Cluster>) -> Result<()> {
         /// Consecutive tends that may pass without the cluster view changing
         /// while the partition table is still incomplete, before we conclude
@@ -1452,7 +1465,8 @@ impl Cluster {
                     }
                     no_progress += 1;
                     if no_progress >= STABILIZATION_NO_PROGRESS_LIMIT {
-                        warn!(
+                        // `Cluster::new` reports what this leaves behind.
+                        debug!(
                             "Cluster stopped converging after {tends} tend(s) in {:?}: {} of {} node(s) reported partition data, {} namespace(s) mapped (stalled)",
                             started.elapsed(),
                             state.nodes_with_map,
@@ -2688,8 +2702,10 @@ impl Cluster {
     /// and still be unable to route a single command, because routing reads
     /// the partition map, and a node exists in the cluster view from the
     /// moment it is validated — before its map has been fetched.
-    /// [`Cluster::new`] does not return until this holds (see
-    /// [`wait_till_stabilized`](Self::wait_till_stabilized)).
+    /// [`Cluster::new`] waits for this (see
+    /// [`wait_till_stabilized`](Self::wait_till_stabilized)), but returns a
+    /// client without it when the view stops changing first: a node that
+    /// joined the cluster moments ago owns nothing until it reports its map.
     ///
     /// Requires that at least one node is known, that the partition map has
     /// at least one namespace, and that every known node has parsed a

@@ -148,6 +148,12 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-5990] `Client::new` failed with "Connected to N node(s) but the partition table never
+    formed" when a node had joined the cluster moments before. Such a node answers before it
+    reports its own partition map (and, until the server has exchanged peer lists, lists no peers,
+    so its map is skipped as a possible split node), and construction required every node's map.
+    It now fails only when no node produced a partition map; the client starts with the maps it
+    has, logs how many nodes have not reported one, and picks those up on later tends.
   * [CLIENT-5859] A single-record write retried after a client timeout could go to another replica
     instead of the master. The timeout closed the connection; when the retry then found the node's
     pool empty and waited for a new connection, the wait passed through the retry step a second
