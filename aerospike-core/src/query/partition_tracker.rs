@@ -998,7 +998,7 @@ mod tests {
             replicas: 2,
             sc_mode: false,
         };
-        let mut plan = |tracker: &mut PartitionTracker| {
+        let plan = |tracker: &mut PartitionTracker| {
             tracker
                 .assign_partitions("ns", |partition| {
                     partition.sequence_node_in(&table).map(NodeRef::Borrowed)
