@@ -46,6 +46,19 @@ pub enum PrivilegeCode {
     /// Requires server version 6+.
     SindexAdmin,
 
+    /// User can perform backup administration actions, such as starting and
+    /// aborting a backup. Global scope only.
+    /// Requires server version 8.2.1+; until backup and restore are generally
+    /// available, a server reports it in roles only when started with
+    /// `--preview backup-restore`. Role name: `backup-admin`.
+    BackupAdmin,
+
+    /// User can perform restore administration actions, such as starting and
+    /// aborting a restore. Global scope only.
+    /// Server version and preview requirements as for
+    /// [`BackupAdmin`](Self::BackupAdmin). Role name: `restore-admin`.
+    RestoreAdmin,
+
     /// User can read data only.
     Read,
 
@@ -73,14 +86,24 @@ pub enum PrivilegeCode {
     WriteMasked,
 
     /// A privilege code the server reported that this client has no name
-    /// for, with the raw value. Scoped like a data privilege, and never sent
+    /// for, with the raw value. Scoped as the server scopes it: a code below
+    /// 10 is global, one from 10 up carries a namespace and set. Never sent
     /// back to the server by name.
     Unknown(u8),
 }
 
+/// The first privilege code that can be scoped to a namespace and set. The
+/// server keeps the codes below it for global privileges and writes no
+/// namespace or set for them in a role; from it up, every privilege carries
+/// both. A code this client has no name for follows the same rule, so a
+/// role listing from a newer server parses.
+const FIRST_SCOPED_CODE: u8 = 10;
+
 impl PrivilegeCode {
+    /// Whether the privilege can be scoped to a namespace and set: decided by
+    /// the code, as the server decides it.
     pub(crate) fn can_scope(&self) -> bool {
-        *self >= Self::Read
+        u8::from(self) >= FIRST_SCOPED_CODE
     }
 }
 
@@ -131,6 +154,8 @@ impl TryFrom<u8> for PrivilegeCode {
             2 => Ok(PrivilegeCode::DataAdmin),
             3 => Ok(PrivilegeCode::UdfAdmin),
             4 => Ok(PrivilegeCode::SindexAdmin),
+            5 => Ok(PrivilegeCode::BackupAdmin),
+            6 => Ok(PrivilegeCode::RestoreAdmin),
             10 => Ok(PrivilegeCode::Read),
             11 => Ok(PrivilegeCode::ReadWrite),
             12 => Ok(PrivilegeCode::ReadWriteUdf),
@@ -152,6 +177,8 @@ impl From<&PrivilegeCode> for u8 {
             PrivilegeCode::DataAdmin => 2,
             PrivilegeCode::UdfAdmin => 3,
             PrivilegeCode::SindexAdmin => 4,
+            PrivilegeCode::BackupAdmin => 5,
+            PrivilegeCode::RestoreAdmin => 6,
             PrivilegeCode::Read => 10,
             PrivilegeCode::ReadWrite => 11,
             PrivilegeCode::ReadWriteUdf => 12,
@@ -173,6 +200,8 @@ impl From<&PrivilegeCode> for String {
             PrivilegeCode::DataAdmin => "data-admin".into(),
             PrivilegeCode::UdfAdmin => "udf-admin".into(),
             PrivilegeCode::SindexAdmin => "sindex-admin".into(),
+            PrivilegeCode::BackupAdmin => "backup-admin".into(),
+            PrivilegeCode::RestoreAdmin => "restore-admin".into(),
             PrivilegeCode::Read => "read".into(),
             PrivilegeCode::ReadWrite => "read-write".into(),
             PrivilegeCode::ReadWriteUdf => "read-write-udf".into(),
@@ -195,6 +224,8 @@ impl TryFrom<&str> for PrivilegeCode {
             "data-admin" => Ok(PrivilegeCode::DataAdmin),
             "udf-admin" => Ok(PrivilegeCode::UdfAdmin),
             "sindex-admin" => Ok(PrivilegeCode::SindexAdmin),
+            "backup-admin" => Ok(PrivilegeCode::BackupAdmin),
+            "restore-admin" => Ok(PrivilegeCode::RestoreAdmin),
             "read" => Ok(PrivilegeCode::Read),
             "read-write" => Ok(PrivilegeCode::ReadWrite),
             "read-write-udf" => Ok(PrivilegeCode::ReadWriteUdf),
@@ -224,5 +255,55 @@ mod tests {
             PrivilegeCode::ReadWrite
         );
         assert!(PrivilegeCode::try_from("no-such-privilege").is_err());
+    }
+
+    /// Server 8.2.1 backup and restore privileges: codes 5 and 6, global.
+    #[test]
+    fn backup_and_restore_admin_codes_names_and_scope() {
+        for (code, name, privilege) in [
+            (5u8, "backup-admin", PrivilegeCode::BackupAdmin),
+            (6u8, "restore-admin", PrivilegeCode::RestoreAdmin),
+        ] {
+            assert_eq!(PrivilegeCode::try_from(code).unwrap(), privilege);
+            assert_eq!(u8::from(&privilege), code);
+            assert_eq!(String::from(&privilege), name);
+            assert_eq!(privilege.to_string(), name);
+            assert_eq!(PrivilegeCode::try_from(name).unwrap(), privilege);
+            assert!(!privilege.can_scope(), "{name} is global");
+        }
+    }
+
+    /// Scope follows the code, named or not: below 10 global, 10 and up
+    /// scoped. Every named code is listed, so a new one has to be placed.
+    #[test]
+    fn scope_follows_the_server_code_ranges() {
+        let named = [
+            (PrivilegeCode::UserAdmin, false),
+            (PrivilegeCode::SysAdmin, false),
+            (PrivilegeCode::DataAdmin, false),
+            (PrivilegeCode::UdfAdmin, false),
+            (PrivilegeCode::SindexAdmin, false),
+            (PrivilegeCode::BackupAdmin, false),
+            (PrivilegeCode::RestoreAdmin, false),
+            (PrivilegeCode::Read, true),
+            (PrivilegeCode::ReadWrite, true),
+            (PrivilegeCode::ReadWriteUdf, true),
+            (PrivilegeCode::Write, true),
+            (PrivilegeCode::Truncate, true),
+            (PrivilegeCode::MaskingAdmin, true),
+            (PrivilegeCode::ReadMasked, true),
+            (PrivilegeCode::WriteMasked, true),
+        ];
+        for (code, scoped) in named {
+            assert_eq!(code.can_scope(), scoped, "{code}");
+            let wire = u8::from(&code);
+            assert_eq!(PrivilegeCode::try_from(wire).unwrap(), code);
+            assert_eq!(PrivilegeCode::try_from(String::from(&code).as_str()).unwrap(), code);
+        }
+        for (wire, scoped) in [(7u8, false), (9, false), (18, true), (200, true)] {
+            let code = PrivilegeCode::try_from(wire).unwrap();
+            assert_eq!(code, PrivilegeCode::Unknown(wire));
+            assert_eq!(code.can_scope(), scoped, "code {wire}");
+        }
     }
 }

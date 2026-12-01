@@ -315,7 +315,7 @@ impl AdminCommand {
                 let id = conn.buffer.read_u8(None);
                 match id {
                     ROLE => name = conn.buffer.read_str(len)?,
-                    PRIVILEGES => privileges = AdminCommand::parse_privileges(conn)?,
+                    PRIVILEGES => privileges = AdminCommand::parse_privileges(conn, len)?,
                     WHITELIST => allowlist = AdminCommand::parse_allowlist(conn, len)?,
                     READ_QUOTA => read_quota = conn.buffer.read_u32(None),
                     WRITE_QUOTA => write_quota = conn.buffer.read_u32(None),
@@ -354,12 +354,19 @@ impl AdminCommand {
         Ok(roles)
     }
 
-    pub(crate) fn parse_privileges(conn: &mut Connection) -> Result<Vec<Privilege>> {
+    /// Parses a role's privileges field, `len` bytes long. Every read stays
+    /// inside the field, and the privileges must fill it exactly: a field
+    /// they do not match is a bad response, so a misread privilege can
+    /// neither take the role's next field for privileges nor read past the
+    /// end of the reply.
+    pub(crate) fn parse_privileges(conn: &mut Connection, len: usize) -> Result<Vec<Privilege>> {
+        conn.buffer.ensure(len)?;
+        let end = conn.buffer.data_offset + len;
         let mut privileges = vec![];
 
-        let size = conn.buffer.read_u8(None);
+        let size = AdminCommand::field_u8(conn, end)?;
         for _ in 0..size {
-            let code = conn.buffer.read_u8(None).try_into()?;
+            let code = AdminCommand::field_u8(conn, end)?.try_into()?;
             let mut privilege = Privilege {
                 code,
                 namespace: None,
@@ -367,16 +374,38 @@ impl AdminCommand {
             };
 
             if privilege.code.can_scope() {
-                let len = conn.buffer.read_u8(None) as usize;
-                privilege.namespace = Some(conn.buffer.read_str(len)?);
-                let len = conn.buffer.read_u8(None) as usize;
-                privilege.set_name = Some(conn.buffer.read_str(len)?);
+                let len = AdminCommand::field_u8(conn, end)? as usize;
+                privilege.namespace = Some(AdminCommand::field_str(conn, end, len)?);
+                let len = AdminCommand::field_u8(conn, end)? as usize;
+                privilege.set_name = Some(AdminCommand::field_str(conn, end, len)?);
             }
 
             privileges.push(privilege);
         }
 
+        if conn.buffer.data_offset != end {
+            return Err(Error::bad_response(format!(
+                "privileges field of {len} bytes ends after {} bytes of privileges",
+                len - (end - conn.buffer.data_offset)
+            )));
+        }
         Ok(privileges)
+    }
+
+    /// The next byte of a field that ends at `end`.
+    fn field_u8(conn: &mut Connection, end: usize) -> Result<u8> {
+        if conn.buffer.data_offset >= end {
+            return Err(Error::bad_response("privileges field truncated"));
+        }
+        Ok(conn.buffer.read_u8(None))
+    }
+
+    /// The next `len` bytes of a field that ends at `end`, as a string.
+    fn field_str(conn: &mut Connection, end: usize, len: usize) -> Result<String> {
+        if conn.buffer.data_offset + len > end {
+            return Err(Error::bad_response("privileges field truncated"));
+        }
+        conn.buffer.read_str(len)
     }
 
     /// The comma-separated allowlist field, `length` bytes long.
@@ -1087,5 +1116,115 @@ mod tests {
         ] {
             assert_eq!(AdminCommand::hash_password(password).unwrap(), expected, "{password:?}");
         }
+    }
+
+    /// One query-roles reply record: the role name, then its privileges as
+    /// the server writes them, a namespace and set only for a scoped code.
+    fn role_record(name: &str, privileges: &[(u8, Option<(&str, &str)>)]) -> Vec<u8> {
+        let mut body = vec![u8::try_from(privileges.len()).unwrap()];
+        for (code, scope) in privileges {
+            body.push(*code);
+            if let Some((namespace, set)) = scope {
+                body.push(u8::try_from(namespace.len()).unwrap());
+                body.extend_from_slice(namespace.as_bytes());
+                body.push(u8::try_from(set.len()).unwrap());
+                body.extend_from_slice(set.as_bytes());
+            }
+        }
+        let mut record = vec![0, 0, 0, 2];
+        record.extend_from_slice(&[0; super::HEADER_REMAINING - 4]);
+        for (id, data) in [(super::ROLE, name.as_bytes()), (super::PRIVILEGES, &body[..])] {
+            record.extend_from_slice(&u32::try_from(data.len() + 1).unwrap().to_be_bytes());
+            record.push(id);
+            record.extend_from_slice(data);
+        }
+        record
+    }
+
+    async fn parse(reply: Vec<u8>) -> crate::errors::Result<Vec<crate::Role>> {
+        let mut conn = crate::net::Connection::new(
+            &crate::Host::new("127.0.0.1", 0),
+            &crate::ClientPolicy::default(),
+            None,
+        )
+        .await?;
+        let size = reply.len() as u64;
+        conn.buffer.data_buffer = reply;
+        conn.buffer.data_offset = 0;
+        AdminCommand::parse_roles_full(&mut conn, size).map(|(_, roles)| roles)
+    }
+
+    /// Server 8.2.1 with `--preview backup-restore` reports backup-admin (5)
+    /// and restore-admin (6): global codes, so the server writes no
+    /// namespace or set for them, and the privilege after them still parses.
+    #[aerospike_macro::test]
+    async fn backup_and_restore_admin_parse_as_global_privileges() {
+        use crate::{Privilege, PrivilegeCode};
+
+        let mut reply = role_record("backup-operator", &[(5, None), (10, Some(("test", "")))]);
+        reply.extend(role_record("restore-operator", &[(6, None), (13, Some(("test", "s1")))]));
+        let roles = parse(reply).await.expect("both roles parse");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].name, "backup-operator");
+        assert_eq!(
+            roles[0].privileges,
+            vec![
+                Privilege::new(PrivilegeCode::BackupAdmin, None, None),
+                Privilege::new(PrivilegeCode::Read, Some("test".into()), Some(String::new())),
+            ]
+        );
+        assert_eq!(roles[1].name, "restore-operator");
+        assert_eq!(
+            roles[1].privileges,
+            vec![
+                Privilege::new(PrivilegeCode::RestoreAdmin, None, None),
+                Privilege::new(PrivilegeCode::Write, Some("test".into()), Some("s1".into())),
+            ]
+        );
+    }
+
+    /// A code this client has no name for is scoped as the server scopes
+    /// it: a code below 10 is global, one from 10 up carries a namespace and
+    /// set. Either way the privilege after it parses.
+    #[aerospike_macro::test]
+    async fn unknown_codes_follow_the_server_scope_rule() {
+        use crate::PrivilegeCode;
+
+        let reply = role_record("future", &[(8, None), (40, Some(("test", "s"))), (10, Some(("bar", "")))]);
+        let roles = parse(reply).await.expect("the role parses");
+        let codes: Vec<(PrivilegeCode, Option<String>)> = roles[0]
+            .privileges
+            .iter()
+            .map(|p| (p.code.clone(), p.namespace.clone()))
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                (PrivilegeCode::Unknown(8), None),
+                (PrivilegeCode::Unknown(40), Some("test".into())),
+                (PrivilegeCode::Read, Some("bar".into())),
+            ]
+        );
+    }
+
+    /// A privileges field whose privileges do not fill it exactly is a bad
+    /// response: the parse fails instead of reading the next field, or past
+    /// the end of the reply, as privileges.
+    #[aerospike_macro::test]
+    async fn a_privileges_field_that_does_not_match_its_length_is_refused() {
+        // A scoped code with its namespace and set cut off.
+        let mut reply = role_record("short", &[(10, Some(("test", "s")))]);
+        reply.truncate(reply.len() - 3);
+        let len_at = reply.len() - 6 - 1 - 4;
+        reply[len_at..len_at + 4].copy_from_slice(&4u32.to_be_bytes());
+        let err = parse(reply).await.expect_err("a truncated privilege is refused");
+        assert!(matches!(err.kind(), crate::ErrorKind::BadResponse), "{err}");
+
+        // A privilege count larger than the field.
+        let mut reply = role_record("count", &[(0, None)]);
+        let count_at = reply.len() - 2;
+        reply[count_at] = 3;
+        let err = parse(reply).await.expect_err("a count past the field is refused");
+        assert!(matches!(err.kind(), crate::ErrorKind::BadResponse), "{err}");
     }
 }

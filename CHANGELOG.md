@@ -3,6 +3,10 @@
 ## [3.1.0]
 
 * **New Features**
+  * [CLIENT-6006] `PrivilegeCode::BackupAdmin` (`backup-admin`, code 5) and
+    `PrivilegeCode::RestoreAdmin` (`restore-admin`, code 6): the global backup and restore
+    administration privileges of server 8.2.1. Until backup and restore are generally available, a
+    server reports them in `query_roles` only when started with `--preview backup-restore`.
   * `Vector`: the `VECTOR` particle (`float16`, `int32`, `float32`, `float64`), vector bins and
     vector-distance expressions (`euclidean_squared_distance`, `dot_product`, `cosine_similarity`).
     Server 8.2.1. The client refuses an empty vector, a NaN or infinite element, and any vector on a
@@ -148,6 +152,13 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
+    role held a privilege code this client has no name for that is below 10, such as backup-admin
+    (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
+    was taken for a scoped one, so the parser read a namespace and set the server had not sent. A
+    code's scope now follows the server's rule (below 10 global, 10 and up scoped, named or not),
+    and the privileges field is read within its declared length: a reply that does not match it is a
+    `BadResponse` error, never a read past the end of the reply.
   * [CLIENT-5989] On Windows, a `dns` seed candidate provider built without `servers` failed with
     "failed to read system DNS servers from /etc/resolv.conf": the system DNS servers were read from
     that file only. On Windows they are now the DNS servers of the network adapters that are up, read
