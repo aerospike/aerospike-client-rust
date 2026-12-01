@@ -933,6 +933,8 @@ mod repeat_tests {
             key(1),
             Arc::<[Operation]>::from(vec![operations::get_bin("a")]),
         );
+        // The clone is the case under test: it shares the original's list.
+        #[allow(clippy::redundant_clone)]
         let r2 = r1.clone();
         assert!(r2.match_header(Some(&r1), None, None));
 

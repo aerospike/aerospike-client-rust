@@ -1018,6 +1018,9 @@ mod tests {
     }
 
     #[test]
+    // The inputs are written as the sums the comments name; an exact
+    // `mul_add` would say the same less plainly.
+    #[allow(clippy::suboptimal_flops)]
     fn f32_to_float16_rounds_to_nearest_even() {
         // Exact values keep their bit pattern.
         assert_eq!(f32_to_f16_bits(1.0), 0x3c00);
@@ -1050,6 +1053,8 @@ mod tests {
     }
 
     #[test]
+    // Every float16 is an f32 exactly, so these compare for equality on purpose.
+    #[allow(clippy::float_cmp)]
     fn float16_to_f32_is_exact_and_round_trips() {
         assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
         assert_eq!(f16_bits_to_f32(0xc000), -2.0);
@@ -1121,6 +1126,8 @@ mod tests {
     #[test]
     fn clones_share_their_data_and_equal_vectors_built_apart_still_compare() {
         let v = Vector::float32(vec![1.0, 2.0, 3.0]);
+        // The clone is the case under test.
+        #[allow(clippy::redundant_clone)]
         let c = v.clone();
         assert!(Arc::ptr_eq(&v.data, &c.data), "a clone is a refcount");
         assert_eq!(v, c);

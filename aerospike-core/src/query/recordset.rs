@@ -458,6 +458,9 @@ mod tests {
             .collect();
         block_on(rs.push_batch(entries)).unwrap();
 
+        // The stream is one handle on the recordset and `rs` stays another,
+        // as when an application keeps the recordset beside its stream.
+        #[allow(clippy::redundant_clone)]
         let mut stream = rs.clone().into_stream();
         block_on(stream.ready());
         // A second wait has nothing to wait for.

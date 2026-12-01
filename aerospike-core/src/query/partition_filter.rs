@@ -14,7 +14,9 @@
 // the License.
 
 use crate::cluster::node;
-use crate::query::{PartitionSlot, PartitionStatus};
+use crate::query::PartitionSlot;
+#[cfg(feature = "serialization")]
+use crate::query::PartitionStatus;
 use crate::Key;
 
 use std::sync::atomic::AtomicBool;
