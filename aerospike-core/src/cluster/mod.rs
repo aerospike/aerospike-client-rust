@@ -869,24 +869,6 @@ impl Cluster {
         self.seeds.store(Arc::new(seeds));
     }
 
-    /// Walks the discovered peer list and validates each peer host until one
-    /// connects, creating a new `Node` for the first successful host. Split
-    /// out from the parser so the network-bound validation step can stay
-    /// async.
-    ///
-    /// Tracks per-source-node "every peer materialized" so the caller can
-    /// commit each parsing node's `peers-generation`. If any peer parsed by
-    /// node X is unreachable, X's pending generation is invalidated and the
-    /// next tend will re-parse and retry.
-    ///
-    /// A peer without an alternate address (under `use_services_alternate`)
-    /// and a peer whose translated address collides with another peer's or
-    /// a live node's are logged and skipped the same way: no node, and the
-    /// parsing node's generation stays pending, so the next tend retries.
-    ///
-    /// Only a peer's first validation is awaited here. A peer that failed is
-    /// retried in the background, a fresh attempt each tend, and joins on the
-    /// tend after one validates.
     /// The address `key` (`name:port`) last validated on.
     pub(crate) fn valid_address(&self, key: &str) -> Option<String> {
         lock(&self.valid_addresses).get(key).cloned()
@@ -1016,6 +998,24 @@ impl Cluster {
         Some((Arc::clone(node), moved))
     }
 
+    /// Walks the discovered peer list and validates each peer host until one
+    /// connects, creating a new `Node` for the first successful host. Split
+    /// out from the parser so the network-bound validation step can stay
+    /// async.
+    ///
+    /// Tracks per-source-node "every peer materialized" so the caller can
+    /// commit each parsing node's `peers-generation`. If any peer parsed by
+    /// node X is unreachable, X's pending generation is invalidated and the
+    /// next tend will re-parse and retry.
+    ///
+    /// A peer without an alternate address (under `use_services_alternate`)
+    /// and a peer whose translated address collides with another peer's or
+    /// a live node's are logged and skipped the same way: no node, and the
+    /// parsing node's generation stays pending, so the next tend retries.
+    ///
+    /// Only a peer's first validation is awaited here. A peer that failed is
+    /// retried in the background, a fresh attempt each tend, and joins on the
+    /// tend after one validates.
     async fn materialize_peers(self: &Arc<Self>, peers: &Peers) {
         let peers_list = peers.peers_list();
         // Reset the working set; we've taken a copy of what was in there.
