@@ -61,11 +61,12 @@ use std::borrow::Cow;
 
 static CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Consecutive tend failures after which a node whose advertised name has
-/// other addresses is validated afresh through that name. The same count at
-/// which a node with no peers referencing it is removed, so a node moves only
-/// once it has failed for as long as it takes to be given up on.
-const FAILOVER_FAILURES: usize = 5;
+/// Consecutive failed tends after which a node reached through a hostname is
+/// tried on another address of that name. Three tends tell a node that is
+/// gone from one that missed a beat; what keeps a move from disturbing an
+/// ordinary cluster is its bounds, one address a tend within half the tend
+/// interval, not a longer wait.
+const MOVE_FAILED_TENDS: usize = 3;
 
 /// Per-namespace partition data.
 /// Contains replicated node arrays, SC mode flag, and regime tracking.
@@ -141,6 +142,10 @@ pub struct Cluster {
     tend_count: std::sync::atomic::AtomicUsize,
 
     /// Closed by `close()`; a message wakes the tend thread for an early tend.
+    /// The address each seed or peer host last validated on, by
+    /// `name:port`: the first one tried the next time the name resolves to
+    /// several.
+    valid_addresses: std::sync::Mutex<HashMap<String, String>>,
     tend_channel: Mutex<Sender<()>>,
     /// Peers that failed validation, retried in the background.
     peer_retries: PeerRetries,
@@ -373,6 +378,7 @@ impl Cluster {
             replica_index: AtomicIsize::new(0),
             tend_count: std::sync::atomic::AtomicUsize::new(0),
 
+            valid_addresses: std::sync::Mutex::new(HashMap::new()),
             tend_channel: Mutex::new(tx),
             peer_retries: PeerRetries::default(),
             tend_task: std::sync::Mutex::new(None),
@@ -544,6 +550,13 @@ impl Cluster {
             });
             futures::future::join_all(refresh_tasks).await;
 
+            // A node that has failed three tends running is tried on another
+            // address of its hostname.
+            let moved = self.refresh_addresses(&nodes).await;
+            if moved && seed_only && self.initialized.load(Ordering::Relaxed) {
+                self.cluster_view_changed();
+            }
+
             // Phases 2 + 3 + commit are skipped under `seed_only_cluster`:
             // peer discovery is the very thing the option disables. We
             // also skip removal so a transient seed failure doesn't
@@ -571,7 +584,7 @@ impl Cluster {
                     self.materialize_peers(&peers).await;
 
                     // Decide which existing nodes can be dropped.
-                    self.find_nodes_to_remove(&peers);
+                    self.find_nodes_to_remove(&peers).await;
 
                     let nodes_to_remove = peers.get_nodes_to_remove();
                     if !nodes_to_remove.is_empty() {
@@ -615,7 +628,9 @@ impl Cluster {
                 // constructor's tends is the starting view and is not
                 // notified.
                 if self.initialized.load(Ordering::Relaxed)
-                    && (peers.address_changed() || Self::sorted_names(&self.nodes()) != names_before)
+                    && (moved
+                        || peers.address_changed()
+                        || Self::sorted_names(&self.nodes()) != names_before)
                 {
                     self.cluster_view_changed();
                 }
@@ -834,6 +849,135 @@ impl Cluster {
     /// Only a peer's first validation is awaited here. A peer that failed is
     /// retried in the background, a fresh attempt each tend, and joins on the
     /// tend after one validates.
+    /// The address `key` (`name:port`) last validated on.
+    pub(crate) fn valid_address(&self, key: &str) -> Option<String> {
+        lock(&self.valid_addresses).get(key).cloned()
+    }
+
+    /// Records the address a host validated on.
+    pub(crate) fn remember_valid_address(&self, key: String, address: String) {
+        lock(&self.valid_addresses).insert(key, address);
+    }
+
+    /// Moves each node that has failed [`MOVE_FAILED_TENDS`] tends running
+    /// to another address of the hostname it was reached through, when one
+    /// answers as the same node. Returns whether any node moved.
+    ///
+    /// A hostname with several addresses (a `PrivateLink` endpoint, a
+    /// round-robin name) keeps resolving when the address a node is on stops
+    /// answering. The node is pinned to that address, so without this it
+    /// fails until it is removed, and comes back only by rediscovery. The
+    /// move is bounded so that it costs an ordinary cluster nothing: one
+    /// address a tend for each node, the connect and the validation together
+    /// within half the tend interval (less when the connect timeout is
+    /// shorter), and only an address that answers with the node's own name
+    /// and collides with no other node. The node at the new address takes
+    /// the old one's place in this same tend, so the cluster never holds two
+    /// nodes of one name. Mirrors the Java client's `Node.refreshAddress`.
+    async fn refresh_addresses(self: &Arc<Self>, nodes: &[Arc<Node>]) -> bool {
+        let policy = self.client_policy();
+        let limit = policy
+            .connect_timeout()
+            .min(Duration::from_millis(u64::from(policy.tend_interval) / 2));
+
+        let attempts = nodes
+            .iter()
+            .filter(|node| node.is_active() && node.failed_tends() >= MOVE_FAILED_TENDS)
+            .map(|node| self.move_node(node, limit));
+        let moves: Vec<(Arc<Node>, Arc<Node>)> = futures::future::join_all(attempts)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let mut moved = false;
+        for (old, new) in moves {
+            // Checked against the cluster as the earlier moves of this tend
+            // left it: two nodes must not move onto one address.
+            let taken = self.nodes().iter().any(|other| {
+                other.name() != new.name()
+                    && other.is_active()
+                    && other.failures() == 0
+                    && same_address(&other.host(), &new.host())
+            });
+            if taken {
+                new.close();
+                continue;
+            }
+            info!(
+                "Move node {} {} from {} to {}",
+                old.name(),
+                old.cached_hostname().unwrap_or_default(),
+                old.host(),
+                new.host()
+            );
+            // The old node goes first, so no reader of the node list finds
+            // two nodes of one name.
+            self.remove_nodes_and_aliases(vec![old]);
+            self.add_nodes_and_aliases(&[new]);
+            moved = true;
+        }
+        moved
+    }
+
+    /// One move attempt for `node`: the node validated at the next address
+    /// of its hostname, or `None` when there is no other address, the
+    /// address does not answer in time, it answers as another node, or
+    /// another node is already there.
+    async fn move_node(&self, node: &Arc<Node>, limit: Duration) -> Option<(Arc<Node>, Arc<Node>)> {
+        let hostname = node.cached_hostname()?.to_string();
+        let host = node.host();
+        // The lookup is the platform resolver's, outside the bound.
+        let addresses: Vec<String> = aerospike_rt::lookup_host(&hostname, host.port)
+            .await
+            .ok()?
+            .into_iter()
+            .map(|addr| addr.ip().to_string())
+            .collect();
+        let address = node.next_move_address(&addresses)?;
+        let tls_name = host.tls_name.clone().unwrap_or_default();
+        let alias = Host::new_tls(&address, &tls_name, host.port);
+        let named = Host::new_tls(&hostname, &tls_name, host.port);
+
+        let mut nv = NodeValidator::new(self.client_policy());
+        if let Err(err) = nv.validate_address(self, &named, &alias, limit).await {
+            debug!("Address {alias} of {hostname} failed: {err}");
+            return None;
+        }
+        if nv.name != node.name() {
+            debug!(
+                "Address {alias} of {hostname} is node {}, not node {}",
+                nv.name,
+                node.name()
+            );
+            return None;
+        }
+        let colliding = self.nodes().into_iter().find(|other| {
+            other.name() != node.name()
+                && other.is_active()
+                && other.failures() == 0
+                && same_address(&other.host(), &alias)
+        });
+        if let Some(other) = colliding {
+            warn!(
+                "{}",
+                Error::translation_collision(
+                    node.name(),
+                    other.name(),
+                    &alias,
+                    &self.translator_name()
+                )
+            );
+            return None;
+        }
+
+        let moved = Arc::new(self.create_node(nv).await);
+        if let Some(advertised) = node.advertised() {
+            moved.update_advertised(advertised);
+        }
+        Some((Arc::clone(node), moved))
+    }
+
     async fn materialize_peers(self: &Arc<Self>, peers: &Peers) {
         let peers_list = peers.peers_list();
         // Reset the working set; we've taken a copy of what was in there.
@@ -1119,11 +1263,8 @@ impl Cluster {
             //   `node.failures <= 0 || node.address.isLoopbackAddress()`.
             // A node bound to localhost is not replaced by a peer reachable
             // via a different address over a stale failure or two, so we
-            // treat it as "still us" and skip the host-match scan. Once it
-            // has failed as many tends as any other node needs to move, it
-            // takes the scan below like any other node.
-            let failing_over = node.failures() >= FAILOVER_FAILURES;
-            if node.failures() == 0 || (node_address_is_loopback(&node) && !failing_over) {
+            // treat it as "still us" and skip the host-match scan.
+            if node.failures() == 0 || node_address_is_loopback(&node) {
                 // Node is healthy (or localhost) — no need to update IP.
                 node.increment_reference_count();
                 return true;
@@ -1131,75 +1272,40 @@ impl Cluster {
 
             // Node has failures — check if any peer host points at the
             // same address. Direct name match is cheap and covers the
-            // common case; cached-hostname match handles the previous
-            // tend's resolution; DNS resolution is the fallback.
-            //
-            // A node that keeps failing on the address it is pinned to,
-            // while a name a peer advertises for it also resolves to other
-            // addresses, is validated afresh through that name: the
-            // validation races every address, so the node moves to one
-            // that answers, and the validated peer replaces it.
+            // common case; the hostname the node was reached through, or
+            // matched to on an earlier tend, is the next; DNS resolution is
+            // the fallback. A node on a hostname is moved to another address
+            // of the name by `refresh_addresses` only, so a peer that
+            // advertises that name is the node itself, wherever the name
+            // points now.
             let node_host = node.host();
             for host in &peer.hosts {
                 if host.port != node_host.port {
                     continue;
                 }
 
-                if host.name == node_host.name {
-                    // Advertised as the pinned address itself: nowhere else
-                    // to go.
+                if host.name == node_host.name
+                    || node.cached_hostname().is_some_and(|cached| cached == host.name)
+                {
                     node.increment_reference_count();
                     return true;
                 }
 
-                let cached = node
-                    .cached_hostname()
-                    .is_some_and(|cached| cached == host.name);
-                if cached && !failing_over {
-                    node.increment_reference_count();
-                    return true;
-                }
-
-                match aerospike_rt::lookup_host(host.name.as_str(), host.port).await {
-                    Ok(addrs) => {
-                        let mut pinned = false;
-                        let mut others = false;
-                        for addr in addrs {
-                            let same = addr.ip().to_string() == node_host.name;
-                            pinned |= same || addr.ip().is_loopback();
-                            others |= !same;
-                        }
-                        if pinned {
-                            // Cache for next tend so we don't pay the
-                            // resolution cost again.
-                            node.cache_hostname(host.name.clone());
-                            if failing_over && others {
-                                warn!(
-                                    "Node `{}` at `{}` failed {} tends and `{}` resolves to \
-                                     other addresses: validating it afresh through that name",
-                                    node.name(),
-                                    node_host,
-                                    node.failures(),
-                                    host.name
-                                );
-                                break;
-                            }
-                            node.increment_reference_count();
-                            return true;
-                        }
-                    }
-                    // A name that matched before but cannot be resolved now
-                    // is not evidence the node moved: keep it.
-                    Err(_) if cached => {
+                if let Ok(addrs) = aerospike_rt::lookup_host(host.name.as_str(), host.port).await {
+                    if addrs
+                        .iter()
+                        .any(|addr| addr.ip().to_string() == node_host.name || addr.ip().is_loopback())
+                    {
+                        // Cache for next tend so we don't pay the
+                        // resolution cost again.
+                        node.cache_hostname(host.name.clone());
                         node.increment_reference_count();
                         return true;
                     }
-                    Err(_) => {}
                 }
             }
 
-            // Host mismatch on a failing node, or a failing node whose name
-            // has other addresses — this peer should replace it.
+            // Host mismatch on a failing node — this peer should replace it.
             peer.replace_node = Some(node);
         }
 
@@ -2409,7 +2515,7 @@ impl Cluster {
     ///   refreshes also failed (refreshCount == 0).
     /// - Multi-node clusters: remove if referenceCount == 0 (not referenced by
     ///   any peer) AND either failing or not in partition map.
-    fn find_nodes_to_remove(&self, peers: &Peers) {
+    async fn find_nodes_to_remove(&self, peers: &Peers) {
         let refresh_count = peers.refresh_count();
         let nodes = self.nodes();
 
@@ -2443,8 +2549,9 @@ impl Cluster {
                     {
                         peers.add_node_to_remove(node.clone());
                     }
-                } else if !peers.contains_node_to_remove(node) {
-                    // Node not responding. Remove it.
+                } else if !peers.contains_node_to_remove(node) && !node.has_move_candidate().await {
+                    // Node not responding, and its hostname has no other
+                    // address left to move it to. Remove it.
                     peers.add_node_to_remove(node.clone());
                 }
             }

@@ -12,8 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::str;
 use std::vec::Vec;
+
+use aerospike_rt::time::{Duration, Instant};
+use futures::future::Either;
+use futures::stream::{FuturesUnordered, StreamExt};
 
 use crate::cluster::version_parser::{Version, VersionParser};
 use crate::cluster::Cluster;
@@ -60,7 +66,18 @@ pub struct NodeValidator {
     /// will never name it, so once peers appear it cannot be rediscovered
     /// after a failure; the node logs that when it happens.
     pub alternate_missing: bool,
+    /// The name the node was reached through, when that was a hostname and
+    /// the node is kept on the address the name resolved to. A node that
+    /// stops answering there can be moved to another address of this name.
+    pub hostname: Option<String>,
 }
+
+/// How long a connect to one address of a hostname is given before the next
+/// address is started beside it. Long enough that a healthy address has
+/// answered, so a host whose first address is up makes one connect, and
+/// short enough that an address that swallows the connect does not hold a
+/// new node back for a connect timeout.
+pub const STAGGER_DELAY: Duration = Duration::from_millis(250);
 
 /// Normalizes a `cluster-name` info value: a server without a configured
 /// cluster name answers `null` (or nothing), which is "no name", not a name.
@@ -85,6 +102,7 @@ impl NodeValidator {
             detect_load_balancer: false,
             seed: false,
             alternate_missing: false,
+            hostname: None,
         }
     }
 
@@ -101,17 +119,52 @@ impl NodeValidator {
         nv
     }
 
-    #[allow(clippy::option_if_let_else)]
+    /// Validates the node behind `host`.
+    ///
+    /// A name with one address is validated on it. A name with several (a
+    /// `PrivateLink` endpoint has one per zone) is not walked one address
+    /// after another, each with a full connect timeout: an unreachable
+    /// address ahead of the live one would hold a new node back for that
+    /// long, and the tend with it. The addresses are connected in turn a
+    /// short step apart ([`connect_first`]), the one that validated last
+    /// time first, and the first that connects is validated. For a peer the
+    /// connects end by the tend interval, so one host cannot hold the tend
+    /// for longer; a seed has no such bound, since nothing waits behind it
+    /// but the caller. Mirrors the Java client's `validateNode` and
+    /// `seedNode`.
     pub async fn validate_node(&mut self, cluster: &Cluster, host: &Host) -> Result<()> {
         self.resolve_aliases(host)
             .await
             .map_err(|e| e.chain_error("Failed to resolve host aliases"))?;
 
+        let key = format!("{}:{}", host.name, host.port);
+        let mut remaining = prefer_address(self.aliases(), cluster.valid_address(&key).as_deref());
+        let count = remaining.len();
+        let staggered = count > 1;
+        let timeout = self.client_policy.connect_timeout();
+        let tend_interval = Duration::from_millis(u64::from(self.client_policy.tend_interval));
+        let deadline = (staggered && !self.seed).then(|| Instant::now() + tend_interval);
+
         let mut last_err = None;
-        for alias in &self.aliases() {
-            match self.validate_alias(cluster, alias).await {
+        loop {
+            let alias = if staggered {
+                let connected =
+                    connect_first(&mut remaining, timeout, deadline, STAGGER_DELAY, probe).await;
+                match connected {
+                    Some(alias) => alias,
+                    None => break,
+                }
+            } else if remaining.is_empty() {
+                break;
+            } else {
+                remaining.remove(0)
+            };
+
+            match self.validate_alias(cluster, &alias).await {
                 Ok(()) => {
-                    promote_alias(&mut self.aliases, alias);
+                    promote_alias(&mut self.aliases, &alias);
+                    self.set_hostname(host, &alias);
+                    cluster.remember_valid_address(key, alias.name);
                     return Ok(());
                 }
                 Err(err) => {
@@ -121,10 +174,51 @@ impl NodeValidator {
             }
         }
 
-        match last_err {
-            Some(err) => Err(err),
-            None => unreachable!(),
+        Err(last_err.unwrap_or_else(|| {
+            let bound = if deadline.is_some() {
+                format!(" within tend interval {}ms", tend_interval.as_millis())
+            } else {
+                String::new()
+            };
+            Error::connection(format!(
+                "No connection to {host} completed for {count} addresses with connect timeout \
+                 {}ms{bound}",
+                timeout.as_millis()
+            ))
+        }))
+    }
+
+    /// Validates the node at one address of `host`, a hostname, within
+    /// `limit` for the connect, the login and the info request together: the
+    /// step that moves a failing node to another address of its name.
+    pub async fn validate_address(
+        &mut self,
+        cluster: &Cluster,
+        host: &Host,
+        alias: &Host,
+        limit: Duration,
+    ) -> Result<()> {
+        self.aliases = vec![alias.clone()];
+        match aerospike_rt::timeout(limit, self.validate_alias(cluster, alias)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(Error::timeout(format!(
+                    "Validation of {alias} did not finish within {}ms",
+                    limit.as_millis()
+                )))
+            }
         }
+        self.set_hostname(host, alias);
+        Ok(())
+    }
+
+    /// Keeps the name the node was reached through, when it is a hostname
+    /// and the node stays on the address that answered. A node that load
+    /// balancer detection or a clear-address switch put elsewhere is no
+    /// longer at an address of that name.
+    fn set_hostname(&mut self, host: &Host, alias: &Host) {
+        self.hostname = (is_hostname(&host.name) && self.aliases.first() == Some(alias))
+            .then(|| host.name.clone());
     }
 
     pub fn aliases(&self) -> Vec<Host> {
@@ -533,6 +627,114 @@ impl NodeValidator {
 /// the real backend behind a load balancer; the answering alias is then the
 /// address the node must *not* be built on, and the list stays as the swap
 /// left it.
+/// Whether `name` is a hostname, not an address literal.
+pub fn is_hostname(name: &str) -> bool {
+    !name.contains(':') && name.chars().any(|c| c != '.' && !c.is_ascii_digit())
+}
+
+/// The addresses of a name in the order they are tried: the one that last
+/// validated first, when the name still resolves to it, then DNS order.
+fn prefer_address(mut addresses: Vec<Host>, preferred: Option<&str>) -> Vec<Host> {
+    if let Some(at) = preferred.and_then(|ip| addresses.iter().position(|a| a.name == ip)) {
+        let first = addresses.remove(at);
+        addresses.insert(0, first);
+    }
+    addresses
+}
+
+/// A bare TCP connect to an address, dropped as soon as it is made: whether
+/// the address is there to be validated.
+async fn probe(address: Host) -> std::io::Result<()> {
+    let ip: IpAddr = address
+        .name
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    aerospike_rt::net::TcpStream::connect(SocketAddr::new(ip, address.port))
+        .await
+        .map(drop)
+}
+
+/// Returns the first of `addresses` whose connect completes, or `None` when
+/// every connect fails or times out.
+///
+/// Connects are started one at a time in list order: the next one when
+/// `stagger` has passed since the last was started, or at once when an
+/// earlier connect fails. The earlier ones keep running beside it. Each
+/// connect has the whole `timeout`, cut short by `deadline` when there is
+/// one, and none is started once the deadline has passed. The connects still
+/// running when one completes are dropped, which closes them.
+///
+/// The returned address and the addresses whose connect failed are removed
+/// from the list; one still connecting stays, so a caller whose validation
+/// of the returned address fails can call again for the rest.
+pub async fn connect_first<C, F>(
+    addresses: &mut Vec<Host>,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    stagger: Duration,
+    connect: C,
+) -> Option<Host>
+where
+    C: Fn(Host) -> F,
+    F: Future<Output = std::io::Result<()>>,
+{
+    let mut pending = FuturesUnordered::new();
+    let mut started: Vec<Host> = Vec::new();
+    // The earliest the next connect may start.
+    let mut start_at = Instant::now();
+
+    loop {
+        let now = Instant::now();
+        let open = deadline.is_none_or(|deadline| now < deadline);
+        let candidate = addresses.iter().find(|a| !started.contains(a)).cloned();
+
+        if let (true, Some(address)) = (open && now >= start_at, candidate.clone()) {
+            let limit = deadline.map_or(timeout, |deadline| {
+                timeout.min(deadline.saturating_duration_since(now))
+            });
+            let attempt = connect(address.clone());
+            started.push(address.clone());
+            pending.push(async move {
+                let connected = matches!(aerospike_rt::timeout(limit, attempt).await, Ok(Ok(())));
+                (address, connected)
+            });
+            start_at = now + stagger;
+            continue;
+        }
+
+        // Another connect is due later, unless the deadline comes first.
+        let more =
+            open && candidate.is_some() && deadline.is_none_or(|deadline| start_at < deadline);
+        if pending.is_empty() && !more {
+            return None;
+        }
+
+        let wait = start_at.saturating_duration_since(now);
+        let completed = if pending.is_empty() {
+            aerospike_rt::sleep(wait).await;
+            continue;
+        } else if more {
+            let next_start = Box::pin(aerospike_rt::sleep(wait));
+            match futures::future::select(pending.next(), next_start).await {
+                Either::Left((completed, _)) => completed,
+                Either::Right(_) => continue,
+            }
+        } else {
+            pending.next().await
+        };
+
+        if let Some((address, connected)) = completed {
+            addresses.retain(|a| *a != address);
+            if connected {
+                return Some(address);
+            }
+            debug!("Address {address} failed to connect");
+            // A failed connect lets the next one start at once.
+            start_at = Instant::now();
+        }
+    }
+}
+
 fn promote_alias(aliases: &mut Vec<Host>, answered: &Host) {
     if let Some(pos) = aliases.iter().position(|a| a == answered) {
         if pos != 0 {
@@ -607,5 +809,187 @@ mod promote_alias_tests {
         let mut aliases = hosts(&["127.0.0.1"]);
         promote_alias(&mut aliases, &Host::new_tls("::1", "tls-name", 3151));
         assert_eq!(aliases, hosts(&["127.0.0.1"]));
+    }
+}
+
+#[cfg(test)]
+mod address_order_tests {
+    use super::{is_hostname, prefer_address};
+    use crate::net::Host;
+
+    fn hosts(names: &[&str]) -> Vec<Host> {
+        names.iter().map(|name| Host::new(name, 3000)).collect()
+    }
+
+    #[test]
+    fn the_address_that_validated_last_is_tried_first() {
+        let dns = hosts(&["10.0.0.1", "10.0.0.2", "10.0.0.3"]);
+        assert_eq!(
+            prefer_address(dns.clone(), Some("10.0.0.3")),
+            hosts(&["10.0.0.3", "10.0.0.1", "10.0.0.2"]),
+            "the rest keep DNS order"
+        );
+        assert_eq!(prefer_address(dns.clone(), None), dns);
+        assert_eq!(
+            prefer_address(dns.clone(), Some("10.0.0.9")),
+            dns,
+            "an address the name no longer resolves to is not tried"
+        );
+    }
+
+    #[test]
+    fn a_hostname_is_told_from_an_address() {
+        for name in ["localhost", "a.example.com", "node-1", "10.0.0.x"] {
+            assert!(is_hostname(name), "{name}");
+        }
+        for name in ["10.0.0.1", "::1", "fe80::1", "2001:db8::2"] {
+            assert!(!is_hostname(name), "{name}");
+        }
+    }
+}
+
+/// The staggered connect, with the connects scripted: how long each address
+/// takes and whether it connects. Real time, with a short stagger.
+#[cfg(all(test, feature = "rt-tokio"))]
+mod connect_first_tests {
+    use super::connect_first;
+    use crate::net::Host;
+    use aerospike_rt::time::{Duration, Instant};
+    use std::sync::{Arc, Mutex};
+
+    const STAGGER: Duration = Duration::from_millis(60);
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Connects(u64),
+        Fails(u64),
+        Hangs,
+    }
+
+    fn hosts(names: &[&str]) -> Vec<Host> {
+        names.iter().map(|name| Host::new(name, 3000)).collect()
+    }
+
+    /// What one call did: the address returned, the addresses left in the
+    /// list, when each connect was started (milliseconds from the call) and
+    /// how long the call took.
+    type Run = (Option<String>, Vec<String>, Vec<(String, u128)>, Duration);
+
+    /// Runs `connect_first` over `script`, one outcome per address in list
+    /// order.
+    fn run(script: &[(&str, Outcome)], timeout: Duration, deadline: Option<Duration>) -> Run {
+        let runtime = aerospike_rt::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut list = hosts(&script.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+            let outcomes: Vec<(String, Outcome)> =
+                script.iter().map(|(name, o)| ((*name).to_string(), *o)).collect();
+            let started = Arc::new(Mutex::new(Vec::new()));
+            let begin = Instant::now();
+            let connect = |address: Host| {
+                let outcome = outcomes.iter().find(|(name, _)| *name == address.name).unwrap().1;
+                started
+                    .lock()
+                    .unwrap()
+                    .push((address.name, begin.elapsed().as_millis()));
+                async move {
+                    match outcome {
+                        Outcome::Connects(ms) => {
+                            aerospike_rt::sleep(Duration::from_millis(ms)).await;
+                            Ok(())
+                        }
+                        Outcome::Fails(ms) => {
+                            aerospike_rt::sleep(Duration::from_millis(ms)).await;
+                            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                        }
+                        Outcome::Hangs => std::future::pending().await,
+                    }
+                }
+            };
+            let deadline = deadline.map(|d| begin + d);
+            let first = connect_first(&mut list, timeout, deadline, STAGGER, connect).await;
+            let took = begin.elapsed();
+            let left = list.into_iter().map(|h| h.name).collect();
+            let started = started.lock().unwrap().clone();
+            (first.map(|h| h.name), left, started, took)
+        })
+    }
+
+    #[test]
+    fn a_first_address_that_answers_is_the_only_connect() {
+        let (first, left, started, took) =
+            run(&[("a", Outcome::Connects(5)), ("b", Outcome::Connects(5))], TIMEOUT, None);
+        assert_eq!(first.as_deref(), Some("a"));
+        assert_eq!(left, vec!["b"]);
+        assert_eq!(started.len(), 1, "the second address was never dialled: {started:?}");
+        assert!(took < STAGGER, "{took:?}");
+    }
+
+    #[test]
+    fn a_silent_first_address_costs_one_stagger_not_a_connect_timeout() {
+        let (first, left, started, took) =
+            run(&[("dead", Outcome::Hangs), ("live", Outcome::Connects(5))], TIMEOUT, None);
+        assert_eq!(first.as_deref(), Some("live"));
+        assert_eq!(left, vec!["dead"], "a connect still running stays for another call");
+        assert_eq!(started[1].0, "live");
+        assert!(started[1].1 >= STAGGER.as_millis(), "started a stagger later: {started:?}");
+        assert!(took < STAGGER * 4, "one stagger, not {TIMEOUT:?}: {took:?}");
+    }
+
+    #[test]
+    fn an_address_that_refuses_starts_the_next_at_once() {
+        let (first, left, started, took) =
+            run(&[("refuses", Outcome::Fails(5)), ("live", Outcome::Connects(5))], TIMEOUT, None);
+        assert_eq!(first.as_deref(), Some("live"));
+        assert!(left.is_empty(), "a failed address leaves the list: {left:?}");
+        assert!(started[1].1 < STAGGER.as_millis(), "no wait for the stagger: {started:?}");
+        assert!(took < STAGGER, "{took:?}");
+    }
+
+    #[test]
+    fn a_slow_earlier_address_can_still_win() {
+        // The first connects after the second was started, and before it.
+        let script = [("slow", Outcome::Connects(80)), ("slower", Outcome::Connects(500))];
+        let (first, left, started, _) = run(&script, TIMEOUT, None);
+        assert_eq!(first.as_deref(), Some("slow"), "the earlier connect kept running");
+        assert_eq!(started.len(), 2);
+        assert_eq!(left, vec!["slower"]);
+    }
+
+    #[test]
+    fn every_address_failing_is_no_address() {
+        let script = [("a", Outcome::Fails(5)), ("b", Outcome::Fails(5)), ("c", Outcome::Fails(5))];
+        let (first, left, started, took) = run(&script, TIMEOUT, None);
+        assert_eq!(first, None);
+        assert!(left.is_empty());
+        assert_eq!(started.len(), 3);
+        assert!(took < STAGGER * 2, "each failure starts the next: {took:?}");
+    }
+
+    #[test]
+    fn each_connect_has_the_whole_timeout() {
+        let timeout = Duration::from_millis(150);
+        let (first, left, started, took) =
+            run(&[("a", Outcome::Hangs), ("b", Outcome::Hangs)], timeout, None);
+        assert_eq!(first, None);
+        assert!(left.is_empty(), "a connect that timed out leaves the list: {left:?}");
+        assert_eq!(started.len(), 2);
+        // The second was started a stagger in and has its own full timeout.
+        assert!(took >= timeout + STAGGER, "{took:?}");
+        assert!(took < timeout * 3, "{took:?}");
+    }
+
+    #[test]
+    fn a_deadline_ends_the_attempt_and_starts_nothing_after_it() {
+        let deadline = Duration::from_millis(100);
+        let script = [("a", Outcome::Hangs), ("b", Outcome::Hangs), ("c", Outcome::Hangs)];
+        let (first, left, started, took) = run(&script, TIMEOUT, Some(deadline));
+        assert_eq!(first, None);
+        assert_eq!(started.len(), 2, "the third was due after the deadline: {started:?}");
+        assert_eq!(left, vec!["c"], "an address never dialled is not a failed one");
+        assert!(took >= deadline && took < deadline * 3, "the deadline, not {TIMEOUT:?}: {took:?}");
     }
 }

@@ -65,7 +65,15 @@ impl FakeNode {
 
     /// Start on `port`, to take over an address a peer already advertises.
     async fn start_at(name: &str, port: u16) -> FakeNode {
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        FakeNode::start_on(name, "127.0.0.1", port)
+            .await
+            .expect("the IPv4 loopback binds")
+    }
+
+    /// Start on one address only. `None` when it cannot be bound here (a
+    /// host without an IPv6 loopback).
+    async fn start_on(name: &str, ip: &str, port: u16) -> Option<FakeNode> {
+        let listener = TcpListener::bind((ip, port)).await.ok()?;
         let addr = listener.local_addr().unwrap();
         let mut table = HashMap::new();
         table.insert("node".to_string(), name.to_string());
@@ -91,7 +99,7 @@ impl FakeNode {
             listeners: Mutex::new(Vec::new()),
         };
         node.serve(listener);
-        node
+        Some(node)
     }
 
     /// Answer on another address too, at the same port. False when that
@@ -909,6 +917,130 @@ async fn a_failing_node_moves_to_another_address_of_its_name() {
     })
     .await;
     client.close().await.unwrap();
+}
+
+// The move is bounded: not before three tends have failed, the node at the
+// new address is the same node, and it takes the old one's place in the same
+// tend, so the client never holds two nodes of one name.
+#[aerospike_macro::test]
+async fn a_move_waits_three_tends_and_leaves_one_node_per_name() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    b.claims_no_partitions();
+    if !b.also_listen("::1").await {
+        eprintln!("skipped: no IPv6 loopback to give the name a second address");
+        return;
+    }
+    a.peers(&format!("[[BB9B,,[localhost:{}]]]", b.port()));
+    let policy = policy();
+    let client = connect(&policy, &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
+    let named_b = || client.nodes().into_iter().filter(|n| n.name() == "BB9B").collect::<Vec<_>>();
+    let old = named_b().remove(0);
+    let pinned = old.host();
+
+    b.cut(&pinned.name);
+    let cut_at = tokio::time::Instant::now();
+    let deadline = cut_at + Duration::from_secs(8);
+    let mut most = 0;
+    loop {
+        let now = named_b();
+        most = most.max(now.len());
+        if now.len() == 1 && now[0].host().name != pinned.name && now[0].is_active() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "node B never moved");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let took = cut_at.elapsed();
+
+    assert_eq!(most, 1, "two nodes of one name were held at once");
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
+    assert!(!old.is_active(), "the node at the old address was removed with the move");
+    // Three failed tends are at least two tend intervals apart.
+    let tend = Duration::from_millis(u64::from(policy.tend_interval));
+    assert!(took >= tend * 2 - Duration::from_millis(60), "moved after {took:?}, before three tends failed");
+    client.close().await.unwrap();
+}
+
+// A node no peer names moves too: the move is the node's own hostname's
+// doing, not a peer list's. Here the only node of the cluster.
+#[aerospike_macro::test]
+async fn a_lone_node_moves_to_another_address_of_its_name() {
+    let a = FakeNode::start("BB9A").await;
+    if !a.also_listen("::1").await {
+        eprintln!("skipped: no IPv6 loopback to give the name a second address");
+        return;
+    }
+    let client = Client::new(&policy(), &vec![Host::new("localhost", a.port())])
+        .await
+        .expect("client connects");
+    let node = || client.nodes().into_iter().find(|n| n.name() == "BB9A");
+    let pinned = node().unwrap().host();
+
+    a.cut(&pinned.name);
+    wait_for("the lone node moved to the other address", || {
+        node().is_some_and(|n| n.is_active() && n.host().name != pinned.name && n.failures() == 0)
+    })
+    .await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+    client.close().await.unwrap();
+}
+
+// An address of the name that answers as another node is not the node: no
+// move, and the other node does not join under this one's name.
+#[aerospike_macro::test]
+async fn a_node_does_not_move_to_an_address_that_answers_as_another_node() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    b.claims_no_partitions();
+    let Some(stranger) = FakeNode::start_on("BB9X", "::1", b.port()).await else {
+        eprintln!("skipped: no IPv6 loopback to give the name a second address");
+        return;
+    };
+    stranger.claims_no_partitions();
+    a.peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()));
+    let client = connect(&policy(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
+    let node_b = client.nodes().into_iter().find(|n| n.name() == "BB9B").unwrap();
+    // The name the node would move along: `localhost` is 127.0.0.1 and ::1.
+    node_b.cache_hostname("localhost".to_string());
+
+    b.cut("127.0.0.1");
+    wait_for("the other address was asked who it is", || stranger.received("node")).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let names = node_names(&client);
+    assert!(!names.contains(&"BB9X".to_string()), "{names:?}");
+    assert!(
+        client.nodes().iter().all(|n| n.host().name != "::1"),
+        "no node sits on the address that answered as another node"
+    );
+    client.close().await.unwrap();
+}
+
+// A name with several addresses, the first of which nothing listens on: the
+// refused connect starts the next address at once, and the node is validated
+// where it answers. Both orders, since which address the resolver lists
+// first is the platform's choice.
+#[aerospike_macro::test]
+async fn a_name_whose_first_address_is_dead_validates_on_the_next() {
+    for ip in ["127.0.0.1", "::1"] {
+        let Some(a) = FakeNode::start_on("BB9A", ip, 0).await else {
+            eprintln!("skipped {ip}: it cannot be bound here");
+            continue;
+        };
+        let started = tokio::time::Instant::now();
+        let client = Client::new(&policy(), &vec![Host::new("localhost", a.port())])
+            .await
+            .unwrap_or_else(|e| panic!("{}", format!("only {ip} answers: {e}")));
+        let took = started.elapsed();
+
+        assert_eq!(node_names(&client), vec!["BB9A"]);
+        assert_eq!(client.nodes()[0].host().name, ip);
+        assert!(took < Duration::from_millis(900), "{ip}: {took:?}, a connect timeout is 1 s");
+        client.close().await.unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------

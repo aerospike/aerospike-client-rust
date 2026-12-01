@@ -1062,6 +1062,8 @@ mod tests {
             detect_load_balancer: false,
             seed: false,
             alternate_missing: false,
+
+            hostname: None,
         });
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),

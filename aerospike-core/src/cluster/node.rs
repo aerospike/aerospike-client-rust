@@ -68,6 +68,15 @@ pub struct Node {
     /// so the next tend will reopen.
     tend_connection: AsyncMutex<Option<Connection>>,
     failures: AtomicUsize,
+    /// Consecutive tends in which this node's refresh failed. `failures`
+    /// can rise more than once a tend (a peers or partition fetch failing
+    /// after the refresh), so it does not count tends.
+    failed_tends: AtomicUsize,
+    /// The address of this node's hostname the last move attempt tried, so
+    /// the next attempt takes the one after it.
+    move_address: std::sync::Mutex<Option<String>>,
+    /// Move attempts since the node last answered.
+    move_tries: AtomicUsize,
 
     partition_generation: AtomicIsize,
     rebalance_generation: AtomicIsize,
@@ -183,6 +192,9 @@ impl Node {
             metrics,
             tend_connection: AsyncMutex::new(None),
             failures: AtomicUsize::new(0),
+            failed_tends: AtomicUsize::new(0),
+            move_address: std::sync::Mutex::new(None),
+            move_tries: AtomicUsize::new(0),
             error_rate_count: AtomicUsize::new(0),
             node_max_error_rate: AtomicUsize::new(client_policy.max_error_rate),
             partition_generation: AtomicIsize::new(-1),
@@ -208,9 +220,63 @@ impl Node {
             server_cluster_name: RwLock::new(nv.cluster_name.clone()),
             version: nv.version.clone(),
             rack_ids: AtomicArc::from(HashMap::new()),
-            hostname: std::sync::OnceLock::new(),
+            hostname: nv
+                .hostname
+                .clone()
+                .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
             advertised_hosts: std::sync::Mutex::new(None),
         }
+    }
+
+    /// What this node's peers last advertised for it, to hand to the node
+    /// that takes its place at another address.
+    pub(crate) fn advertised(&self) -> Option<Vec<Host>> {
+        crate::locks::lock(&self.advertised_hosts).clone()
+    }
+
+    /// Consecutive tends in which this node's refresh failed.
+    pub(crate) fn failed_tends(&self) -> usize {
+        self.failed_tends.load(Ordering::Relaxed)
+    }
+
+    /// The next address of this node's hostname to try moving to: the one
+    /// after the address tried last, skipping the address the node is on.
+    /// `None` when the name has no other address. Records the choice and
+    /// counts the try.
+    pub(crate) fn next_move_address(&self, addresses: &[String]) -> Option<String> {
+        let own = &self.host.name;
+        let mut tried = crate::locks::lock(&self.move_address);
+        let start = tried
+            .as_ref()
+            .and_then(|last| addresses.iter().position(|a| a == last))
+            .map_or(0, |at| at + 1);
+        let next = (0..addresses.len())
+            .map(|i| &addresses[(start + i) % addresses.len()])
+            .find(|a| *a != own)
+            .cloned()?;
+        *tried = Some(next.clone());
+        self.move_tries.fetch_add(1, Ordering::Relaxed);
+        Some(next)
+    }
+
+    /// Whether this node's hostname still has an address the node has not
+    /// tried to move to since it last answered. A failing node no peer names
+    /// is kept while it has one.
+    pub(crate) async fn has_move_candidate(&self) -> bool {
+        let Some(hostname) = self.cached_hostname() else {
+            return false;
+        };
+        if !self.is_active() {
+            return false;
+        }
+        let Ok(addresses) = aerospike_rt::lookup_host(hostname, self.host.port).await else {
+            return false;
+        };
+        let others = addresses
+            .iter()
+            .filter(|a| a.ip().to_string() != self.host.name)
+            .count();
+        self.move_tries.load(Ordering::Relaxed) < others
     }
 
     /// Records what peers advertise for this node. Returns `true` when an
@@ -310,6 +376,18 @@ impl Node {
             return Ok(());
         }
 
+        let result = self.refresh_once(peers).await;
+        if result.is_ok() {
+            self.failed_tends.store(0, Ordering::Relaxed);
+            self.move_tries.store(0, Ordering::Relaxed);
+            *crate::locks::lock(&self.move_address) = None;
+        } else {
+            self.failed_tends.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    async fn refresh_once(&self, peers: &Peers) -> Result<()> {
         let rack_aware = self.client_policy.rack_aware();
 
         self.responded.store(false, Ordering::Relaxed);
@@ -1258,6 +1336,8 @@ fn test_node_named(name: &str, version: crate::Version) -> Node {
         detect_load_balancer: false,
         seed: false,
         alternate_missing: false,
+
+        hostname: None,
     });
     let metrics = Arc::new(crate::metrics::NodeMetrics::new(
         crate::metrics::MetricsPolicy::default(),
@@ -1391,6 +1471,8 @@ mod node_tests {
             detect_load_balancer: false,
             seed: false,
             alternate_missing: false,
+
+            hostname: None,
         });
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),
@@ -1479,6 +1561,8 @@ mod node_tests {
             detect_load_balancer: false,
             seed: false,
             alternate_missing: false,
+
+            hostname: None,
         });
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),
@@ -1525,6 +1609,8 @@ mod node_tests {
             detect_load_balancer: false,
             seed: false,
             alternate_missing: false,
+
+            hostname: None,
         });
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),
@@ -1642,6 +1728,8 @@ mod pool_health_tests {
             detect_load_balancer: false,
             seed: false,
             alternate_missing: false,
+
+            hostname: None,
         });
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),

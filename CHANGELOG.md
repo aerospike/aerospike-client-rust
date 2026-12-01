@@ -58,6 +58,19 @@
     `tests/discovery/README.md`.
 
 * **Improvements**
+  * [CLIENT-5963] A seed or peer hostname that resolves to several addresses (a PrivateLink endpoint
+    resolves to one per zone) is no longer validated one address after another with a full connect
+    timeout each, which let one unreachable address hold a new node back, and the tend with it. The
+    addresses are connected a step apart: the one that last validated first, the next after 250 ms
+    or at once when one fails, and the first to connect is validated. A peer's connects end by the
+    tend interval; a seed's are bounded by the connect timeout only.
+  * [CLIENT-5963] A node reached through a hostname that fails three tends running is tried on
+    another address of that name: one address per tend, within the smaller of the connect timeout
+    and half the tend interval, and only an address that answers with the node's own name and
+    collides with no other node. The node at the new address takes the old one's place in the same
+    tend, so the client never holds two nodes of one name. This replaces the earlier move, which
+    waited five failures, needed a peer list to name the node, and validated afresh with a full
+    connect timeout per address; a node no peer names can now move too.
   * [CLIENT-5922] A scan or query no longer builds, walks and frees a status entry for every partition in its
     range before it reads a record. A partition's status is created when the partition first needs
     one, so a query over all 4,096 partitions that returns few records sets up 4,096 empty slots

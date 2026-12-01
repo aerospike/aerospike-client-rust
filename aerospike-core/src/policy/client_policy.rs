@@ -288,6 +288,15 @@ pub struct ClientPolicy {
     /// Applies everywhere the client opens a connection (seeding, tend,
     /// connection-pool growth, `min_conns_per_node` fill).
     ///
+    /// A hostname that resolves to several addresses does not cost one
+    /// connect timeout per unreachable address: its addresses are connected
+    /// 250 ms apart, the one that last validated first, and the first to
+    /// connect is used. Each of those connects has this timeout; for a peer
+    /// found on the tend they also end by the tend interval. A node that
+    /// fails three tends running is tried on another address of its
+    /// hostname, one address per tend, within the smaller of this timeout and
+    /// half the tend interval.
+    ///
     /// `0` (the default) falls back to [`timeout`](field@Self::timeout).
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub connect_timeout: u32,
