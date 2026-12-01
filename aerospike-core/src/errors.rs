@@ -923,6 +923,25 @@ impl Error {
         self
     }
 
+    /// Takes this error's cause out from under it, handing the cause the
+    /// node this error names when it names none itself. `Err(self)` when
+    /// there is no cause.
+    ///
+    /// For a wrapper whose only job was to say "this attempt failed": the
+    /// query executor reads a node stream's failure this way, so the error it
+    /// keeps is the timeout or server code itself.
+    pub(crate) fn into_cause(mut self) -> std::result::Result<Error, Error> {
+        match self.0.source.take() {
+            Some(mut cause) => {
+                if cause.0.node.is_none() {
+                    cause.0.node = self.0.node.take();
+                }
+                Ok(*cause)
+            }
+            None => Err(self),
+        }
+    }
+
     /// Set the reporting node, when not already known.
     #[must_use]
     pub(crate) fn with_node(mut self, node: impl Into<String>) -> Error {

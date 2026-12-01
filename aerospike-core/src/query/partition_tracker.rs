@@ -292,6 +292,9 @@ pub struct PartitionTracker {
     sleep_between_retries: Option<Duration>,
     iteration: usize,
     deadline: Option<Instant>,
+    /// The node failures that sent the query into another round, oldest
+    /// first: what the error says when the rounds run out.
+    errors: Vec<Error>,
 }
 
 impl PartitionTracker {
@@ -388,6 +391,7 @@ impl PartitionTracker {
             sleep_between_retries: policy.sleep_between_retries(),
             iteration: 1,
             deadline: policy.deadline(),
+            errors: Vec::new(),
         })
     }
 
@@ -553,6 +557,28 @@ impl PartitionTracker {
         list.iter_mut().find(|np| Arc::ptr_eq(&np.node, node))
     }
 
+    /// Records a node stream's failure that another round may get past.
+    pub(crate) fn add_error(&mut self, error: Error) {
+        self.errors.push(error);
+    }
+
+    /// The error of a query that ran out of rounds or of time, built as a
+    /// single-record command's is: `top` over the last node failure as its
+    /// cause, the earlier failures as sub-errors, and the last failing node
+    /// and the number of rounds made.
+    fn exhausted(&mut self, top: Error) -> Error {
+        let mut errors = std::mem::take(&mut self.errors);
+        let last = errors.pop();
+        let node = last.as_ref().and_then(|e| e.node().map(str::to_owned));
+        let rounds = u32::try_from(self.iteration).unwrap_or(u32::MAX);
+
+        match last {
+            Some(last) => last.wrap(top),
+            None => top,
+        }
+        .with_retry_context(rounds, node.as_deref(), errors)
+    }
+
     pub(crate) fn is_complete(
         &mut self,
         policy: impl StreamPolicy,
@@ -610,10 +636,10 @@ impl PartitionTracker {
 
         // Check if limits have been reached.
         if policy.max_retries() > 0 && self.iteration > policy.max_retries() {
-            return Err(Error::client_error(format!(
+            return Err(self.exhausted(Error::max_retries_exceeded(format!(
                 "Max retries exceeded: {}",
                 policy.max_retries()
-            )));
+            ))));
         }
 
         if let Some(deadline) = self.deadline {
@@ -624,7 +650,7 @@ impl PartitionTracker {
                     .unwrap_or(Duration::from_millis(0))
                 > deadline
             {
-                return Err(Error::timeout("Scan/Query timed out"));
+                return Err(self.exhausted(Error::timeout("Scan/Query timed out")));
             }
 
             let total_timeout = u64::from(policy.total_timeout());
@@ -698,6 +724,7 @@ impl PartitionTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::QueryPolicy;
 
     /// A random replica is refused before any partition is assigned, as the
     /// Java and C trackers do; every other replica builds a tracker.
@@ -734,6 +761,63 @@ mod tests {
                 "{replica:?}"
             );
         }
+    }
+
+    /// A tracker over all partitions with this retry budget and no deadline.
+    fn tracker_with(max_retries: usize) -> (PartitionTracker, QueryPolicy) {
+        let mut policy = QueryPolicy::default();
+        policy.base_policy.max_retries = max_retries;
+        policy.base_policy.total_timeout = 0;
+        let tracker = PartitionTracker::new(&policy, PartitionFilter::all(), &[]).unwrap();
+        (tracker, policy)
+    }
+
+    #[test]
+    fn running_out_of_rounds_reports_every_node_failure() {
+        let (mut tracker, policy) = tracker_with(2);
+        let failure = |node: &str| Error::timeout("socket timeout").with_node(node);
+
+        // Three rounds, each ending on a node timeout: the first two leave a
+        // round to try, the third does not.
+        tracker.add_error(failure("A 10.0.0.1:3000"));
+        assert!(matches!(tracker.is_complete(&policy, true, false), Ok(false)));
+        tracker.add_error(failure("A 10.0.0.1:3000"));
+        assert!(matches!(tracker.is_complete(&policy, true, false), Ok(false)));
+        tracker.add_error(failure("B 10.0.0.2:3000"));
+        let err = tracker.is_complete(&policy, true, false).unwrap_err();
+
+        assert_eq!(
+            err.client_result_code(),
+            Some(crate::ClientResultCode::MaxRetriesExceeded),
+            "{err}"
+        );
+        assert_eq!(err.result_code(), -11, "{err}");
+        assert_eq!(err.iteration(), Some(3), "three rounds were made: {err}");
+        assert_eq!(err.node(), Some("B 10.0.0.2:3000"), "the last node to fail: {err}");
+        assert_eq!(err.sub_errors().len(), 2, "the earlier rounds' failures: {err}");
+
+        let cause = err.cause().expect("the last failure is the cause");
+        assert!(matches!(cause.kind(), crate::ErrorKind::Timeout), "{cause}");
+        assert_eq!(cause.result_code(), 9, "{cause}");
+        assert!(err.to_string().contains("Max retries exceeded: 2"), "{err}");
+    }
+
+    #[test]
+    fn running_out_of_time_reports_the_node_failures_too() {
+        let mut policy = QueryPolicy::default();
+        policy.base_policy.total_timeout = 1;
+        let mut tracker = PartitionTracker::new(&policy, PartitionFilter::all(), &[]).unwrap();
+
+        std::thread::sleep(Duration::from_millis(5));
+        tracker.add_error(Error::connection("refused").with_node("A 10.0.0.1:3000"));
+        let err = tracker.is_complete(&policy, true, false).unwrap_err();
+
+        assert!(matches!(err.kind(), crate::ErrorKind::Timeout), "{err}");
+        assert_eq!(err.result_code(), 9, "the clock ran out, not the budget: {err}");
+        assert_eq!(err.node(), Some("A 10.0.0.1:3000"), "{err}");
+        assert_eq!(err.iteration(), Some(1), "{err}");
+        let cause = err.cause().expect("the node failure is the cause");
+        assert!(matches!(cause.kind(), crate::ErrorKind::Connection), "{cause}");
     }
 
     #[test]

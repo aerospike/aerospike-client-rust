@@ -2412,6 +2412,15 @@ impl Client {
                                 ) =>
                             {
                                 timed_out = true;
+                                // The node stream's one attempt failed in a
+                                // way another round may get past. What comes
+                                // back is the command loop's wrapper around
+                                // the failure itself (a socket timeout, a
+                                // refused connection, a server TIMEOUT), which
+                                // is what the tracker keeps: if the rounds
+                                // run out, the error says which node failed
+                                // and how, round by round.
+                                tracker.add_error(e.into_cause().unwrap_or_else(|e| e));
                             }
                             // A cancelled or aborted stream: its partitions
                             // still hold undelivered records, so the round

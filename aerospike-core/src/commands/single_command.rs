@@ -185,6 +185,33 @@ impl<'a> SingleCommand<'a> {
         // same way, so `iteration` agrees with the reference: one attempt
         // under `max_retries = 0` reports 1, not 2.
         loop {
+            // A streaming command gets one attempt here: its executor retries
+            // in rounds, and spends the retry budget there. So a failed
+            // attempt is neither retried nor counted against `max_retries`
+            // (with `max_retries = 0` that check would otherwise report a
+            // budget this loop never spent). The attempt's own error goes
+            // back under a timeout wrapper, the executor's cue for another
+            // round; the executor keeps the cause.
+            if iterations > 0 && !cmd.can_retry() {
+                if metrics_on {
+                    if let Some(n) = &last_node {
+                        n.metrics().incr_transaction_error();
+                    }
+                }
+                let err = Error::timeout("Timeout".to_string());
+                let tail = match last_err.take() {
+                    Some(e) => e.wrap(err),
+                    None => err,
+                };
+                return Err(finalize(
+                    tail,
+                    iterations_as_u32(iterations),
+                    commands_sent,
+                    last_node_addr,
+                    sub_errors,
+                ));
+            }
+
             // check for max retries
             if iterations >= effective_attempt {
                 // first attempt isn't a retry
@@ -212,28 +239,6 @@ impl<'a> SingleCommand<'a> {
 
             // Sleep before trying again, after the first iteration
             if iterations > 0 {
-                // DO NOT retry for streaming commands here. They retry in their own execution logic.
-                // DO NOT retry for any error other than network errors.
-                if !cmd.can_retry() {
-                    if metrics_on {
-                        if let Some(n) = &last_node {
-                            n.metrics().incr_transaction_error();
-                        }
-                    }
-                    let err = Error::timeout("Timeout".to_string());
-                    let tail = match last_err.take() {
-                        Some(e) => e.wrap(err),
-                        None => err,
-                    };
-                    return Err(finalize(
-                        tail,
-                        iterations_as_u32(iterations),
-                        commands_sent,
-                        last_node_addr,
-                        sub_errors,
-                    ));
-                }
-
                 // Advance the partition sequence for the retry. Only treat a
                 // client-side timeout as a timeout for partition sequencing —
                 // a server-reported TIMEOUT should still advance the sequence.

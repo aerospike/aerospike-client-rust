@@ -269,6 +269,60 @@ async fn scan_retry_after_a_stalled_consumer_delivers_no_record_twice() {
     );
 }
 
+/// A scan that runs out of retry rounds says what happened in them, the way
+/// a single-record command does: `MAX_RETRIES_EXCEEDED` on top, the last
+/// node's failure as its cause, the earlier rounds' failures as sub-errors,
+/// and the failing node and the number of rounds. The server paces the scan
+/// at one record a second, so every round's socket goes quiet for longer
+/// than the socket timeout. (The error was a bare "Max retries exceeded: 2",
+/// code -1, with no node and no cause.)
+#[aerospike_macro::test]
+async fn scan_out_of_retries_reports_the_node_failures() {
+    let client = common::singleton_client().await;
+    let namespace = common::namespace();
+    let set_name = create_test_set(client, 200).await;
+
+    let mut qpolicy = QueryPolicy::default();
+    qpolicy.records_per_second = 1;
+    qpolicy.base_policy.total_timeout = 0;
+    qpolicy.base_policy.socket_timeout = 150;
+    qpolicy.base_policy.max_retries = 2;
+    qpolicy.base_policy.sleep_between_retries = 0;
+
+    let started = Instant::now();
+    let stmt = Statement::new(namespace, &set_name, Bins::All);
+    let rs = client
+        .query(&qpolicy, PartitionFilter::all(), stmt)
+        .await
+        .unwrap();
+    let mut stream = rs.into_stream();
+    let mut failure = None;
+    while let Some(item) = stream.next().await {
+        if let Err(e) = item {
+            failure = Some(e);
+        }
+    }
+    let err = failure.expect("a scan paced past its socket timeout fails");
+
+    assert_eq!(
+        err.client_result_code(),
+        Some(ClientResultCode::MaxRetriesExceeded),
+        "{err}"
+    );
+    assert_eq!(err.result_code(), -11, "{err}");
+    assert_eq!(err.iteration(), Some(3), "max_retries = 2 is three rounds: {err}");
+    assert!(err.node().is_some(), "the node that failed last: {err}");
+    assert_eq!(err.sub_errors().len(), 2, "the first two rounds' failures: {err}");
+
+    let cause = err.cause().expect("the last round's failure");
+    assert!(matches!(cause.kind(), ErrorKind::Timeout), "{cause}");
+    assert_eq!(cause.result_code(), 9, "a socket timeout: {cause}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "three rounds of 150 ms, not a run to some other limit"
+    );
+}
+
 /// A query with `Replica::Random` is refused on the first call with a
 /// parameter error, as the Java and C clients do, instead of sending each
 /// partition to an arbitrary node and failing after the retry budget. Every

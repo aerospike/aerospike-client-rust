@@ -91,6 +91,13 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-5862] A query or scan that ran out of retry rounds failed with a bare "Max retries
+    exceeded: N" (code -1) that named no node and no cause. It now reports what a single-record
+    command does: `ClientResultCode::MaxRetriesExceeded` (-11) on top, the last node's failure as
+    its `cause` (a socket timeout, a refused connection, a server `TIMEOUT`), the earlier rounds'
+    failures as `sub_errors`, and `node` and `iteration` (the rounds made). A query that ran out of
+    its total timeout carries the same detail under its `TIMEOUT`. Code that matched the message, or
+    `ErrorKind::Client` with code -1, should match `ClientResultCode::MaxRetriesExceeded`.
   * [CLIENT-5861] A query or scan with `Replica::Random` sent each partition to an arbitrary node, which answered
     with the partition unavailable, and failed after the retry budget with "Max retries exceeded". It
     is refused on the first call with an invalid-argument error, "Invalid replica: Random", as the
