@@ -2676,3 +2676,566 @@ async fn query_resumes_from_a_serialized_cursor() {
         "{pages} pages for {RECORDS} records at 17 per page"
     );
 }
+
+/// CLIENT-5998: the guardrail (212), the Top-K job limit (22) and Top-K no-retry,
+/// checked from what the app sees. Tests needing server 8.2.2 skip on older ones.
+mod guardrails_and_top_k_retries {
+    use super::*;
+    use aerospike::query::{CollectionIndexType, IndexType, Order, OrderByType};
+    use std::collections::HashSet;
+
+    const RECORDS: i64 = 400;
+    const K: u32 = 10;
+    /// How long a throttled run takes on every node.
+    const RUN: Duration = Duration::from_secs(4);
+    /// The guardrail or total timeout the tests set.
+    const DEADLINE: Duration = Duration::from_secs(1);
+    /// How late a stopped run may end; still well short of an unstopped `RUN`.
+    const MARGIN: Duration = Duration::from_millis(1500);
+    const _: () = assert!(DEADLINE.as_millis() + MARGIN.as_millis() < RUN.as_millis());
+
+    /// Scores are distinct and not in key order, so a wrong merge shows up.
+    fn score(id: i64) -> i64 {
+        (id * 7919) % 100_003
+    }
+
+    /// Server 8.2.2 adds the query guardrail and the Top-K job limit.
+    fn supports_guardrails(client: &Client) -> bool {
+        client.nodes().iter().all(|n| *n.version() >= Version::new(8, 2, 2, 0))
+    }
+
+    /// The server stopped or refused the query with `rc`.
+    fn is_server(e: &Error, rc: ResultCode) -> bool {
+        matches!(e.kind(), ErrorKind::Server { rc: r, .. } if *r == rc)
+    }
+
+    /// The client gave up waiting (socket or total timeout).
+    fn is_client_timeout(e: &Error) -> bool {
+        matches!(e.kind(), ErrorKind::Timeout)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Scan,
+        Query,
+        TopK,
+    }
+
+    struct Fixture {
+        client: Client,
+        set: String,
+        records: i64,
+    }
+
+    impl Fixture {
+        async fn new(client: Client) -> Self {
+            Self::with_records(client, RECORDS).await
+        }
+
+        /// Writes `records` records and an index on `score` into a new set.
+        async fn with_records(client: Client, records: i64) -> Self {
+            let set = format!("guardrail_{}", common::rand_str(8));
+            let wp = WritePolicy::default();
+            for id in 0..records {
+                let key = Key::new(common::namespace(), set.as_str(), Value::from(id)).unwrap();
+                client
+                    .put(&wp, &key, &[as_bin!("id", id), as_bin!("score", score(id))])
+                    .await
+                    .unwrap();
+            }
+            client
+                .create_index_on_bin(
+                    &AdminPolicy::default(),
+                    common::namespace(),
+                    &set,
+                    "score",
+                    &format!("{set}_score"),
+                    IndexType::Numeric,
+                    CollectionIndexType::Default,
+                    None,
+                )
+                .await
+                .unwrap()
+                .wait_till_complete(None)
+                .await
+                .unwrap();
+            Fixture { client, set, records }
+        }
+
+        /// Drops the index and the records, as the other query tests do.
+        async fn cleanup(self) {
+            let apolicy = AdminPolicy::default();
+            let index = format!("{}_score", self.set);
+            let _ = self.client.drop_index(&apolicy, common::namespace(), &self.set, &index).await;
+            let _ = self.client.truncate(&apolicy, common::namespace(), &self.set, 0).await;
+        }
+
+        fn statement(&self, kind: Kind) -> Statement {
+            let mut stmt = Statement::new(common::namespace(), self.set.as_str(), Bins::from(["id", "score"]));
+            match kind {
+                Kind::Scan => (),
+                Kind::Query => stmt.set_filter(Filter::range("score", 0, 1_000_000)),
+                Kind::TopK => {
+                    stmt.set_order_by("score", OrderByType::Integer, Order::Desc);
+                    stmt.set_top_k(K);
+                }
+            }
+            stmt
+        }
+
+        /// A policy whose run takes about `RUN` on every node.
+        fn throttled(&self) -> QueryPolicy {
+            let nodes = self.client.nodes().len() as u64;
+            let mut policy = QueryPolicy::default();
+            policy.records_per_second = (RECORDS as u64 / nodes / RUN.as_secs()).max(1) as u32;
+            policy.base_policy.max_retries = 3;
+            policy
+        }
+
+        /// Turns this set's guardrail on for `nodes` (0 turns it off).
+        async fn set_guardrail(&self, nodes: &[Arc<Node>], ms: u64) {
+            let ns = common::namespace();
+            let command = format!("set-config:context=namespace;id={ns};set={};query-max-run-time-ms={ms}", self.set);
+            set_config(nodes, &command).await;
+        }
+
+        /// Runs the query and returns what the app saw.
+        async fn run(&self, policy: &QueryPolicy, kind: Kind) -> Outcome {
+            let start = Instant::now();
+            let mut ids = Vec::new();
+            let mut errors = Vec::new();
+            let mut stream = self
+                .client
+                .query(policy, PartitionFilter::all(), self.statement(kind))
+                .await
+                .unwrap()
+                .into_stream();
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(record) => ids.push(match record.bins["id"] {
+                        Value::Int(id) => id,
+                        ref other => panic!("id bin: {other:?}"),
+                    }),
+                    Err(e) => errors.push(e),
+                }
+            }
+            let nodes = self.client.nodes().len();
+            Outcome { kind, records: self.records, nodes, ids, errors, elapsed: start.elapsed() }
+        }
+    }
+
+    /// Applies a `set-config` command on every node in `nodes`.
+    async fn set_config(nodes: &[Arc<Node>], command: &str) {
+        for node in nodes {
+            let reply = node.info(&AdminPolicy::default(), &[command]).await.unwrap();
+            assert_eq!(reply.get(command).map(String::as_str), Some("ok"), "{command} on {}", node.name());
+        }
+    }
+
+    /// Sets the Top-K job limit (`order-by-jobs-limit`) on `nodes`; 0 is no limit.
+    async fn set_jobs_limit(nodes: &[Arc<Node>], limit: u32) {
+        set_config(nodes, &format!("set-config:context=service;order-by-jobs-limit={limit}")).await;
+    }
+
+    /// The best `K` ids, best first, from the data the fixture wrote.
+    fn expected_top_k(records: i64) -> Vec<i64> {
+        let mut all: Vec<(i64, i64)> = (0..records).map(|id| (score(id), id)).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        all.into_iter().take(K as usize).map(|(_, id)| id).collect()
+    }
+
+    struct Outcome {
+        kind: Kind,
+        records: i64,
+        nodes: usize,
+        ids: Vec<i64>,
+        errors: Vec<Error>,
+        elapsed: Duration,
+    }
+
+    impl Outcome {
+        /// No error, and every record (or the exact top `K`) once.
+        fn assert_complete(&self) {
+            assert!(self.errors.is_empty(), "{:?}: unexpected errors {:?}", self.kind, self.errors);
+            match self.kind {
+                Kind::TopK => assert_eq!(self.ids, expected_top_k(self.records), "top-k is not the expected list"),
+                Kind::Scan | Kind::Query => {
+                    let unique: HashSet<_> = self.ids.iter().collect();
+                    assert_eq!(self.ids.len(), unique.len(), "{:?}: duplicate records", self.kind);
+                    assert_eq!(unique.len(), self.records as usize, "{:?}: missing records", self.kind);
+                }
+            }
+        }
+
+        /// Failed with errors that are all `expected`: a Top-K with one error and
+        /// no rows, a scan or query with at most one error per node.
+        fn assert_failed(&self, expected: &str, check: impl Fn(&Error) -> bool) {
+            if self.kind == Kind::TopK {
+                assert_eq!(self.errors.len(), 1, "TopK: expected one error, got {:?}", self.errors);
+                assert!(self.ids.is_empty(), "partial top-k: {} rows with {}", self.ids.len(), self.errors[0]);
+            } else {
+                assert!((1..=self.nodes).contains(&self.errors.len()), "{:?}: errors {:?}", self.kind, self.errors);
+                let unique: HashSet<_> = self.ids.iter().collect();
+                assert_eq!(self.ids.len(), unique.len(), "{:?}: duplicate records", self.kind);
+            }
+            for e in &self.errors {
+                assert!(check(e), "{:?}: expected {expected}, got {e}", self.kind);
+            }
+        }
+
+        /// Every error came from the first attempt: the query was not retried.
+        fn assert_not_retried(&self) {
+            for e in &self.errors {
+                assert_eq!(e.iteration(), Some(1), "{:?}: retried before failing: {e}", self.kind);
+            }
+        }
+
+        /// Ended within `MARGIN` after `deadline`.
+        fn assert_ended_at(&self, deadline: Duration) {
+            assert!(
+                self.elapsed >= deadline && self.elapsed < deadline + MARGIN,
+                "{:?}: ended after {:?}, expected about {:?}",
+                self.kind,
+                self.elapsed,
+                deadline
+            );
+        }
+    }
+
+    async fn fixture(kind: Kind) -> Option<Fixture> {
+        let client = if kind == Kind::TopK { top_k_client().await? } else { common::client().await };
+        if !supports_guardrails(&client) {
+            println!("skipped: needs server 8.2.2");
+            return None;
+        }
+        Some(Fixture::new(client).await)
+    }
+
+    /// The same table for a scan, a query and a Top-K: guardrail on or off,
+    /// before or after the client's total timeout.
+    async fn guardrail_and_total_timeout(kind: Kind) {
+        let Some(f) = fixture(kind).await else { return };
+        let nodes = f.client.nodes();
+        let with_total = |ms: u32| {
+            let mut policy = f.throttled();
+            policy.base_policy.total_timeout = ms;
+            policy
+        };
+
+        // Guardrail off, no total timeout: runs to the end.
+        f.run(&with_total(0), kind).await.assert_complete();
+
+        // Guardrail off, total timeout: the client times out, as before.
+        let o = f.run(&with_total(1000), kind).await;
+        o.assert_failed("a client timeout", is_client_timeout);
+        o.assert_ended_at(DEADLINE);
+
+        // Guardrail, no total timeout: the server stops it with 212, not retried.
+        f.set_guardrail(&nodes, 1000).await;
+        let o = f.run(&with_total(0), kind).await;
+        o.assert_failed("QUERY_TIMEOUT (212)", |e| is_server(e, ResultCode::QueryTimeout));
+        o.assert_not_retried();
+        o.assert_ended_at(DEADLINE);
+
+        // Guardrail before the total timeout: 212.
+        let o = f.run(&with_total(3000), kind).await;
+        o.assert_failed("QUERY_TIMEOUT (212)", |e| is_server(e, ResultCode::QueryTimeout));
+        o.assert_not_retried();
+        o.assert_ended_at(DEADLINE);
+
+        // Total timeout before the guardrail: the request carries the client's
+        // deadline too, so either side may end it.
+        f.set_guardrail(&nodes, 3000).await;
+        let o = f.run(&with_total(1000), kind).await;
+        o.assert_failed("a client timeout or 212", |e| is_client_timeout(e) || is_server(e, ResultCode::QueryTimeout));
+        o.assert_ended_at(DEADLINE);
+
+        // Guardrail off again: runs to the end.
+        f.set_guardrail(&nodes, 0).await;
+        f.run(&with_total(0), kind).await.assert_complete();
+        f.cleanup().await;
+    }
+
+    #[aerospike_macro::test]
+    async fn a_scan_stops_at_the_guardrail_or_the_total_timeout_without_retrying() {
+        guardrail_and_total_timeout(Kind::Scan).await;
+    }
+
+    #[aerospike_macro::test]
+    async fn a_query_stops_at_the_guardrail_or_the_total_timeout_without_retrying() {
+        guardrail_and_total_timeout(Kind::Query).await;
+    }
+
+    #[aerospike_macro::test]
+    async fn a_top_k_stops_at_the_guardrail_or_the_total_timeout_without_retrying() {
+        guardrail_and_total_timeout(Kind::TopK).await;
+    }
+
+    /// A socket timeout: a Top-K fails once with no rows; a scan or query
+    /// keeps retrying until its retries run out, as before.
+    #[aerospike_macro::test]
+    async fn a_socket_timeout_ends_a_top_k_but_a_scan_or_query_retries() {
+        let Some(f) = fixture(Kind::TopK).await else { return };
+        let mut policy = f.throttled();
+        policy.base_policy.socket_timeout = 500;
+
+        let o = f.run(&policy, Kind::TopK).await;
+        o.assert_failed("a client timeout", is_client_timeout);
+        o.assert_not_retried();
+        o.assert_ended_at(Duration::from_millis(500));
+
+        // With no retries the top error is -11, with the socket timeout (9) as its cause.
+        let mut no_retries = policy.clone();
+        no_retries.base_policy.max_retries = 0;
+        let o = f.run(&no_retries, Kind::TopK).await;
+        o.assert_failed("-11 over a socket timeout", |e| {
+            e.matches_client(&[ClientResultCode::MaxRetriesExceeded]) && e.cause().is_some_and(is_client_timeout)
+        });
+
+        for kind in [Kind::Scan, Kind::Query] {
+            let o = f.run(&policy, kind).await;
+            let retried = o.errors.iter().any(|e| e.to_string().contains("Max retries exceeded"));
+            assert!(retried, "{kind:?}: expected the retries to run out, got {:?}", o.errors);
+        }
+        f.cleanup().await;
+    }
+
+    /// A Top-K with socket and total 0 fails with a client timeout after 10 s,
+    /// once, no rows. With its own socket timeout, or as a plain query, it completes.
+    #[aerospike_macro::test]
+    async fn a_top_k_with_no_timeouts_waits_at_most_10_seconds_for_its_reply() {
+        const TOP_K_READ_TIMEOUT: Duration = Duration::from_secs(10);
+        let Some(client) = top_k_client().await else { return };
+        // The server's throttle bottoms out near 4 s for 400 records, so use
+        // 1 600 per node at 100/s (~16 s) to run past 10 s.
+        let nodes = client.nodes().len() as i64;
+        let f = Fixture::with_records(client, 1_600 * nodes).await;
+        let mut policy = QueryPolicy::default();
+        policy.records_per_second = 100;
+        policy.base_policy.max_retries = 3;
+        // The default socket timeout is 30 s; this rule is for 0/0 (the Python SDK default).
+        policy.base_policy.socket_timeout = 0;
+        policy.base_policy.total_timeout = 0;
+
+        let o = f.run(&policy, Kind::TopK).await;
+        o.assert_failed("a client timeout", is_client_timeout);
+        o.assert_not_retried();
+        o.assert_ended_at(TOP_K_READ_TIMEOUT);
+
+        let mut own_timeout = policy.clone();
+        own_timeout.base_policy.socket_timeout = 30_000;
+        f.run(&own_timeout, Kind::TopK).await.assert_complete();
+        f.run(&policy, Kind::Query).await.assert_complete();
+        f.cleanup().await;
+    }
+
+    /// A client whose per-node error-rate breaker opens after one error and
+    /// closes again every two tends.
+    async fn breaker_client() -> Option<Client> {
+        let mut policy = common::client_policy().clone();
+        policy.max_error_rate = 1;
+        policy.error_rate_window = 2;
+        let client = Client::new(&policy, &common::hosts().to_string()).await.unwrap();
+        if cluster_supports_top_k(&client) {
+            Some(client)
+        } else {
+            client.close().await.unwrap();
+            None
+        }
+    }
+
+    /// Opens `node`'s breaker: its next command fails before anything is sent.
+    fn open_breaker(node: &Node) {
+        for _ in 0..3 {
+            node.incr_error_rate();
+        }
+    }
+
+    /// Waits for the client's tend to close `node`'s breaker again.
+    async fn wait_for_breaker_to_close(node: &Node) {
+        let start = Instant::now();
+        while node.error_rate_count() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}: breaker never closed", node.name());
+            aerospike_rt::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// One node fails before the request reaches it: the next round retries it,
+    /// and the query returns its full, exact result.
+    #[aerospike_macro::test]
+    async fn a_node_that_failed_before_sending_is_retried_and_the_result_is_complete() {
+        let Some(client) = breaker_client().await else { return };
+        let f = Fixture::new(client).await;
+        let victim = f.client.nodes().pop().unwrap();
+        let mut policy = QueryPolicy::default();
+        policy.base_policy.max_retries = 5;
+        policy.base_policy.sleep_between_retries = 1000;
+
+        for kind in [Kind::TopK, Kind::Query, Kind::Scan] {
+            wait_for_breaker_to_close(&victim).await;
+            open_breaker(&victim);
+            let o = f.run(&policy, kind).await;
+            o.assert_complete();
+            assert!(o.elapsed >= Duration::from_millis(900), "{kind:?}: no retry round ({:?})", o.elapsed);
+        }
+        f.cleanup().await;
+    }
+
+    /// One node keeps failing before the request reaches it: a Top-K ends with
+    /// one error and no rows, though the other nodes answered.
+    #[aerospike_macro::test]
+    async fn a_top_k_whose_node_never_recovers_returns_no_rows() {
+        let Some(client) = breaker_client().await else { return };
+        let f = Fixture::new(client).await;
+        let victim = f.client.nodes().pop().unwrap();
+        let mut policy = QueryPolicy::default();
+        policy.base_policy.max_retries = 2;
+        policy.base_policy.sleep_between_retries = 300;
+
+        let keep_open = {
+            let victim = victim.clone();
+            aerospike_rt::spawn(async move {
+                loop {
+                    open_breaker(&victim);
+                    aerospike_rt::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        };
+        let o = f.run(&policy, Kind::TopK).await;
+        keep_open.abort();
+        assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+        assert!(o.ids.is_empty(), "partial top-k: {} rows", o.ids.len());
+        f.cleanup().await;
+    }
+
+    /// Over the job limit a Top-K gets FORBIDDEN (22) at once, with the server's
+    /// "retry later" text, no rows and no retry; queries already running complete.
+    #[aerospike_macro::test]
+    async fn a_top_k_over_the_job_limit_is_refused_with_22_and_not_retried() {
+        let Some(f) = fixture(Kind::TopK).await else { return };
+        let nodes = f.client.nodes();
+        let mut policy = f.throttled();
+        // The server's "retry later" text is opt-in.
+        policy.base_policy.error_detail_verbosity = 2;
+
+        set_jobs_limit(&nodes, 1).await;
+        let first = f.run(&policy, Kind::TopK);
+        let second_and_query = async {
+            aerospike_rt::sleep(RUN / 4).await; // the first Top-K is running
+            (f.run(&policy, Kind::TopK).await, f.run(&policy, Kind::Query).await)
+        };
+        let (first, (second, query)) = futures::future::join(first, second_and_query).await;
+        set_jobs_limit(&nodes, 0).await;
+
+        second.assert_failed("FORBIDDEN (22)", |e| is_server(e, ResultCode::FailForbidden));
+        second.assert_not_retried();
+        assert!(second.elapsed < DEADLINE, "refused Top-K should fail at once: {:?}", second.elapsed);
+        let message = second.errors[0].server_message().unwrap_or_default().to_string();
+        assert!(
+            message.contains("order-by-jobs-limit") && message.contains("retry later"),
+            "the server's detail should reach the app: {}",
+            second.errors[0]
+        );
+        first.assert_complete();
+        query.assert_complete();
+        f.cleanup().await;
+    }
+
+    /// With the job limit at 1, a Top-K stopped by the guardrail (212) frees its
+    /// slot, so the next Top-K is admitted and completes.
+    #[aerospike_macro::test]
+    async fn a_top_k_stopped_by_the_guardrail_frees_its_job_slot() {
+        let Some(f) = fixture(Kind::TopK).await else { return };
+        let nodes = f.client.nodes();
+        let policy = f.throttled();
+
+        set_jobs_limit(&nodes, 1).await;
+        f.set_guardrail(&nodes, 1000).await;
+        let stopped = f.run(&policy, Kind::TopK).await;
+        f.set_guardrail(&nodes, 0).await;
+        let next = f.run(&policy, Kind::TopK).await;
+        set_jobs_limit(&nodes, 0).await;
+
+        stopped.assert_failed("QUERY_TIMEOUT (212)", |e| is_server(e, ResultCode::QueryTimeout));
+        stopped.assert_not_retried();
+        next.assert_complete();
+        f.cleanup().await;
+    }
+
+    /// A node closes a Top-K's connection: one error, no rows, no re-run. Needs
+    /// 2+ nodes, `--ignored` and `AEROSPIKE_KILL_NODE_CMD` (restarts one node).
+    #[aerospike_macro::test]
+    #[ignore = "kills a node; needs AEROSPIKE_KILL_NODE_CMD"]
+    async fn a_top_k_whose_connection_the_server_closes_is_not_retried() {
+        let Ok(kill) = std::env::var("AEROSPIKE_KILL_NODE_CMD") else {
+            println!("skipped: AEROSPIKE_KILL_NODE_CMD not set");
+            return;
+        };
+        let Some(f) = fixture(Kind::TopK).await else { return };
+        let size = f.client.nodes().len();
+        if size < 2 {
+            println!("skipped: needs two or more nodes");
+            return;
+        }
+        let policy = f.throttled();
+        let killer = async {
+            aerospike_rt::sleep(RUN / 4).await; // the Top-K is running on every node
+            let status = std::process::Command::new("sh").arg("-c").arg(&kill).status().unwrap();
+            assert!(status.success(), "{kill}: {status}");
+        };
+
+        let (o, ()) = futures::future::join(f.run(&policy, Kind::TopK), killer).await;
+        o.assert_failed("a client timeout", is_client_timeout);
+        o.assert_not_retried();
+        wait_for_cluster(&f.client, size).await;
+        f.cleanup().await;
+    }
+
+    /// Waits until the client sees `size` nodes again and writes succeed.
+    async fn wait_for_cluster(client: &Client, size: usize) {
+        let start = Instant::now();
+        let wp = WritePolicy::default();
+        loop {
+            let mut ready = client.nodes().len() == size;
+            for id in 0..200 {
+                if !ready {
+                    break;
+                }
+                let key = Key::new(common::namespace(), "guardrail_probe", Value::from(id)).unwrap();
+                ready = client.put(&wp, &key, &[as_bin!("p", 1)]).await.is_ok();
+            }
+            if ready {
+                let _ = client.truncate(&AdminPolicy::default(), common::namespace(), "guardrail_probe", 0).await;
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "cluster did not recover to {size} nodes");
+            aerospike_rt::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// One node rejects the query: a Top-K returns the error and no rows; a plain
+    /// query keeps the rows it streamed. Needs 2+ nodes.
+    #[aerospike_macro::test]
+    async fn a_top_k_rejected_by_one_node_returns_no_partial_result() {
+        let Some(f) = fixture(Kind::TopK).await else { return };
+        let nodes = f.client.nodes();
+        if nodes.len() < 2 {
+            println!("skipped: needs two or more nodes");
+            f.cleanup().await;
+            return;
+        }
+        let victim = std::slice::from_ref(nodes.last().unwrap());
+        f.set_guardrail(victim, 500).await;
+        let policy = f.throttled();
+
+        let o = f.run(&policy, Kind::TopK).await;
+        o.assert_failed("QUERY_TIMEOUT (212)", |e| is_server(e, ResultCode::QueryTimeout));
+        o.assert_not_retried();
+
+        let o = f.run(&policy, Kind::Query).await;
+        o.assert_failed("QUERY_TIMEOUT (212)", |e| is_server(e, ResultCode::QueryTimeout));
+        assert!(!o.ids.is_empty(), "the query should keep the rows the other nodes streamed");
+        f.set_guardrail(victim, 0).await;
+        f.cleanup().await;
+    }
+}
