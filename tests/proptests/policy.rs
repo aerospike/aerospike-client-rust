@@ -101,6 +101,17 @@ pub fn replica() -> impl Strategy<Value = Replica> {
     ]
 }
 
+/// The replicas a query or scan takes. `Replica::Random` is refused up
+/// front: a partition request has no proxy, so a random node cannot answer
+/// for a partition it does not own (CLIENT-5861).
+pub fn partition_replica() -> impl Strategy<Value = Replica> {
+    prop_oneof![
+        Just(Replica::Master),
+        Just(Replica::MasterProles),
+        Just(Replica::Sequence),
+    ]
+}
+
 pub fn query_duration() -> impl Strategy<Value = QueryDuration> {
     prop_oneof![
         Just(QueryDuration::Long),
@@ -301,6 +312,7 @@ pub fn query_policy(
         1..u32::MAX,
         1..10_000_usize,
         query_duration(),
+        partition_replica(),
     )
         .prop_map(
             |(
@@ -310,8 +322,12 @@ pub fn query_policy(
                 records_per_second,
                 record_queue_size,
                 expected_duration,
+                replica,
             )| QueryPolicy {
-                base_policy,
+                base_policy: BasePolicy {
+                    replica,
+                    ..base_policy
+                },
                 max_concurrent_nodes,
                 max_records,
                 records_per_second,
@@ -333,6 +349,7 @@ pub fn query_policy_scan(
         1..u32::MAX,
         1..10_000_usize,
         Just(QueryDuration::Long),
+        partition_replica(),
     )
         .prop_map(
             |(
@@ -342,8 +359,12 @@ pub fn query_policy_scan(
                 records_per_second,
                 record_queue_size,
                 expected_duration,
+                replica,
             )| QueryPolicy {
-                base_policy,
+                base_policy: BasePolicy {
+                    replica,
+                    ..base_policy
+                },
                 max_concurrent_nodes,
                 max_records,
                 records_per_second,
