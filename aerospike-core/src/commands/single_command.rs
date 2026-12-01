@@ -161,6 +161,10 @@ impl<'a> SingleCommand<'a> {
         // Consecutive waits spent on an empty connection pool while a
         // background task opens a connection (not part of the retry budget).
         let mut pool_empty_waits: usize = 0;
+        // The last pass ended in a pool-empty wait: the attempt it began was
+        // rolled back, so the next pass starts that same attempt again and
+        // does not prepare a retry for it a second time.
+        let mut paced = false;
 
         // Finalizes an error before returning to the caller: applies `in_doubt`
         // per Java's rule and attaches retry context (iteration count, last
@@ -237,8 +241,12 @@ impl<'a> SingleCommand<'a> {
                 ));
             }
 
-            // Sleep before trying again, after the first iteration
-            if iterations > 0 {
+            // Sleep before trying again, after the first iteration. A pass
+            // that only resumes after a pool-empty wait is not a new retry:
+            // the retry was prepared before the wait, and preparing it again
+            // would find no previous error, take the failure for one that is
+            // not a client timeout and move a write to the next replica.
+            if iterations > 0 && !std::mem::take(&mut paced) {
                 // Advance the partition sequence for the retry. Only treat a
                 // client-side timeout as a timeout for partition sequencing —
                 // a server-reported TIMEOUT should still advance the sequence.
@@ -333,6 +341,7 @@ impl<'a> SingleCommand<'a> {
                     // sub-error entries.)
                     iterations -= 1;
                     pool_empty_waits += 1;
+                    paced = true;
                     sleep(commands::POOL_EMPTY_WAIT).await;
                     continue;
                 }

@@ -148,6 +148,16 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-5859] A single-record write retried after a client timeout could go to another replica
+    instead of the master. The timeout closed the connection; when the retry then found the node's
+    pool empty and waited for a new connection, the wait passed through the retry step a second
+    time, which read the timeout as a non-timeout failure and moved the write to the next replica
+    (and repeated the retry sleep, growing it each time). Under a node that stopped answering, writes
+    were then proxied through another node and succeeded, so the first command to run out of retries
+    on that node could start long after it stopped answering. A read retry was moved twice, which
+    with two replicas sent it back to the node that had just failed, and a read under
+    `ReadModeSc::Linearize` left the replica it must stay on. A pool-empty wait now resumes the
+    attempt it interrupted.
   * [CLIENT-5862] A query or scan that ran out of retry rounds failed with a bare "Max retries
     exceeded: N" (code -1) that named no node and no cause. It now reports what a single-record
     command does: `ClientResultCode::MaxRetriesExceeded` (-11) on top, the last node's failure as

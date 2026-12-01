@@ -32,7 +32,9 @@ use aerospike::discovery::{
     PortMapAddressTranslator, SeedCandidateContext, SeedCandidateProvider, SeedMergePolicy,
     TranslationMissMode,
 };
-use aerospike::{Client, ClientPolicy, ClientResultCode, ErrorKind, Host, Result};
+use aerospike::{
+    Bin, Client, ClientPolicy, ClientResultCode, ErrorKind, Host, Key, Result, Value, WritePolicy,
+};
 
 // ---------------------------------------------------------------------------
 // A fake node
@@ -44,6 +46,8 @@ struct FakeNode {
     responses: Arc<Mutex<HashMap<String, String>>>,
     accepted: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<Vec<String>>>>,
+    /// Data (non-info) messages received; never answered.
+    data_messages: Arc<AtomicUsize>,
     /// One accept task per listening address, with the tasks of the
     /// connections it accepted, so an address can be cut on its own.
     listeners: Mutex<Vec<Listener>>,
@@ -97,6 +101,7 @@ impl FakeNode {
             responses,
             accepted,
             requests,
+            data_messages: Arc::new(AtomicUsize::new(0)),
             listeners: Mutex::new(Vec::new()),
         };
         node.serve(listener);
@@ -137,13 +142,14 @@ impl FakeNode {
             self.requests.clone(),
             connections.clone(),
         );
+        let data = self.data_messages.clone();
         let accept = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 acc.fetch_add(1, Ordering::SeqCst);
-                let (resp, reqs) = (resp.clone(), reqs.clone());
+                let (resp, reqs, data) = (resp.clone(), reqs.clone(), data.clone());
                 let connection = tokio::spawn(async move {
                     loop {
                         let mut header = [0u8; 8];
@@ -156,6 +162,11 @@ impl FakeNode {
                         let mut payload = vec![0u8; len];
                         if sock.read_exact(&mut payload).await.is_err() {
                             return;
+                        }
+                        if header[1] != 1 {
+                            // A data message: counted, never answered.
+                            data.fetch_add(1, Ordering::SeqCst);
+                            continue;
                         }
                         let text = String::from_utf8_lossy(&payload).into_owned();
                         let commands: Vec<String> =
@@ -1572,4 +1583,36 @@ mod yaml {
         client.close().await.unwrap();
         let _ = std::fs::remove_file(path);
     }
+}
+
+
+// CLIENT-5859: a write retried after a client timeout stays on the master,
+// also when the timed-out connection left the node's pool empty and the
+// retry first waits for a connection to be opened. The replica never sees
+// the write.
+#[aerospike_macro::test]
+async fn a_write_retried_after_a_client_timeout_stays_on_the_master() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    a.peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()));
+    b.peers(&format!("[[BB9A,,[127.0.0.1:{}]]]", a.port()));
+    a.set("replicas", &format!("test:0,2,{},{}", bitmap(true), bitmap(false)));
+    b.set("replicas", &format!("test:0,2,{},{}", bitmap(false), bitmap(true)));
+    let client = connect(&policy(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
+
+    let mut wp = WritePolicy::default();
+    wp.base_policy.socket_timeout = 200;
+    wp.base_policy.total_timeout = 1000;
+    wp.base_policy.max_retries = 2;
+    assert_eq!(wp.base_policy.replica, aerospike::Replica::Sequence);
+    let key = Key::new("test", "s", Value::from(1_i64)).unwrap();
+    let err = client
+        .put(&wp, &key, &[Bin::new("v", Value::from(1_i64))])
+        .await
+        .expect_err("the master never answers");
+    assert!(matches!(err.kind(), ErrorKind::Timeout), "{err}");
+    assert_eq!(a.data_messages.load(Ordering::SeqCst), 3, "every attempt on the master: {err}");
+    assert_eq!(b.data_messages.load(Ordering::SeqCst), 0, "no attempt on the replica: {err}");
+    client.close().await.unwrap();
 }
