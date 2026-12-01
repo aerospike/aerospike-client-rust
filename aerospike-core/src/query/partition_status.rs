@@ -94,6 +94,13 @@ pub struct PartitionStatus {
     /// of a cursor handed out or reused: a new run starts from the consumed
     /// cursor.
     pub(crate) pushed: Option<([u8; 20], Option<u64>)>,
+    /// Asked for again in the next round of this run: its node's stream
+    /// failed, or the node could not serve it. A round after the first
+    /// assigns only these. Unlike `retry`, which is the cursor's word on
+    /// whether a later run has anything to fetch here and stays set through
+    /// a run, this is cleared each time the partition is assigned, and is no
+    /// part of a cursor.
+    pub(crate) rerun: bool,
 }
 
 impl PartitionStatus {
@@ -118,6 +125,7 @@ impl PartitionStatus {
             consumed: 0,
             pending: Vec::new(),
             pushed: None,
+            rerun: false,
         }
     }
 
@@ -141,15 +149,18 @@ impl PartitionStatus {
         }
     }
 
-    /// Forgets the pushed position, for a cursor that leaves this run.
+    /// Forgets the pushed position, for a cursor that leaves this run, and
+    /// with it the run's mark for another round.
     pub(crate) const fn clear_pushed(&mut self) {
         self.pushed = None;
+        self.rerun = false;
     }
 
     /// Marks the partition to be asked for again, of the replica after the
     /// one at `sequence`, which `node` served it as and failed.
     pub(crate) fn retry_on_next_replica(&mut self, sequence: usize, node: &Arc<Node>) {
         self.retry = true;
+        self.rerun = true;
         self.sequence = Some(sequence as u64 + 1);
         self.node = Some(Arc::clone(node));
     }

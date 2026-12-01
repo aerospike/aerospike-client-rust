@@ -2395,7 +2395,9 @@ impl Client {
                             Ok(outcome) => outcome,
                             Err(e) => {
                                 // The task died holding its partition set;
-                                // there is nothing to hand back.
+                                // there is nothing to hand back, and so no
+                                // telling which partitions to ask for again.
+                                tracker.rerun_all_partitions();
                                 err_sink.err(Error::client_error(e.to_string())).await;
                                 continue;
                             }
@@ -2431,6 +2433,7 @@ impl Client {
                             // has nothing left to fetch.
                             Err(e) if matches!(e.kind(), ErrorKind::StreamTerminated) => {
                                 faulted = true;
+                                PartitionTracker::mark_rerun(&node_partition);
                                 tracker.partition_error();
                                 err_sink.err(e).await;
                             }

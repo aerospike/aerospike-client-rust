@@ -14,7 +14,7 @@
 // the License.
 
 use crate::cluster::node;
-use crate::cluster::partition::Partition;
+use crate::cluster::partition::{NodeRef, Partition};
 use crate::cluster::Partitions;
 use crate::cluster::Cluster;
 use crate::errors::{Error, Result};
@@ -292,6 +292,10 @@ pub struct PartitionTracker {
     /// The node failures that sent the query into another round, oldest
     /// first: what the error says when the rounds run out.
     errors: Vec<Error>,
+    /// The next round assigns every partition, as the first does: a node
+    /// task died without handing its partitions back, so there is no telling
+    /// which of them to mark.
+    rerun_all: bool,
 }
 
 impl PartitionTracker {
@@ -389,6 +393,7 @@ impl PartitionTracker {
             iteration: 1,
             deadline: policy.deadline(),
             errors: Vec::new(),
+            rerun_all: false,
         })
     }
 
@@ -415,13 +420,6 @@ impl PartitionTracker {
         cluster: &Arc<Cluster>,
         namespace: &str,
     ) -> Result<()> {
-        let mut list = Vec::<NodePartitions>::with_capacity(self.node_capacity);
-        let partitions = Arc::clone(&self.shared.partitions);
-        let partition_begin = self.shared.partition_begin;
-
-        let retry =
-            self.shared.partition_filter.retry.load(Ordering::Relaxed) && self.iteration == 1;
-
         // One snapshot of the partition map for the whole round, and the
         // namespace looked up once, on the first partition that needs a node:
         // a round with nothing to (re)query still answers "No nodes were
@@ -433,18 +431,8 @@ impl PartitionTracker {
         // every in-flight query shares, which was most of a small query's CPU.
         let pmap = cluster.partition_map.load();
         let mut table: Option<&Partitions> = None;
-        let mut partition = Partition::new(namespace, 0);
-        partition.replica = self.replica;
 
-        for (offset, slot) in partitions.iter().enumerate() {
-            // An empty slot is a fresh partition: retry pending, no cursor,
-            // nothing to lock. A query over all partitions that returns few
-            // records walks 4,096 of these and locks only the filled ones.
-            let mut status = slot.get().map(parking_lot::Mutex::lock);
-            if !retry && status.as_ref().is_some_and(|status| !status.retry) {
-                continue;
-            }
-
+        self.assign_partitions(namespace, |partition| {
             let table = if let Some(table) = table {
                 table
             } else {
@@ -452,6 +440,49 @@ impl PartitionTracker {
                 table = Some(found);
                 found
             };
+            partition.get_node_in(cluster, table)
+        })
+    }
+
+    /// Plans a round: files each partition that is due under the node
+    /// `route` picks for it. `route` is the partition map, taken as a
+    /// function so the planning can be tested without a cluster.
+    fn assign_partitions<'t>(
+        &mut self,
+        namespace: &str,
+        mut route: impl FnMut(&mut Partition<'_>) -> Result<NodeRef<'t>>,
+    ) -> Result<()> {
+        let mut list = Vec::<NodePartitions>::with_capacity(self.node_capacity);
+        let partitions = Arc::clone(&self.shared.partitions);
+        let partition_begin = self.shared.partition_begin;
+
+        // The first round takes every partition the cursor has left to do.
+        // A later round takes only the partitions marked for it: those of a
+        // node whose stream failed, and those a node could not serve. The
+        // rest were answered and are left alone. (Every round used to take
+        // every partition, so one failed node, or one partition unavailable
+        // during a migration, ran the whole query again on every node.)
+        let first = self.iteration == 1 || std::mem::take(&mut self.rerun_all);
+        let retry =
+            self.shared.partition_filter.retry.load(Ordering::Relaxed) && self.iteration == 1;
+
+        let mut partition = Partition::new(namespace, 0);
+        partition.replica = self.replica;
+
+        for (offset, slot) in partitions.iter().enumerate() {
+            // An empty slot is a fresh partition: retry pending, no cursor,
+            // nothing to lock, and never marked for another round. A query
+            // over all partitions that returns few records walks 4,096 of
+            // these and locks only the filled ones.
+            let mut status = slot.get().map(parking_lot::Mutex::lock);
+            let due = if first {
+                retry || status.as_ref().is_none_or(|status| status.retry)
+            } else {
+                status.as_ref().is_some_and(|status| status.rerun)
+            };
+            if !due {
+                continue;
+            }
 
             // Start from where the last round left this partition: a
             // partition whose node failed, or could not serve it, carries the
@@ -464,7 +495,7 @@ impl PartitionTracker {
             (partition.sequence, partition.prev_node) = status
                 .as_ref()
                 .map_or((0, None), |status| status.route());
-            let node = partition.get_node_in(cluster, table)?;
+            let node = route(&mut partition)?;
             let sequence = partition.sequence;
 
             // Use node name to check for single node equality because
@@ -482,6 +513,7 @@ impl PartitionTracker {
             // empty slot has had no round, so its epoch and cursor are
             // already what a new round would set.
             let has_digest = status.as_mut().is_some_and(|status| {
+                status.rerun = false;
                 status.begin_delivery_round();
                 status.resume_position().0.is_some()
             });
@@ -613,9 +645,9 @@ impl PartitionTracker {
                 pf.retry.store(false, Ordering::Relaxed);
                 pf.done.store(true, Ordering::Relaxed);
             } else if self.iteration > 1 {
-                // If errors occurred on a node, only that node's partitions are retried in the
-                // next iteration. If that node finally succeeds, the other original nodes still
-                // need to be retried if partition state is reused in the next scan/query command.
+                // A round after the first runs only the partitions marked for it. When it
+                // succeeds, the nodes of the first round still need to be retried if partition
+                // state is reused in the next scan/query command.
                 // Force retry on all node partitions.
                 pf.retry.store(true, Ordering::Relaxed);
                 pf.done.store(false, Ordering::Relaxed);
@@ -705,6 +737,25 @@ impl PartitionTracker {
                 .status(index)
                 .retry_on_next_replica(node_partitions.sequence(index), &node_partitions.node);
         }
+    }
+
+    /// Marks every partition of a node whose stream was cut short to be
+    /// asked for again, of the same replica, should this run make another
+    /// round.
+    pub(crate) fn mark_rerun(node_partitions: &NodePartitions) {
+        for &index in node_partitions
+            .parts_full
+            .iter()
+            .chain(&node_partitions.parts_partial)
+        {
+            node_partitions.status(index).rerun = true;
+        }
+    }
+
+    /// The next round assigns every partition: a node task ended without
+    /// handing its partitions back, so they cannot be marked one by one.
+    pub(crate) const fn rerun_all_partitions(&mut self) {
+        self.rerun_all = true;
     }
 
     fn mark_retry(node_partitions: &NodePartitions) {
@@ -920,6 +971,84 @@ mod tests {
         assert!(Arc::ptr_eq(&pick(2), &b), "the failed node's partition asks the other replica");
         assert!(Arc::ptr_eq(&pick(3), &a), "an unmarked partition still asks the first");
         assert!(Arc::ptr_eq(&pick(5), &a), "past the last replica the sequence wraps");
+    }
+
+    /// A round after the first plans only the partitions marked for it. Two
+    /// nodes share sixteen partitions; one node's stream fails. The second
+    /// round holds that node's eight partitions and nothing else, sent to
+    /// the node that answered. (It held all sixteen, on both nodes.)
+    #[test]
+    fn a_retry_round_plans_only_the_failed_partitions() {
+        let mut policy = QueryPolicy::default();
+        policy.base_policy.total_timeout = 0;
+        let mut tracker =
+            PartitionTracker::new(&policy, PartitionFilter::by_range(0, 16), &[]).unwrap();
+
+        // A is the first replica of the even partitions and the second of
+        // the odd ones; B the other way round.
+        let (a, b) = (Arc::new(Node::test_node("A")), Arc::new(Node::test_node("B")));
+        let owner = |replica: usize, id: usize| {
+            Some(Arc::clone(if (replica + id) % 2 == 0 { &a } else { &b }))
+        };
+        let table = Partitions {
+            nodes: (0..2)
+                .flat_map(|replica| (0..node::PARTITIONS).map(move |id| (replica, id)))
+                .map(|(replica, id)| (0u32, owner(replica, id)))
+                .collect(),
+            replicas: 2,
+            sc_mode: false,
+        };
+        let mut plan = |tracker: &mut PartitionTracker| {
+            tracker
+                .assign_partitions("ns", |partition| {
+                    partition.sequence_node_in(&table).map(NodeRef::Borrowed)
+                })
+                .unwrap();
+            tracker.take_node_partitions()
+        };
+        let ids = |np: &NodePartitions| {
+            let mut ids: Vec<u16> = np.parts_full.iter().chain(&np.parts_partial).copied().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let evens: Vec<u16> = (0..16).filter(|id| id % 2 == 0).collect();
+        let odds: Vec<u16> = (0..16).filter(|id| id % 2 == 1).collect();
+
+        // Round one: each node gets the partitions it is the first replica of.
+        let list = plan(&mut tracker);
+        assert_eq!(list.len(), 2);
+        for np in &list {
+            let want = if Arc::ptr_eq(&np.node, &a) { &evens } else { &odds };
+            assert_eq!(&ids(np), want);
+        }
+
+        // B's stream times out; A's completes.
+        let failed = list.iter().find(|np| Arc::ptr_eq(&np.node, &b)).unwrap();
+        PartitionTracker::mark_retry_sequence(failed);
+        tracker.add_error(Error::timeout("socket timeout").with_node("B"));
+        tracker.restore_node_partitions(list);
+        assert!(matches!(tracker.is_complete(&policy, true, false), Ok(false)));
+
+        // Round two: B's partitions only, asked of A, their other replica.
+        let list = plan(&mut tracker);
+        assert_eq!(list.len(), 1, "the node that answered is not asked again for what it answered");
+        assert!(Arc::ptr_eq(&list[0].node, &a), "the failed node's partitions go to the other replica");
+        assert_eq!(ids(&list[0]), odds);
+
+        // That round completes, and the query with it.
+        tracker.restore_node_partitions(list);
+        assert!(matches!(tracker.is_complete(&policy, false, false), Ok(true)));
+
+        // A node task that died took its partitions with it: with no way to
+        // mark them, the next round plans everything, as the first does.
+        let mut tracker =
+            PartitionTracker::new(&policy, PartitionFilter::by_range(0, 16), &[]).unwrap();
+        let list = plan(&mut tracker);
+        tracker.restore_node_partitions(list);
+        tracker.rerun_all_partitions();
+        assert!(matches!(tracker.is_complete(&policy, true, false), Ok(false)));
+        let list = plan(&mut tracker);
+        assert_eq!(list.iter().map(|np| ids(np).len()).sum::<usize>(), 16);
     }
 
     /// A partition the server could not serve moves on the same way.

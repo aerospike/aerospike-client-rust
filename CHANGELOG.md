@@ -111,6 +111,12 @@
     the next replica in the next round, and `Replica::PreferRack` avoids the node that failed. With
     one node frozen in a three-node cluster, a scan with a 1 s socket timeout that used to fail after
     its three rounds now completes after one.
+  * [CLIENT-5862] A query or scan retry round ran every partition again on every node, not only the
+    ones that failed: one node timing out, or one partition unavailable during a migration, repeated
+    the whole query, and for a Top-K query a full rank on every node. A round after the first now
+    asks only for the partitions of a node whose stream failed and the partitions a node could not
+    serve. Nothing was delivered twice before either (a repeated partition resumed after its last
+    record); the work was wasted, not the result wrong. A saved cursor is unchanged.
   * [CLIENT-5861] A query or scan with `Replica::Random` sent each partition to an arbitrary node, which answered
     with the partition unavailable, and failed after the retry budget with "Max retries exceeded". It
     is refused on the first call with an invalid-argument error, "Invalid replica: Random", as the
