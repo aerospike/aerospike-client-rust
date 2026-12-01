@@ -208,7 +208,10 @@ impl<'a> Partition<'a> {
         self.sequence_node_in(table).map(Arc::clone)
     }
 
-    fn sequence_node_in<'t>(&mut self, partitions: &'t Partitions) -> Result<&'t Arc<Node>> {
+    pub(crate) fn sequence_node_in<'t>(
+        &mut self,
+        partitions: &'t Partitions,
+    ) -> Result<&'t Arc<Node>> {
         let replica_count = partitions.replicas;
         if replica_count == 0 {
             return Err(invalid_node_error(self));

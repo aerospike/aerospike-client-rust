@@ -2402,7 +2402,6 @@ impl Client {
                         };
 
                         let (result, node_partition) = outcome;
-                        returned.push(node_partition);
                         match result {
                             // Socket I/O errors now surface as Error::Connection (was Error::Io).
                             Err(e)
@@ -2421,6 +2420,9 @@ impl Client {
                                 // run out, the error says which node failed
                                 // and how, round by round.
                                 tracker.add_error(e.into_cause().unwrap_or_else(|e| e));
+                                // The next round asks the next replica for
+                                // this node's partitions.
+                                PartitionTracker::mark_retry_sequence(&node_partition);
                             }
                             // A cancelled or aborted stream: its partitions
                             // still hold undelivered records, so the round
@@ -2441,6 +2443,7 @@ impl Client {
                             }
                             Ok(()) => (),
                         }
+                        returned.push(node_partition);
                     }
                     tracker.restore_node_partitions(returned);
                 } else {

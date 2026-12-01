@@ -354,6 +354,80 @@ async fn scan_out_of_retries_reports_the_node_failures() {
     );
 }
 
+/// A node that stops answering while the partition map still names it: the
+/// round that times out on it is followed by one that asks the next replica
+/// for its partitions, so the scan completes on the nodes that are left.
+/// (Every round asked the first replica again, so the scan spent its whole
+/// retry budget on the frozen node and failed, unless the tender dropped the
+/// node first.)
+///
+/// Needs a cluster of several nodes with a replication factor above 1, and a
+/// way to freeze one of them: `AEROSPIKE_FREEZE_HOSTS` (a seed),
+/// `AEROSPIKE_FREEZE_NAMESPACE`, and `AEROSPIKE_FREEZE_CMD` and
+/// `AEROSPIKE_THAW_CMD`, shell commands that stop and resume one node's
+/// process (`podman pause <container>`, `kill -STOP <pid>`).
+#[aerospike_macro::test]
+async fn scan_moves_off_a_frozen_node_to_the_next_replica() {
+    use std::collections::HashSet;
+    use std::env;
+
+    let (Ok(hosts), Ok(namespace), Ok(freeze), Ok(thaw)) = (
+        env::var("AEROSPIKE_FREEZE_HOSTS"),
+        env::var("AEROSPIKE_FREEZE_NAMESPACE"),
+        env::var("AEROSPIKE_FREEZE_CMD"),
+        env::var("AEROSPIKE_THAW_CMD"),
+    ) else {
+        eprintln!("  skipped: needs AEROSPIKE_FREEZE_HOSTS, _NAMESPACE, _CMD and AEROSPIKE_THAW_CMD");
+        return;
+    };
+    let shell = |command: &str| {
+        let status = std::process::Command::new("sh").arg("-c").arg(command).status().unwrap();
+        assert!(status.success(), "{command}: {status}");
+    };
+
+    let client = Client::new(&ClientPolicy::default(), &hosts).await.unwrap();
+    assert!(client.nodes().len() > 1, "one node has no next replica");
+
+    const RECORDS: i64 = 2_000;
+    let set_name = common::rand_str(10);
+    let wpolicy = WritePolicy::default();
+    for i in 0..RECORDS {
+        let key = as_key!(namespace.as_str(), &set_name, i);
+        client.put(&wpolicy, &key, &[as_bin!("i", i)]).await.unwrap();
+    }
+
+    let mut qpolicy = QueryPolicy::default();
+    qpolicy.base_policy.total_timeout = 0;
+    qpolicy.base_policy.socket_timeout = 1_000;
+    qpolicy.base_policy.max_retries = 2;
+    qpolicy.base_policy.sleep_between_retries = 0;
+
+    shell(&freeze);
+    let started = Instant::now();
+    let stmt = Statement::new(namespace.as_str(), &set_name, Bins::All);
+    let rs = client.query(&qpolicy, PartitionFilter::all(), stmt).await;
+    let mut seen = HashSet::new();
+    let mut failure = None;
+    if let Ok(rs) = rs {
+        let mut stream = rs.into_stream();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(rec) => {
+                    seen.insert(rec.key.as_ref().unwrap().digest());
+                }
+                Err(e) => failure = Some(e),
+            }
+        }
+    }
+    let took = started.elapsed();
+    shell(&thaw);
+
+    assert!(failure.is_none(), "the scan failed after {took:?}: {}", failure.unwrap());
+    assert_eq!(seen.len(), RECORDS as usize, "after {took:?}");
+    println!("  every record from the nodes left, in {took:?}");
+    client.close().await.unwrap();
+}
+
 /// A query with `Replica::Random` is refused on the first call with a
 /// parameter error, as the Java and C clients do, instead of sending each
 /// partition to an arbitrary node and failing after the retry budget. Every

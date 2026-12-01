@@ -103,6 +103,14 @@
     failures as `sub_errors`, and `node` and `iteration` (the rounds made). A query that ran out of
     its total timeout carries the same detail under its `TIMEOUT`. Code that matched the message, or
     `ErrorKind::Client` with code -1, should match `ClientResultCode::MaxRetriesExceeded`.
+  * [CLIENT-5862] A query or scan round that failed on a node asked the same node again in the next
+    round: every round routed every partition from the first replica, and the per-partition sequence
+    that should have moved it on was never set. A node that had stopped answering while the partition
+    map still named it took the whole retry budget, however many replicas could have answered. The
+    partitions of a node whose stream fails, and a partition a node reports unavailable, now go to
+    the next replica in the next round, and `Replica::PreferRack` avoids the node that failed. With
+    one node frozen in a three-node cluster, a scan with a 1 s socket timeout that used to fail after
+    its three rounds now completes after one.
   * [CLIENT-5861] A query or scan with `Replica::Random` sent each partition to an arbitrary node, which answered
     with the partition unavailable, and failed after the retry budget with "Max retries exceeded". It
     is refused on the first call with an invalid-argument error, "Invalid replica: Random", as the

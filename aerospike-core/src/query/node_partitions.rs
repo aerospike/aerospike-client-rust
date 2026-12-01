@@ -34,6 +34,9 @@ pub struct NodePartitions {
     pub(crate) parts: Arc<Vec<PartitionSlot>>,
     pub(crate) parts_full: Vec<u16>,
     pub(crate) parts_partial: Vec<u16>,
+    /// The replica sequence each partition was routed to this node with, in
+    /// index order: where the next round starts from when this node fails.
+    pub(crate) sequences: Vec<(u16, usize)>,
     pub(crate) record_count: u64,
     pub(crate) record_max: u64,
     pub(crate) disallowed_count: u64,
@@ -55,6 +58,7 @@ impl NodePartitions {
             parts,
             parts_full: Vec::with_capacity(capacity),
             parts_partial: Vec::with_capacity(capacity),
+            sequences: Vec::new(),
             record_count: 0,
             record_max: 0,
             disallowed_count: 0,
@@ -73,6 +77,23 @@ impl NodePartitions {
         } else {
             self.parts_full.push(index);
         }
+    }
+
+    /// Records the replica sequence partition `index` reached this node
+    /// with. Only a sequence past the first replica is kept: the first is
+    /// what a partition with no entry here was routed with, so a query in a
+    /// healthy cluster keeps nothing.
+    pub(crate) fn set_sequence(&mut self, index: u16, sequence: usize) {
+        if sequence != 0 {
+            self.sequences.push((index, sequence));
+        }
+    }
+
+    /// The replica sequence partition `index` reached this node with.
+    pub(crate) fn sequence(&self, index: u16) -> usize {
+        self.sequences
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .map_or(0, |at| self.sequences[at].1)
     }
 
     /// Locks and reads one of this node's partition statuses by index.

@@ -83,22 +83,19 @@ impl TrackerShared {
     }
 
     /// Marks a partition the server could not serve, so the next round asks
-    /// another node for it.
+    /// the next replica for it.
     pub(crate) fn partition_unavailable(
         &self,
         node_partitions: &mut NodePartitions,
         partition_id: u16,
     ) {
-        // An empty slot already reads as retry pending with no sequence.
-        if let Some(ps) = self
-            .partitions
-            .get(partition_id as usize - self.partition_begin)
-            .and_then(PartitionSlot::get)
-        {
-            let mut ps = ps.lock();
-            ps.retry = true;
-            if let Some(ref mut seq) = ps.sequence {
-                *seq += 1;
+        if let Some(offset) = (partition_id as usize).checked_sub(self.partition_begin) {
+            if let Some(slot) = self.partitions.get(offset) {
+                let mut ps = slot.get_or_init(partition_id as usize).lock();
+                ps.retry_on_next_replica(
+                    node_partitions.sequence(offset as u16),
+                    &node_partitions.node,
+                );
             }
         }
         node_partitions.parts_unavailable += 1;
@@ -456,10 +453,19 @@ impl PartitionTracker {
                 found
             };
 
+            // Start from where the last round left this partition: a
+            // partition whose node failed, or could not serve it, carries the
+            // next replica's sequence and the node not to go back to. Without
+            // these every round asked the first replica again, and a node
+            // that had stopped answering was retried until the tender dropped
+            // it, however many replicas stood ready. A partition with no
+            // status, or one never marked, starts at the first replica.
             partition.partition_id = partition_begin + offset;
-            partition.sequence = 0;
-            partition.prev_node = None;
+            (partition.sequence, partition.prev_node) = status
+                .as_ref()
+                .map_or((0, None), |status| status.route());
             let node = partition.get_node_in(cluster, table)?;
+            let sequence = partition.sequence;
 
             // Use node name to check for single node equality because
             // partition map may be in transitional state between
@@ -484,6 +490,7 @@ impl PartitionTracker {
             let index = offset as u16;
             if let Some(np) = Self::find_node(&mut list, node.as_arc()) {
                 np.add_partition(index, has_digest);
+                np.set_sequence(index, sequence);
             } else {
                 // If the partition map is in a transitional state, multiple
                 // nodePartitions instances (each with different partitions)
@@ -495,6 +502,7 @@ impl PartitionTracker {
                     partition_begin,
                 );
                 np.add_partition(index, has_digest);
+                np.set_sequence(index, sequence);
                 list.push(np);
             }
         }
@@ -683,6 +691,22 @@ impl PartitionTracker {
         Ok(false)
     }
 
+    /// Sends every partition of a node whose stream failed to the next
+    /// replica in the next round (Java's `markRetrySequence`). The node may
+    /// have stopped answering while the partition map still names it: asking
+    /// it again spends a round on the same dead socket.
+    pub(crate) fn mark_retry_sequence(node_partitions: &NodePartitions) {
+        for &index in node_partitions
+            .parts_full
+            .iter()
+            .chain(&node_partitions.parts_partial)
+        {
+            node_partitions
+                .status(index)
+                .retry_on_next_replica(node_partitions.sequence(index), &node_partitions.node);
+        }
+    }
+
     fn mark_retry(node_partitions: &NodePartitions) {
         // Mark retry for same replica. An empty slot already reads as retry.
         for &index in node_partitions
@@ -844,6 +868,83 @@ mod tests {
         assert_eq!(err.iteration(), Some(1), "{err}");
         let cause = err.cause().expect("the node failure is the cause");
         assert!(matches!(cause.kind(), crate::ErrorKind::Connection), "{cause}");
+    }
+
+    /// A node whose stream failed hands its partitions to the next replica:
+    /// each is marked for retry with the sequence after the one it was
+    /// routed with, and the node it failed on.
+    #[test]
+    fn a_failed_nodes_partitions_go_to_the_next_replica() {
+        let a = Arc::new(Node::test_node("A"));
+        let parts = PartitionTracker::init_partitions(0, 8, None);
+        let mut np = NodePartitions::new(Arc::clone(&a), 8, Arc::clone(&parts), 0);
+
+        // Partition 2 came here as the first replica, partition 5 as the
+        // second (its first was not active when the round was planned).
+        np.add_partition(2, false);
+        np.set_sequence(2, 0);
+        np.add_partition(5, false);
+        np.set_sequence(5, 1);
+        assert!(np.sequences == vec![(5, 1)], "only a sequence past the first is kept");
+
+        PartitionTracker::mark_retry_sequence(&np);
+
+        for (index, next) in [(2usize, 1usize), (5, 2)] {
+            let status = parts[index].get().expect("a failed partition has a status").lock();
+            let (sequence, prev) = status.route();
+            assert!(status.retry, "partition {index}");
+            assert_eq!(sequence, next, "partition {index}");
+            assert!(prev.is_some_and(|prev| Arc::ptr_eq(&prev, &a)), "partition {index}");
+        }
+        assert!(parts[3].get().is_none(), "a partition of no failed node is untouched");
+
+        // The next round's routing, as the assignment does it: from the
+        // status when there is one, else from the first replica.
+        let b = Arc::new(Node::test_node("B"));
+        let mut nodes = vec![(0u32, Some(Arc::clone(&a))); node::PARTITIONS];
+        nodes.extend(vec![(0u32, Some(Arc::clone(&b))); node::PARTITIONS]);
+        let table = Partitions {
+            nodes,
+            replicas: 2,
+            sc_mode: false,
+        };
+        let pick = |partition_id: usize| {
+            let mut partition = Partition::new("ns", partition_id);
+            partition.replica = Replica::Sequence;
+            (partition.sequence, partition.prev_node) = parts[partition_id]
+                .get()
+                .map_or((0, None), |status| status.lock().route());
+            Arc::clone(partition.sequence_node_in(&table).unwrap())
+        };
+
+        assert!(Arc::ptr_eq(&pick(2), &b), "the failed node's partition asks the other replica");
+        assert!(Arc::ptr_eq(&pick(3), &a), "an unmarked partition still asks the first");
+        assert!(Arc::ptr_eq(&pick(5), &a), "past the last replica the sequence wraps");
+    }
+
+    /// A partition the server could not serve moves on the same way.
+    #[test]
+    fn an_unavailable_partition_goes_to_the_next_replica() {
+        let (tracker, _) = tracker_with(5);
+        let shared = tracker.shared();
+        let a = Arc::new(Node::test_node("A"));
+        let mut np = NodePartitions::new(
+            Arc::clone(&a),
+            node::PARTITIONS,
+            Arc::clone(&shared.partitions),
+            0,
+        );
+        np.add_partition(7, false);
+        np.set_sequence(7, 0);
+
+        shared.partition_unavailable(&mut np, 7);
+
+        assert_eq!(np.parts_unavailable, 1);
+        let status = shared.partitions[7].get().expect("a status to carry the sequence").lock();
+        let (sequence, prev) = status.route();
+        assert!(status.retry);
+        assert_eq!(sequence, 1, "it never advanced: the sequence was an empty option");
+        assert!(prev.is_some_and(|prev| Arc::ptr_eq(&prev, &a)));
     }
 
     #[test]

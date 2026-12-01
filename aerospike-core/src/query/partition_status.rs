@@ -146,6 +146,25 @@ impl PartitionStatus {
         self.pushed = None;
     }
 
+    /// Marks the partition to be asked for again, of the replica after the
+    /// one at `sequence`, which `node` served it as and failed.
+    pub(crate) fn retry_on_next_replica(&mut self, sequence: usize, node: &Arc<Node>) {
+        self.retry = true;
+        self.sequence = Some(sequence as u64 + 1);
+        self.node = Some(Arc::clone(node));
+    }
+
+    /// Where the next round routes this partition from: the replica sequence
+    /// to start at, and the node the last round failed on, which a
+    /// rack-aware choice avoids.
+    pub(crate) fn route(&self) -> (usize, Option<Arc<Node>>) {
+        (
+            self.sequence
+                .map_or(0, |seq| usize::try_from(seq).unwrap_or(0)),
+            self.node.clone(),
+        )
+    }
+
     pub(crate) const fn set_digest(&mut self, digest: Option<[u8; 20]>) {
         self.digest = digest;
     }
