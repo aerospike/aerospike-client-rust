@@ -148,6 +148,13 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-5992] A node that joined the cluster could have its partitions unowned in the client for
+    a tend or more after the old owners gave them up. A node that has just joined lists no peers until
+    the server has delivered its peers' service lists, and the split-cluster guard skips the
+    partition map of a node with no peers; the map came in only once the node listed a peer. A node
+    added by the current tend is now exempt from the guard, since another node listed it as a peer,
+    so the tend that adds it also installs its map. The Java client applies the guard to such a node
+    too.
   * [CLIENT-5990] `Client::new` failed with "Connected to N node(s) but the partition table never
     formed" when a node had joined the cluster moments before. Such a node answers before it
     reports its own partition map (and, until the server has exchanged peer lists, lists no peers,

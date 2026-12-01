@@ -537,6 +537,9 @@ impl Cluster {
             }
             self.seed_nodes().await;
         }
+        // Nodes this tend adds from the peers lists, exempt from the
+        // split-cluster guard below.
+        let mut added: Vec<Arc<Node>> = Vec::new();
         if nodes.is_empty() {
             // Fall through to the non-refresh suffix (partition update).
         } else {
@@ -621,6 +624,7 @@ impl Cluster {
                         break;
                     }
                     self.add_nodes_and_aliases(&drained);
+                    added.extend(drained.iter().cloned());
 
                     let peer_fetches = drained.iter().map(|node| {
                         let peers = &peers;
@@ -698,7 +702,19 @@ impl Cluster {
             // (`peers.refresh_count > 1`). Lets the rest of the cluster's
             // map win when an isolated node has stale or zero-peer view.
             // Mirrors Java `Node.refreshPartitions`.
-            if partitions && !seed_only && node.peers_count() == 0 && peers_refresh_count > 1 {
+            //
+            // Except for a node this tend added: another node listed it as
+            // a peer, so it is in that node's cluster, and a node that has
+            // just joined lists no peers until the server has delivered
+            // their service lists (resent every second). Skipping it would
+            // hold its partitions unowned for a tend or more after the old
+            // owners gave them up.
+            if partitions
+                && !seed_only
+                && node.peers_count() == 0
+                && peers_refresh_count > 1
+                && !added.iter().any(|n| Arc::ptr_eq(n, node))
+            {
                 debug!(
                     "Skipping partition update for node {node}: reports 0 peers in {}-node cluster (likely split)",
                     active_nodes.len()

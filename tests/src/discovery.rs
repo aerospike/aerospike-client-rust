@@ -1672,3 +1672,46 @@ fn all_mastered_by(client: &Client, name: &str) -> bool {
         masters.len() == 4096 && masters.iter().all(|m| m.as_ref().is_some_and(|n| n.name() == name))
     })
 }
+
+// CLIENT-5992: the tend that adds a node also installs its partition map,
+// also when the node lists no peer yet (it joined moments ago and the server
+// has not delivered its peers' service lists). The tend interval is 1 s, so
+// a map deferred to the next tend would show as a gap of about 1 s.
+#[aerospike_macro::test]
+async fn a_node_owns_its_partitions_on_the_tend_that_adds_it() {
+    for b_lists_a in [true, false] {
+        let a = FakeNode::start("BB9A").await;
+        let b = FakeNode::start("BB9B").await;
+        let p = ClientPolicy {
+            tend_interval: 1000,
+            ..policy()
+        };
+        let client = connect(&p, &[&a]).await;
+        assert!(all_mastered_by(&client, "BB9A"));
+
+        // B joins: it masters every partition, A gives them up and
+        // advertises B. Peers last, so a tend sees the rest first.
+        if b_lists_a {
+            b.peers(&format!("[[BB9A,,[127.0.0.1:{}]]]", a.port()));
+        }
+        a.claims_no_partitions().set("partition-generation", "2");
+        a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()), 6);
+
+        let mut added = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let now = tokio::time::Instant::now();
+            assert!(now < deadline, "b_lists_a={b_lists_a}: B never owned its partitions");
+            if added.is_none() && node_names(&client).contains(&"BB9B".to_string()) {
+                added = Some(now);
+            }
+            if all_mastered_by(&client, "BB9B") {
+                let gap = now - added.expect("owned implies added");
+                assert!(gap < Duration::from_millis(500), "b_lists_a={b_lists_a}: owned {gap:?} after added");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        client.close().await.unwrap();
+    }
+}
