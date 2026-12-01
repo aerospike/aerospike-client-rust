@@ -97,7 +97,7 @@ impl FromStr for AddressField {
 /// Default port set on every host.
 pub const DEFAULT_PORT: u16 = 3000;
 /// Default total time for one tend refresh, in milliseconds.
-pub const DEFAULT_TIMEOUT_MS: u32 = 80;
+pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
 /// Default total time for the first refresh, in milliseconds.
 pub const DEFAULT_INIT_TIMEOUT_MS: u32 = 10_000;
 
@@ -161,19 +161,17 @@ const SERVICE: &str = "ec2";
 /// cached with their expiry and reloaded on the refreshing task when they are
 /// within five minutes of expiry, never on a timer.
 ///
-/// Deadlines: the provider needs periodic refresh and runs on the tend task,
-/// so [`timeout`](Builder::timeout) must not exceed
-/// [`ClientPolicy::discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline);
-/// client construction fails otherwise. Every connect and read of one tend
-/// refresh, credentials included, is bounded by the time left of the timeout,
-/// and the first refresh, which runs in the client constructor, by
+/// Execution mode: the provider needs periodic refresh and runs in
+/// [`DiscoveryExecutionMode::Thread`](crate::discovery::DiscoveryExecutionMode::Thread)
+/// only, on the client's discovery task: a cold EC2 call takes several
+/// hundred milliseconds, more than a tend can give. Client construction
+/// fails in tend mode, and when [`timeout`](Builder::timeout) exceeds
+/// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout).
+/// Every connect and read of one refresh, credentials included, is bounded
+/// by the time left of the timeout, and the first refresh by
 /// [`init_timeout`](Builder::init_timeout). The endpoint host name is
 /// resolved by the system resolver, which the provider cannot bound. The
-/// provider starts no task and uses no HTTP proxy. For an in-region endpoint
-/// the defaults (timeout 80 ms, deadline 100 ms) leave room for one call; an
-/// out-of-region endpoint, or a slow credential reload on tend, overruns the
-/// deadline, and after three consecutive overruns the client disables the
-/// provider and restores the initial seeds.
+/// provider starts no task of its own and uses no HTTP proxy.
 ///
 /// The provider sees only the instances of the credentials' own account, so
 /// it serves self-managed clusters on EC2, not Aerospike Cloud.
@@ -437,10 +435,12 @@ impl SeedCandidateProvider for AwsEc2TagSeedCandidateProvider {
         true
     }
 
-    /// `true`: all I/O of one refresh is bounded by [`timeout`](Self::timeout),
-    /// or [`init_timeout`](Self::init_timeout) for the first.
+    /// `false`: all I/O of one refresh is bounded by
+    /// [`timeout`](Self::timeout), or [`init_timeout`](Self::init_timeout)
+    /// for the first, but an EC2 call does not fit a tend deadline. The
+    /// provider runs in thread mode only.
     fn supports_deadline(&self) -> bool {
-        true
+        false
     }
 
     fn refresh_timeout(&self) -> Option<Duration> {
@@ -549,10 +549,10 @@ impl Builder {
         self
     }
 
-    /// Total time in milliseconds for one tend refresh, credentials and every
-    /// page included. Must be greater than zero and must not exceed the
-    /// discovery tend refresh deadline, which is checked at client
-    /// construction. Default: [`DEFAULT_TIMEOUT_MS`].
+    /// Total time in milliseconds for one refresh after the first,
+    /// credentials and every page included. Must be greater than zero and
+    /// must not exceed the discovery refresh timeout, which is checked at
+    /// client construction. Default: [`DEFAULT_TIMEOUT_MS`].
     #[must_use]
     pub const fn timeout(mut self, timeout_ms: u32) -> Self {
         self.timeout = Some(timeout_ms);
@@ -942,9 +942,59 @@ mod tests {
         assert!(provider.refresh_seed_candidates(&ctx(0)).await.unwrap().is_empty());
         assert_eq!(provider.credential_source().await, Some(CredentialSource::Hook));
         assert!(provider.needs_periodic_refresh());
-        assert!(provider.supports_deadline());
+        assert!(!provider.supports_deadline());
         assert_eq!(provider.name(), "aws-tags");
         assert_eq!(provider.refresh_timeout(), Some(Duration::from_millis(2000)));
+    }
+
+    /// The provider runs on the discovery task only: tend mode fails client
+    /// construction, and so does a timeout above the refresh timeout.
+    #[test]
+    fn tend_mode_and_a_timeout_above_the_refresh_timeout_are_refused() {
+        use crate::discovery::DiscoveryExecutionMode;
+        use crate::ClientPolicy;
+
+        let provider = || -> Option<Arc<dyn SeedCandidateProvider>> {
+            Some(Arc::new(
+                AwsEc2TagSeedCandidateProvider::builder()
+                    .region("us-east-1")
+                    .tag_filter("aerospike-cluster", ["prod-a"])
+                    .build()
+                    .unwrap(),
+            ))
+        };
+        assert!(ClientPolicy { seed_candidate_provider: provider(), ..ClientPolicy::default() }
+            .validate()
+            .is_ok());
+
+        let err = ClientPolicy {
+            seed_candidate_provider: provider(),
+            discovery_execution_mode: DiscoveryExecutionMode::Tend,
+            ..ClientPolicy::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(matches!(err.kind(), crate::ErrorKind::InvalidArgument), "{err}");
+        assert!(
+            err.to_string().contains(
+                "The aws-tags seed candidate provider runs in discovery execution mode thread only"
+            ),
+            "{err}"
+        );
+
+        let err = ClientPolicy {
+            seed_candidate_provider: provider(),
+            discovery_refresh_timeout: 1500,
+            ..ClientPolicy::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "AWS EC2 seed provider timeout 2000 must be less or equal to the discovery refresh timeout 1500"
+            ),
+            "{err}"
+        );
     }
 
     #[test]

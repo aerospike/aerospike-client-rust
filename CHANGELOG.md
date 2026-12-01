@@ -25,8 +25,8 @@
     and, with the new `discovery-aws` feature (on by default), `aws-tags`
     (`discovery::aws::AwsEc2TagSeedCandidateProvider`: running EC2 instances by filter, SigV4 signed,
     with the standard credential chain and a credentials hook). A provider that needs periodic refresh
-    runs on the tend task every `discovery_refresh_interval`, is cancelled at
-    `discovery_tend_refresh_deadline`, and is disabled after three consecutive overruns. A provider
+    is refreshed every `discovery_refresh_interval`, on a background task of the client or on the
+    tend task (`discovery_execution_mode`, see CLIENT-5976 below). A provider
     that fails at construction with no seed left fails `Client::new` with
     `ClientResultCode::SeedDiscoveryFailed` (-27). `Client::seeds` reports the current seed list.
   * [CLIENT-5737] Pluggable address translation: `ClientPolicy::address_translator` takes a
@@ -39,13 +39,31 @@
     a live node is kept. The translator is told about cluster view changes.
   * [CLIENT-5737] YAML configuration (`dynamic-config`): `static.client.ip_map`,
     `static.client.use_services_alternate`, `static.client.discovery` (`provider`, `merge_policy`,
-    `refresh_interval_ms`, `tend_refresh_deadline_ms`, `dns`, `aws`) and `static.client.translation`
+    `execution_mode`, `refresh_interval_ms`, `refresh_timeout_ms`, `tend_refresh_deadline_ms`, `dns`,
+    `aws`) and `static.client.translation`
     (`provider`, `on_miss`, `static_map`, `port_map`), schema version `1.2.0`. A custom provider or
     translator is selected by a name registered with `ClientPolicy::register_seed_candidate_provider`
     / `register_address_translator`; the factory receives the block's other keys. An invalid setting
     makes the whole file invalid: nothing from it is applied. The file is now read before the cluster
     is seeded, so these keys shape the first connection; the `static.client` section is merged into the
     policy at the same point.
+  * [CLIENT-5976] Discovery execution modes, as in the Java client (CLIENT-5871):
+    `ClientPolicy::discovery_execution_mode` (`discovery::DiscoveryExecutionMode::Thread`, the
+    default, or `Tend`; YAML `static.client.discovery.execution_mode`: `thread` | `tend`) and
+    `ClientPolicy::discovery_refresh_timeout` (10000 ms; YAML `refresh_timeout_ms`). In thread mode
+    one background task of the client makes every refresh of a provider that needs periodic
+    refresh, the first included, and the tend only reads the list it publishes, so a slow provider
+    holds no tend. The refresh timeout is measured, not enforced: an overrun is logged and its
+    result applied, and no number of overruns disables the provider. Construction waits for the
+    first refresh for at most the refresh timeout, then goes on with the seeds the merge policy
+    leaves or fails with `SeedDiscoveryFailed` when none are left; a first refresh that returns
+    later is used by later re-seeds. A tend that finds no active node asks the task for a refresh at
+    once, without waiting for it: at most once per refresh interval, never while a refresh is
+    running, and never in tend mode. `Client::close` waits for a refresh in flight for at most the
+    refresh timeout, then cancels it, and the provider is closed once. Construction fails when the
+    refresh timeout is 0 in thread mode, and when a built-in provider's timeout exceeds the refresh
+    timeout (thread mode) or the tend refresh deadline (tend mode). The YAML keys `execution_mode`
+    and `refresh_timeout_ms` used to be refused, so a file written for another client did not load.
   * [CLIENT-5737] Discovery test tiers and workflows, as in the Java client: `tests/conformance.rs`
     runs the shared `aerospike-client-conformance` fixture set (translation, merge policy, the dns
     and aws-tags providers against the set's fixture server, certificate name matching) against
@@ -89,8 +107,17 @@
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and
     the previous list kept. `Merge` and `DiscoveryOnly` still leave the static seeds, and an empty
     answer at construction still leaves them under every policy.
+  * [CLIENT-5976] A seed candidate provider that needs periodic refresh now runs in thread mode by
+    default: on a background task of the client, no longer on the tend task. Set
+    `discovery_execution_mode` to `DiscoveryExecutionMode::Tend` (YAML `execution_mode: tend`) for
+    the earlier behaviour, where `discovery_tend_refresh_deadline` applies; it is not looked at in
+    thread mode. The `aws-tags` provider runs in thread mode only: `supports_deadline` is `false`,
+    its default `timeout` is 2000 ms (was 80 ms), and client construction fails with an invalid
+    argument error in tend mode. The `dns` provider runs in either mode, and a `timeout` that is not
+    set is 2000 ms in thread mode and 80 ms in tend mode (`dns::DEFAULT_TIMEOUT_MS` is now 2000,
+    `dns::DEFAULT_TEND_TIMEOUT_MS` 80).
   * [CLIENT-5975] `SeedCandidateProvider::supports_deadline` is optional and defaults to `false`.
-    A provider that needs periodic refresh must still return `true`.
+    Only a provider that is refreshed on the tend task (tend mode) must return `true`.
   * [CLIENT-5975] A host with port 0 from a seed candidate provider is dropped with a warning and
     the provider's other hosts are used; an address translator's answer with port 0 counts as a
     miss, so `translation_on_miss` decides what follows. A port is 1 to 65535. The built-in `dns`
@@ -116,7 +143,8 @@
     node's primary host; before, the first resolved address was used even when it had refused the
     connection.
   * `ClientPolicy` gained `seed_candidate_provider`, `address_translator`, `translation_on_miss`,
-    `discovery_refresh_interval`, `discovery_tend_refresh_deadline`, `discovery_merge_policy` and,
+    `discovery_execution_mode`, `discovery_refresh_interval`, `discovery_refresh_timeout`,
+    `discovery_tend_refresh_deadline`, `discovery_merge_policy` and,
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**

@@ -246,10 +246,11 @@ impl Cluster {
 
         // The seed list: the provider's answer merged with the static seeds.
         // The provider is called once here, before anything is connected,
-        // with no deadline (it bounds its own I/O).
+        // with no deadline (it bounds its own I/O); in thread mode the
+        // discovery task makes the call, and it is waited for at most the
+        // refresh timeout.
         let provider = policy
-            .seed_candidate_provider
-            .clone()
+            .discovery_provider()
             .unwrap_or_else(|| Arc::new(StaticSeedCandidateProvider::new(hosts.to_vec())));
         let refresher = SeedRefresher::new(provider, &policy, hosts.to_vec());
         let (discovered, discovery_error) = refresher.initial().await;
@@ -516,6 +517,12 @@ impl Cluster {
                 seed_count,
                 seed_only
             );
+            // With no active node, ask the discovery task for a fresh seed
+            // list as well. It is not waited for: this tend seeds from the
+            // list it has, and a later one uses what the refresh brings.
+            if nodes.is_empty() && self.initialized.load(Ordering::Relaxed) {
+                self.seed_refresher.request_refresh();
+            }
             self.seed_nodes().await;
         }
         if nodes.is_empty() {
@@ -770,8 +777,11 @@ impl Cluster {
             }
         }
 
-        // Periodic seed candidate refresh, after the constructor's tends.
-        if self.initialized.load(Ordering::Relaxed) {
+        // Periodic seed candidate refresh. In tend mode the provider is
+        // called here, after the constructor's tends. In thread mode this
+        // only takes what the discovery task published, which a tend of the
+        // constructor may use too: a first refresh that came in late.
+        if self.seed_refresher.is_threaded() || self.initialized.load(Ordering::Relaxed) {
             if let Refresh::Publish(seeds) = self
                 .seed_refresher
                 .tend(tend_count as u64, policy.tend_interval)

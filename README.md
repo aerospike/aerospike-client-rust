@@ -726,7 +726,18 @@ policy.address_translator = Some(Arc::new(PortMapAddressTranslator::new([
 policy.translation_on_miss = TranslationMissMode::Strict;
 ```
 
-The client starts no task for discovery. A provider whose seeds change (`needs_periodic_refresh`) is called on the tend task every `discovery_refresh_interval` (30 s) and cancelled at `discovery_tend_refresh_deadline` (100 ms); after three consecutive overruns it is disabled and the seed list of initialization restored. A translator runs on the tend task too, in memory only: no I/O, no name resolution. A custom provider or translator implements the trait, and can be selected from the YAML file by a name registered with `ClientPolicy::register_seed_candidate_provider` / `register_address_translator`; the factory receives the other keys of its block.
+A provider whose seeds change (`needs_periodic_refresh`) is refreshed every `discovery_refresh_interval` (30 s), in one of two execution modes (`discovery_execution_mode`, YAML `execution_mode`):
+
+| Mode | Where refreshes run | Bound on a refresh |
+| --- | --- | --- |
+| `Thread` (`thread`, default) | One background task per client makes every refresh, the first included, and publishes the seed list. The tend task only reads the published list and never calls the provider. | `discovery_refresh_timeout` (`refresh_timeout_ms`, 10 s), measured, not enforced: a refresh that takes longer logs a warning and its result is still applied. |
+| `Tend` (`tend`) | No task is started. The first refresh runs in the client constructor, later ones on the cluster tend task. | `discovery_tend_refresh_deadline` (`tend_refresh_deadline_ms`, 100 ms): the refresh is cancelled there, and after three consecutive overruns the provider is disabled and the seed list of initialization restored. The provider must return `true` from `supports_deadline`. |
+
+In thread mode, client construction waits for the first refresh for at most the refresh timeout, then goes on with the seeds the merge policy leaves, or fails with `ErrorKind::SeedDiscoveryFailed` when none are left; a first refresh that returns later is used by later re-seeds. A tend that finds no active node re-seeds from the list it has and asks the task for a refresh at once, without waiting for it: at most once per refresh interval, and not while a refresh is running. `Client::close` waits for a refresh in flight for at most the refresh timeout, then cancels it, and closes the provider once.
+
+A provider that needs no periodic refresh is called once, in the constructor, and no task is started in either mode. `dns` runs in either mode (its timeout defaults to 2000 ms in thread mode and 80 ms in tend mode); `aws-tags` runs in thread mode only, and client construction fails in tend mode. Construction also fails when the refresh interval is shorter than the tend interval, when the refresh timeout is 0 (thread mode), or when the timeout of a built-in provider exceeds the refresh timeout (thread mode) or the tend refresh deadline (tend mode).
+
+A translator runs on the tend task, in memory only: no I/O, no name resolution. A custom provider or translator implements the trait, and can be selected from the YAML file by a name registered with `ClientPolicy::register_seed_candidate_provider` / `register_address_translator`; the factory receives the other keys of its block.
 
 The same settings in the configuration file, under `static.client` (applied at client construction):
 
@@ -738,8 +749,10 @@ static:
     discovery:
       provider: dns                 # static | dns | aws-tags | a registered name
       merge_policy: discovery_only  # merge | replace | discovery_only
+      execution_mode: thread        # thread | tend
       refresh_interval_ms: 30000
-      tend_refresh_deadline_ms: 100
+      refresh_timeout_ms: 10000     # thread mode
+      tend_refresh_deadline_ms: 100 # tend mode
       dns:
         names: [_aerospike._tcp.example.com]
         record_type: srv            # a | srv

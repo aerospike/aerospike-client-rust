@@ -32,8 +32,8 @@ use std::env;
 use std::sync::Arc;
 
 use aerospike::discovery::{
-    AddressTranslator, Endpoint, PortMapAddressTranslator, SeedCandidateContext,
-    SeedCandidateProvider, SeedMergePolicy, TranslationMissMode,
+    AddressTranslator, DiscoveryExecutionMode, Endpoint, PortMapAddressTranslator,
+    SeedCandidateContext, SeedCandidateProvider, SeedMergePolicy, TranslationMissMode,
 };
 use aerospike::{Client, ClientPolicy, Host, Result, ToHosts};
 
@@ -114,10 +114,14 @@ pub async fn run() {
         seed_candidate_provider: Some(provider.clone()),
         // Static seeds first, then the discovered ones; duplicates dropped.
         discovery_merge_policy: SeedMergePolicy::Merge,
-        // The provider is re-read every 30 s (the default) and must answer
-        // within 100 ms (the default) when called from the tend task.
+        // The provider is re-read every 30 s (the default) by a background
+        // task of the client (thread mode, the default), and is expected to
+        // answer within 10 s (the default). `DiscoveryExecutionMode::Tend`
+        // calls it from the tend task instead, where it must support a
+        // deadline and answer within `discovery_tend_refresh_deadline`.
+        discovery_execution_mode: DiscoveryExecutionMode::Thread,
         discovery_refresh_interval: 30_000,
-        discovery_tend_refresh_deadline: 100,
+        discovery_refresh_timeout: 10_000,
         address_translator: Some(Arc::new(LoggingTranslator)),
         translation_on_miss: TranslationMissMode::Strict,
         ..ClientPolicy::default()

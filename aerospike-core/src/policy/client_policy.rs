@@ -20,7 +20,8 @@ use crate::commands::admin_command::AdminCommand;
 #[cfg(feature = "dynamic-config")]
 use crate::config::{AddressTranslatorFactory, DiscoveryRegistry, SeedCandidateProviderFactory};
 use crate::discovery::{
-    AddressTranslator, SeedCandidateProvider, SeedMergePolicy, TranslationMissMode,
+    AddressTranslator, DiscoveryExecutionMode, SeedCandidateProvider, SeedMergePolicy,
+    TranslationMissMode,
     AWS_TAGS_PROVIDER, DNS_PROVIDER,
 };
 use crate::errors::{Error, Result};
@@ -534,15 +535,31 @@ pub struct ClientPolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub translation_on_miss: TranslationMissMode,
 
+    /// Where the periodic refreshes of a
+    /// [`seed_candidate_provider`](Self::seed_candidate_provider) run, when
+    /// its
+    /// [`needs_periodic_refresh`](SeedCandidateProvider::needs_periodic_refresh)
+    /// returns `true`: on a background task of the client
+    /// ([`Thread`](DiscoveryExecutionMode::Thread)), or on the cluster tend
+    /// task ([`Tend`](DiscoveryExecutionMode::Tend)). In tend mode the
+    /// provider must return `true` from
+    /// [`supports_deadline`](SeedCandidateProvider::supports_deadline);
+    /// otherwise client construction fails. The `aws-tags` provider runs in
+    /// thread mode only. A provider that needs no periodic refresh is called
+    /// once, in the client constructor, and no task is started in either
+    /// mode.
+    ///
+    /// Default: [`DiscoveryExecutionMode::Thread`]. YAML key:
+    /// `static.client.discovery.execution_mode`.
+    #[cfg_attr(feature = "dynamic-config", config(skip))]
+    pub discovery_execution_mode: DiscoveryExecutionMode,
+
     /// Interval in milliseconds between periodic
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refreshes.
-    /// The client starts no task for discovery: when the provider's
-    /// [`needs_periodic_refresh`](SeedCandidateProvider::needs_periodic_refresh)
-    /// returns `true`, the provider is called on the cluster tend task every
-    /// `discovery_refresh_interval / tend_interval` tend iterations. Such a
-    /// provider must return `true` from
-    /// [`supports_deadline`](SeedCandidateProvider::supports_deadline), and
-    /// this value must be greater or equal to
+    /// In thread mode the discovery task refreshes once per interval; in
+    /// tend mode the provider is called on the cluster tend task every
+    /// `discovery_refresh_interval / tend_interval` tend iterations. The
+    /// value must be greater or equal to
     /// [`tend_interval`](Self::tend_interval); otherwise client construction
     /// fails. No periodic refresh is scheduled when the provider does not
     /// need it.
@@ -551,18 +568,43 @@ pub struct ClientPolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub discovery_refresh_interval: u32,
 
+    /// Time in milliseconds one
+    /// [`seed_candidate_provider`](Self::seed_candidate_provider) refresh is
+    /// expected to finish in, in
+    /// [thread mode](DiscoveryExecutionMode::Thread). Measured, not
+    /// enforced: a refresh that takes longer logs a warning and its result
+    /// is still applied, however often that happens. Two things do wait
+    /// this long and no longer: client construction for the first refresh
+    /// (it then goes on with the seeds the merge policy leaves, or fails
+    /// with [`ErrorKind::SeedDiscoveryFailed`](crate::ErrorKind::SeedDiscoveryFailed)
+    /// when none are left, and the refresh is applied when it returns), and
+    /// [`Client::close`](crate::Client::close) for a refresh in flight,
+    /// which is cancelled after that.
+    ///
+    /// When the provider needs periodic refresh in thread mode, this value
+    /// must be greater than zero, and the timeout of a built-in provider
+    /// must not exceed it; otherwise client construction fails. Not used in
+    /// tend mode.
+    ///
+    /// Default: 10000. YAML key: `static.client.discovery.refresh_timeout_ms`.
+    #[cfg_attr(feature = "dynamic-config", config(skip))]
+    pub discovery_refresh_timeout: u32,
+
     /// Deadline in milliseconds for one periodic
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refresh on
-    /// the tend task. The refresh future is cancelled at the deadline, its
+    /// the tend task, in [tend mode](DiscoveryExecutionMode::Tend); not used
+    /// in thread mode. The refresh future is cancelled at the deadline, its
     /// result discarded, a warning logged, and the last good seed list kept.
     /// After three consecutive overruns the provider is no longer called from
     /// the tend for the life of the client instance and the seed list reverts
     /// to the one established at client initialization. A new client
     /// instance starts with no overruns.
     ///
-    /// When the provider needs periodic refresh, this value must be greater
-    /// than zero and less or equal to [`tend_interval`](Self::tend_interval)
-    /// / 2; otherwise client construction fails.
+    /// When the provider needs periodic refresh in tend mode, this value
+    /// must be greater than zero and less or equal to
+    /// [`tend_interval`](Self::tend_interval) / 2, and the timeout of a
+    /// built-in provider must not exceed it; otherwise client construction
+    /// fails.
     ///
     /// Default: 100. YAML key:
     /// `static.client.discovery.tend_refresh_deadline_ms`.
@@ -706,7 +748,9 @@ impl Default for ClientPolicy {
             seed_candidate_provider: None,
             address_translator: None,
             translation_on_miss: TranslationMissMode::PassThrough,
+            discovery_execution_mode: DiscoveryExecutionMode::Thread,
             discovery_refresh_interval: 30_000,
+            discovery_refresh_timeout: 10_000,
             discovery_tend_refresh_deadline: 100,
             discovery_merge_policy: SeedMergePolicy::Merge,
             #[cfg(feature = "dynamic-config")]
@@ -835,21 +879,50 @@ impl ClientPolicy {
         Ok(())
     }
 
+    /// The seed candidate provider as the client uses it: a built-in
+    /// provider with a default that depends on the execution mode takes it
+    /// here. `None` without a provider.
+    pub(crate) fn discovery_provider(&self) -> Option<Arc<dyn SeedCandidateProvider>> {
+        let provider = self.seed_candidate_provider.as_ref()?;
+        let mode = if provider.needs_periodic_refresh() {
+            self.discovery_execution_mode
+        } else {
+            DiscoveryExecutionMode::Tend
+        };
+        Some(
+            provider
+                .for_execution_mode(mode)
+                .unwrap_or_else(|| Arc::clone(provider)),
+        )
+    }
+
     /// The checks a seed candidate provider that needs periodic refresh
-    /// imposes: it must support a deadline, the refresh interval must not be
-    /// shorter than the tend interval, the deadline must fit in half a tend
-    /// interval, and the provider's own I/O timeout must fit in the deadline.
-    /// A provider that is called once, at construction, imposes none.
+    /// imposes. In either mode the refresh interval must not be shorter
+    /// than the tend interval. In thread mode the refresh timeout must be
+    /// above zero and the provider's own I/O timeout must fit in it. In
+    /// tend mode the provider must support a deadline, the deadline must
+    /// fit in half a tend interval, and the provider's own I/O timeout must
+    /// fit in the deadline. A provider that is called once, at
+    /// construction, imposes none.
     fn validate_discovery(&self) -> Result<()> {
-        let Some(provider) = &self.seed_candidate_provider else {
+        let Some(provider) = self.discovery_provider() else {
             return Ok(());
         };
         if !provider.needs_periodic_refresh() {
             return Ok(());
         }
-        if !provider.supports_deadline() {
-            return Err(Error::client_error(
-                "A seed candidate provider that needs periodic refresh must support a deadline",
+        let name = provider.name();
+        let tend = self.discovery_execution_mode == DiscoveryExecutionMode::Tend;
+        if tend && name == AWS_TAGS_PROVIDER {
+            return Err(Error::invalid_argument(
+                "The aws-tags seed candidate provider runs in discovery execution mode thread \
+                 only: an EC2 call does not fit a tend deadline",
+            ));
+        }
+        if tend && !provider.supports_deadline() {
+            return Err(Error::invalid_argument(
+                "A seed candidate provider that needs periodic refresh must support a deadline \
+                 in discovery execution mode tend",
             ));
         }
         if self.discovery_refresh_interval < self.tend_interval {
@@ -858,27 +931,38 @@ impl ClientPolicy {
                 self.discovery_refresh_interval, self.tend_interval
             )));
         }
-        let half = self.tend_interval / 2;
-        if self.discovery_tend_refresh_deadline == 0 || self.discovery_tend_refresh_deadline > half
-        {
-            return Err(Error::client_error(format!(
-                "Invalid discovery tend refresh deadline: {}. Must be > 0 and <= tend interval / 2 ({half})",
-                self.discovery_tend_refresh_deadline
-            )));
-        }
+        let (limit, limit_name) = if tend {
+            let half = self.tend_interval / 2;
+            if self.discovery_tend_refresh_deadline == 0
+                || self.discovery_tend_refresh_deadline > half
+            {
+                return Err(Error::client_error(format!(
+                    "Invalid discovery tend refresh deadline: {}. Must be > 0 and <= tend interval / 2 ({half})",
+                    self.discovery_tend_refresh_deadline
+                )));
+            }
+            (
+                self.discovery_tend_refresh_deadline,
+                "discovery tend refresh deadline",
+            )
+        } else {
+            if self.discovery_refresh_timeout == 0 {
+                return Err(Error::client_error(
+                    "Invalid discovery refresh timeout: 0. Must be > 0",
+                ));
+            }
+            (self.discovery_refresh_timeout, "discovery refresh timeout")
+        };
         if let Some(timeout) = provider.refresh_timeout() {
             let timeout_ms = timeout.as_millis();
-            if timeout_ms > u128::from(self.discovery_tend_refresh_deadline) {
-                let name = provider.name();
+            if timeout_ms > u128::from(limit) {
                 let label = match name.as_str() {
                     DNS_PROVIDER => "DNS seed provider".to_string(),
                     AWS_TAGS_PROVIDER => "AWS EC2 seed provider".to_string(),
                     other => format!("Seed candidate provider {other}"),
                 };
                 return Err(Error::client_error(format!(
-                    "{label} timeout {timeout_ms} must be less or equal to the discovery tend \
-                     refresh deadline {}",
-                    self.discovery_tend_refresh_deadline
+                    "{label} timeout {timeout_ms} must be less or equal to the {limit_name} {limit}"
                 )));
             }
         }

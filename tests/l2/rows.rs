@@ -19,12 +19,13 @@
 //! own policy.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use aerospike::discovery::{
-    AddressTranslator, Endpoint, PortMapAddressTranslator, SeedCandidateContext,
-    SeedCandidateProvider, TranslationMissMode,
+    AddressTranslator, DiscoveryExecutionMode, Endpoint, PortMapAddressTranslator,
+    SeedCandidateContext, SeedCandidateProvider, TranslationMissMode,
 };
 use aerospike::{
     Bin, Bins, Client, ClientPolicy, ErrorKind, Host, Key, ReadPolicy, Replica, Value, WritePolicy,
@@ -107,6 +108,75 @@ impl SeedCandidateProvider for CountingSeedProvider {
     fn supports_deadline(&self) -> bool {
         true
     }
+}
+
+/// Seed provider whose calls block from the `slow_from`-th on, until it is
+/// released. Records the time of every call and counts those that returned.
+pub struct BlockingSeedProvider {
+    pub calls: Mutex<Vec<Instant>>,
+    pub returned: AtomicUsize,
+    released: AtomicBool,
+    seeds: Vec<Host>,
+    slow_from: usize,
+}
+
+impl BlockingSeedProvider {
+    pub fn new(slow_from: usize, seeds: Vec<Host>) -> Arc<Self> {
+        Arc::new(BlockingSeedProvider {
+            calls: Mutex::new(Vec::new()),
+            returned: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
+            seeds,
+            slow_from,
+        })
+    }
+
+    pub fn calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+
+    pub fn returned(&self) -> usize {
+        self.returned.load(Ordering::SeqCst)
+    }
+
+    pub fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl SeedCandidateProvider for BlockingSeedProvider {
+    async fn refresh_seed_candidates(&self, _ctx: &SeedCandidateContext) -> aerospike::Result<Vec<Host>> {
+        let call = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(Instant::now());
+            calls.len()
+        };
+        while call >= self.slow_from && !self.released.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.returned.fetch_add(1, Ordering::SeqCst);
+        Ok(self.seeds.clone())
+    }
+
+    fn needs_periodic_refresh(&self) -> bool {
+        true
+    }
+}
+
+/// The policy of the thread-mode rows: `provider` refreshed every
+/// `refresh_interval` ms on the client's discovery task.
+async fn thread_policy(
+    provider: Arc<dyn SeedCandidateProvider>,
+    refresh_interval: u32,
+) -> ClientPolicy {
+    let nodes = topo::nodes().await;
+    let mut policy = topo::policy();
+    policy.discovery_execution_mode = DiscoveryExecutionMode::Thread;
+    policy.discovery_refresh_interval = refresh_interval;
+    policy.seed_candidate_provider = Some(provider);
+    policy.address_translator = Some(port_map(topo::port_map_by_endpoint(&nodes)));
+    policy
 }
 
 // ---------------------------------------------------------------------------
@@ -748,10 +818,11 @@ fn n11_new_node_active_within_two_tend_intervals() {
     });
 }
 
-/// N-12: re-seed on zero active nodes. With every listener disabled the
-/// client drops to zero nodes; once they are enabled again it re-seeds from
-/// the seeds it holds within 2 x tend_interval plus the connect timeout,
-/// without a seed provider refresh, and the partition map is complete again.
+/// N-12, execution mode tend: re-seed on zero active nodes. With every
+/// listener disabled the client drops to zero nodes; once they are enabled
+/// again it re-seeds from the seeds it holds within 2 x tend_interval plus
+/// the connect timeout, without a seed provider refresh, and the partition
+/// map is complete again.
 #[test]
 fn n12_reseed_on_zero_active_nodes() {
     run("N-12", || async {
@@ -759,6 +830,7 @@ fn n12_reseed_on_zero_active_nodes() {
         let provider = CountingSeedProvider::new(vec![topo::seed().await]);
         let mut policy = topo::policy();
         policy.seed_candidate_provider = Some(provider.clone());
+        policy.discovery_execution_mode = DiscoveryExecutionMode::Tend;
         policy.discovery_refresh_interval = REFRESH_INTERVAL;
         policy.address_translator = Some(port_map(topo::port_map_by_endpoint(&nodes)));
 
@@ -807,6 +879,208 @@ fn n12_reseed_on_zero_active_nodes() {
 
         topo::wait_nodes(&client, &names).await;
         topo::assert_all_partitions_owned("N-12-after", &client).await;
+        client.close().await.expect("close");
+    });
+}
+
+/// N-12, execution mode thread: the zero-node outage makes exactly one
+/// urgent refresh on the discovery task, and the re-seed from the seeds the
+/// client holds still lands within 2 x tend_interval plus the connect
+/// timeout. The partition map is complete again.
+#[test]
+fn n12_reseed_on_zero_active_nodes_thread() {
+    run("N-12-thread", || async {
+        let provider = CountingSeedProvider::new(vec![topo::seed().await]);
+        let policy = thread_policy(provider.clone(), REFRESH_INTERVAL).await;
+
+        let client = connect(&policy, &[]).await;
+        let names = topo::node_names().await;
+        topo::wait_nodes(&client, &names).await;
+        topo::assert_all_partitions_owned("N-12-thread-before", &client).await;
+        assert_eq!(1, provider.calls());
+        let disable = Instant::now();
+
+        let proxies: Vec<String> = topo::t().proxy_ports.iter().map(|(p, _)| p.clone()).collect();
+        for proxy in &proxies {
+            topo::restore_later(Restore::EnableListener(proxy.clone()));
+            topo::set_listener(proxy, false).await;
+        }
+        assert!(
+            topo::wait_for(|| client.nodes().is_empty()).await,
+            "Client kept nodes {:?} with every listener disabled",
+            topo::client_node_names(&client)
+        );
+        assert!(
+            topo::wait_for(|| provider.calls() >= 2).await,
+            "No urgent refresh while the client had zero nodes"
+        );
+
+        let reenable = Instant::now();
+        for proxy in &proxies {
+            topo::set_listener(proxy, true).await;
+        }
+        topo::restored(|r| matches!(r, Restore::EnableListener(_)));
+
+        assert!(
+            topo::wait_for_ms(&mut || !client.nodes().is_empty(), 5).await,
+            "Client did not re-seed"
+        );
+        let reseeded = Instant::now();
+        let elapsed = reseeded.duration_since(reenable).as_millis() as u64;
+        let budget = 2 * u64::from(policy.tend_interval) + u64::from(policy.timeout);
+        let urgent = provider.calls_between(disable, reseeded);
+        println!(
+            "L2-N12-THREAD-RESEED reenableToFirstNodeMs={elapsed} tendInterval={} connectTimeout={} budgetMs={budget} urgentRefreshesInOutage={urgent} refreshCalls={} nodes={:?}",
+            policy.tend_interval,
+            policy.timeout,
+            provider.calls(),
+            topo::client_node_names(&client)
+        );
+        assert_eq!(1, urgent);
+        assert!(elapsed <= budget, "Re-seeded {elapsed}ms after re-enable, budget {budget}ms");
+
+        topo::wait_nodes(&client, &names).await;
+        topo::assert_all_partitions_owned("N-12-thread-after", &client).await;
+        assert_eq!(2, provider.calls());
+        client.close().await.expect("close");
+    });
+}
+
+/// Execution mode thread never blocks tend: with the next refresh blocked
+/// on the discovery task, commands keep succeeding and the tend keeps
+/// refreshing nodes, so writes to a node whose listener is disabled start to
+/// fail, the keys of the other nodes are still served, and the node comes
+/// back when its listener does.
+#[test]
+fn thread_mode_blocked_provider_never_blocks_tend() {
+    run("thread-blocked", || async {
+        let nodes = topo::nodes().await;
+        let victim = nodes.last().expect("a node").clone();
+        let provider = BlockingSeedProvider::new(2, vec![topo::seed().await]);
+        let policy = thread_policy(provider.clone(), topo::TEND_INTERVAL).await;
+
+        let client = connect(&policy, &[]).await;
+        let names = topo::node_names().await;
+        topo::wait_nodes(&client, &names).await;
+        let masters = topo::assert_all_partitions_owned("thread-blocked-before", &client).await;
+        assert!(topo::wait_for(|| provider.calls() == 2).await, "Refresh not in flight");
+
+        let wp = WritePolicy {
+            base_policy: aerospike::BasePolicy {
+                max_retries: 0,
+                total_timeout: 2000,
+                ..aerospike::BasePolicy::default()
+            },
+            ..WritePolicy::default()
+        };
+        let rp = ReadPolicy::default();
+        let mut victim_keys = Vec::new();
+        let mut other_keys = Vec::new();
+        for i in 0..KEY_COUNT {
+            let key = key("l2", format!("blocked-{i}"));
+            let owner = masters[key.partition_id()].as_ref().expect("owned").name().to_string();
+            put_get(&client, &wp, &rp, &key, i as i64).await;
+            if owner == victim.name {
+                victim_keys.push(key);
+            } else {
+                other_keys.push(key);
+            }
+        }
+        assert!(!victim_keys.is_empty());
+
+        topo::restore_later(Restore::EnableListener(victim.proxy.clone()));
+        topo::set_listener(&victim.proxy, false).await;
+        let mut failing = false;
+        for _ in 0..(topo::WAIT_MS / 100) {
+            if !writes(&client, &wp, &victim_keys[0]).await {
+                failing = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(failing, "Writes to {} still succeed with its listener disabled", victim.name);
+        for key in &other_keys {
+            put_get(&client, &wp, &rp, key, 1).await;
+        }
+        println!(
+            "L2-THREAD-BLOCKED victim={} otherKeysServed={} refreshCalls={} refreshesReturned={}",
+            victim.name,
+            other_keys.len(),
+            provider.calls(),
+            provider.returned()
+        );
+        assert_eq!(2, provider.calls());
+        assert_eq!(1, provider.returned());
+
+        topo::set_listener(&victim.proxy, true).await;
+        topo::restored(|r| matches!(r, Restore::EnableListener(_)));
+        let mut recovered = false;
+        for _ in 0..(topo::WAIT_MS / 100) {
+            if writes(&client, &wp, &victim_keys[0]).await {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(recovered, "Writes to {} did not recover", victim.name);
+        topo::wait_nodes(&client, &names).await;
+        topo::assert_all_partitions_owned("thread-blocked-after", &client).await;
+        assert_eq!(1, provider.returned());
+        provider.release();
+        client.close().await.expect("close");
+    });
+}
+
+/// Execution mode thread, re-seed during a refresh in flight: with the next
+/// refresh blocked on the discovery task and every listener disabled until
+/// the client has zero nodes, the client re-seeds within the N-12 budget
+/// once they are enabled again, while the refresh is still blocked.
+#[test]
+fn thread_mode_reseed_during_refresh_in_flight() {
+    run("thread-reseed-in-flight", || async {
+        let provider = BlockingSeedProvider::new(2, vec![topo::seed().await]);
+        let policy = thread_policy(provider.clone(), topo::TEND_INTERVAL).await;
+
+        let client = connect(&policy, &[]).await;
+        let names = topo::node_names().await;
+        topo::wait_nodes(&client, &names).await;
+        assert!(topo::wait_for(|| provider.calls() == 2).await, "Refresh not in flight");
+
+        let proxies: Vec<String> = topo::t().proxy_ports.iter().map(|(p, _)| p.clone()).collect();
+        for proxy in &proxies {
+            topo::restore_later(Restore::EnableListener(proxy.clone()));
+            topo::set_listener(proxy, false).await;
+        }
+        assert!(
+            topo::wait_for(|| client.nodes().is_empty()).await,
+            "Client kept nodes {:?} with every listener disabled",
+            topo::client_node_names(&client)
+        );
+
+        let reenable = Instant::now();
+        for proxy in &proxies {
+            topo::set_listener(proxy, true).await;
+        }
+        topo::restored(|r| matches!(r, Restore::EnableListener(_)));
+
+        assert!(
+            topo::wait_for_ms(&mut || !client.nodes().is_empty(), 5).await,
+            "Client did not re-seed"
+        );
+        let elapsed = reenable.elapsed().as_millis() as u64;
+        let budget = 2 * u64::from(policy.tend_interval) + u64::from(policy.timeout);
+        println!(
+            "L2-THREAD-RESEED-IN-FLIGHT reenableToFirstNodeMs={elapsed} budgetMs={budget} refreshCalls={} refreshesReturned={}",
+            provider.calls(),
+            provider.returned()
+        );
+        assert_eq!(1, provider.returned());
+        assert!(elapsed <= budget, "Re-seeded {elapsed}ms after re-enable, budget {budget}ms");
+
+        topo::wait_nodes(&client, &names).await;
+        topo::assert_all_partitions_owned("thread-reseed-in-flight", &client).await;
+        assert_eq!(1, provider.returned());
+        provider.release();
         client.close().await.expect("close");
     });
 }

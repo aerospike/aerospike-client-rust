@@ -40,19 +40,50 @@
 //! and `static.client.translation` (see the `dynamic-config` feature and
 //! [`ClientPolicy::register_seed_candidate_provider`](crate::ClientPolicy::register_seed_candidate_provider)).
 //!
-//! # Threads and deadlines
+//! # Execution modes
 //!
-//! The client starts no task for discovery. A provider whose seeds can change
+//! A provider whose seeds can change
 //! ([`needs_periodic_refresh`](SeedCandidateProvider::needs_periodic_refresh))
-//! is called from the cluster tend task every
-//! [`discovery_refresh_interval`](crate::ClientPolicy::discovery_refresh_interval)
-//! and must finish within
-//! [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline):
-//! the refresh future is cancelled at the deadline, its result discarded, and
-//! after three consecutive overruns the provider is disabled for the life of
-//! the client and the seed list of initialization restored. A translator runs
-//! on the tend task as well, in memory only: no I/O of any kind, including
-//! name resolution.
+//! is refreshed every
+//! [`discovery_refresh_interval`](crate::ClientPolicy::discovery_refresh_interval),
+//! in one of two modes
+//! ([`discovery_execution_mode`](crate::ClientPolicy::discovery_execution_mode)):
+//!
+//! * [`Thread`](DiscoveryExecutionMode::Thread), the default. The client
+//!   starts one background task that makes every refresh, the first
+//!   included, and publishes the seed list. The tend task only reads the
+//!   published list and never calls the provider, so a slow provider cannot
+//!   hold a tend. A refresh is measured against
+//!   [`discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout)
+//!   and never cut short by it: one that takes longer logs a warning and its
+//!   result is still applied. Client construction waits for the first
+//!   refresh that long, then goes on with the seeds the merge policy leaves,
+//!   or fails with
+//!   [`ErrorKind::SeedDiscoveryFailed`](crate::ErrorKind::SeedDiscoveryFailed)
+//!   when none are left; a first refresh that returns later is used by later
+//!   re-seeds. A tend that finds no active node re-seeds from the list it
+//!   has and asks the task for a refresh now, without waiting for it: at
+//!   most once per refresh interval, and not while a refresh is running.
+//!   [`Client::close`](crate::Client::close) waits for a refresh in flight
+//!   for at most the refresh timeout, cancels it after that, and the
+//!   provider is closed once.
+//! * [`Tend`](DiscoveryExecutionMode::Tend). No task is started. The first
+//!   refresh runs in the client constructor and later ones on the cluster
+//!   tend task, so the provider must return `true` from
+//!   [`supports_deadline`](SeedCandidateProvider::supports_deadline) and
+//!   finish within
+//!   [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline):
+//!   the refresh future is cancelled at the deadline, its result discarded,
+//!   and after three consecutive overruns the provider is disabled for the
+//!   life of the client and the seed list of initialization restored. No
+//!   urgent refresh is made in this mode.
+//!
+//! A provider that needs no periodic refresh is called once, in the client
+//! constructor, and no task is started in either mode. `dns` runs in either
+//! mode and `aws-tags` in thread mode only: a cold EC2 call takes several
+//! hundred milliseconds, more than a tend can give. A translator runs on
+//! the tend task, in memory only: no I/O of any kind, including name
+//! resolution.
 //!
 //! # Writing a provider
 //!
@@ -223,21 +254,38 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// Whether [`refresh_seed_candidates`](Self::refresh_seed_candidates)
     /// honours a deadline: it either does no I/O or bounds all of its I/O so
     /// that it returns within a caller-supplied time limit. Only such a
-    /// provider may need periodic refresh. Called once, at construction.
+    /// provider may be refreshed on the tend task
+    /// ([`DiscoveryExecutionMode::Tend`]). Called once, at construction.
     ///
     /// Optional. The default is `false`: a provider makes no promise about
-    /// deadlines unless it overrides this, and one that needs periodic
-    /// refresh must.
+    /// deadlines unless it overrides this, and it then runs in
+    /// [`DiscoveryExecutionMode::Thread`] only.
     fn supports_deadline(&self) -> bool {
         false
     }
 
     /// The longest one refresh can take, when the provider bounds its I/O by
-    /// a configured timeout. Checked at client construction against
+    /// a configured timeout. Checked at client construction for a provider
+    /// that needs periodic refresh, against
+    /// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout)
+    /// in thread mode and
     /// [`ClientPolicy::discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline)
-    /// for a provider that needs periodic refresh: a timeout above the
-    /// deadline fails construction. `None` (the default) skips the check.
+    /// in tend mode: a timeout above the limit fails construction. `None`
+    /// (the default) skips the check.
     fn refresh_timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The provider to use in `mode`, when that differs from this one.
+    ///
+    /// Hidden: how a built-in provider takes a default that depends on the
+    /// execution mode (the `dns` timeout). Not part of the provider
+    /// contract; a custom provider leaves it alone.
+    #[doc(hidden)]
+    fn for_execution_mode(
+        &self,
+        _mode: DiscoveryExecutionMode,
+    ) -> Option<Arc<dyn SeedCandidateProvider>> {
         None
     }
 
@@ -439,6 +487,59 @@ impl FromStr for TranslationMissMode {
 }
 
 impl fmt::Display for TranslationMissMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where the refreshes of a seed candidate provider that needs periodic
+/// refresh run. See the [module documentation](self#execution-modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DiscoveryExecutionMode {
+    /// One background task owned by the client makes every refresh, the
+    /// first included, and publishes the seed list; the tend task only reads
+    /// it. The default. YAML value: `thread`.
+    #[default]
+    Thread,
+    /// No task is started: the first refresh runs in the client constructor
+    /// and later ones on the cluster tend task, each within
+    /// [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline).
+    /// The provider must return `true` from
+    /// [`supports_deadline`](SeedCandidateProvider::supports_deadline).
+    /// YAML value: `tend`.
+    Tend,
+}
+
+impl DiscoveryExecutionMode {
+    /// The YAML spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DiscoveryExecutionMode::Thread => "thread",
+            DiscoveryExecutionMode::Tend => "tend",
+        }
+    }
+
+    /// The YAML spellings, for error messages.
+    pub const VALUES: [&'static str; 2] = ["thread", "tend"];
+}
+
+impl FromStr for DiscoveryExecutionMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "thread" => Ok(DiscoveryExecutionMode::Thread),
+            "tend" => Ok(DiscoveryExecutionMode::Tend),
+            other => Err(Error::invalid_argument(format!(
+                "Invalid discovery execution_mode value '{other}': valid values: {}",
+                Self::VALUES.join(", ")
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for DiscoveryExecutionMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }

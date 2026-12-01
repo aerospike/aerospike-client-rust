@@ -22,7 +22,11 @@ use std::time::Duration;
 
 use aerospike_rt::time::Instant;
 
-use super::{SeedCandidateContext, SeedCandidateProvider, DNS_PROVIDER};
+use std::sync::Arc;
+
+use super::{
+    DiscoveryExecutionMode, SeedCandidateContext, SeedCandidateProvider, DNS_PROVIDER,
+};
 use crate::errors::{Error, Result};
 use crate::net::Host;
 
@@ -67,8 +71,13 @@ impl std::str::FromStr for RecordType {
 
 /// Default port set on hosts resolved from A and AAAA records.
 pub const DEFAULT_PORT: u16 = 3000;
-/// Default total time for one refresh, in milliseconds.
-pub const DEFAULT_TIMEOUT_MS: u32 = 80;
+/// Default total time for one refresh, in milliseconds, in
+/// [`DiscoveryExecutionMode::Thread`].
+pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
+/// Default total time for one refresh, in milliseconds, in
+/// [`DiscoveryExecutionMode::Tend`], where the refresh runs on the tend
+/// task.
+pub const DEFAULT_TEND_TIMEOUT_MS: u32 = 80;
 const DNS_PORT: u16 = 53;
 
 const TYPE_A: u16 = 1;
@@ -87,11 +96,16 @@ const MAX_UDP: usize = 4096;
 /// does no further name resolution when it seeds from the result. Hosts are
 /// deduplicated and returned in the same order for the same DNS answers.
 ///
-/// The provider needs periodic refresh and runs on the tend task, so its
+/// The provider needs periodic refresh and runs in either
+/// [execution mode](DiscoveryExecutionMode). Its
 /// [`timeout`](Builder::timeout) must not exceed
-/// [`ClientPolicy::discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline);
-/// client construction fails otherwise. With the default deadline of 100 ms,
-/// only a local resolver answers reliably in time.
+/// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout)
+/// in thread mode, or
+/// [`ClientPolicy::discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline)
+/// in tend mode; client construction fails otherwise. A timeout that is not
+/// set defaults by mode: [`DEFAULT_TIMEOUT_MS`] in thread mode,
+/// [`DEFAULT_TEND_TIMEOUT_MS`] in tend mode, where, with the default
+/// deadline of 100 ms, only a local resolver answers reliably in time.
 ///
 /// Failure: a name that does not resolve is logged at warning level and the
 /// others are returned. When every name fails, the refresh fails with
@@ -125,6 +139,9 @@ pub struct DnsSeedCandidateProvider {
     port: u16,
     tls_name: Option<String>,
     timeout: u32,
+    /// Whether the timeout was set, not defaulted: a default follows the
+    /// execution mode.
+    timeout_set: bool,
     servers: Vec<String>,
     resolvers: Vec<SocketAddr>,
 }
@@ -350,6 +367,23 @@ impl SeedCandidateProvider for DnsSeedCandidateProvider {
         Some(Duration::from_millis(u64::from(self.timeout)))
     }
 
+    /// A timeout that was not set is the default of the mode.
+    fn for_execution_mode(
+        &self,
+        mode: DiscoveryExecutionMode,
+    ) -> Option<Arc<dyn SeedCandidateProvider>> {
+        let timeout = match mode {
+            DiscoveryExecutionMode::Thread => DEFAULT_TIMEOUT_MS,
+            DiscoveryExecutionMode::Tend => DEFAULT_TEND_TIMEOUT_MS,
+        };
+        (!self.timeout_set && self.timeout != timeout).then(|| {
+            Arc::new(DnsSeedCandidateProvider {
+                timeout,
+                ..self.clone()
+            }) as Arc<dyn SeedCandidateProvider>
+        })
+    }
+
     fn name(&self) -> String {
         DNS_PROVIDER.to_string()
     }
@@ -412,8 +446,10 @@ impl Builder {
 
     /// Total time in milliseconds for one refresh, across every name, record
     /// type, SRV target and resolver. Must be greater than zero and must not
-    /// exceed the discovery tend refresh deadline, which is checked at client
-    /// construction. Default: [`DEFAULT_TIMEOUT_MS`].
+    /// exceed the discovery refresh timeout in thread mode or the discovery
+    /// tend refresh deadline in tend mode, which is checked at client
+    /// construction. Default: [`DEFAULT_TIMEOUT_MS`] in thread mode,
+    /// [`DEFAULT_TEND_TIMEOUT_MS`] in tend mode.
     #[must_use]
     pub const fn timeout(mut self, timeout_ms: u32) -> Self {
         self.timeout = Some(timeout_ms);
@@ -491,6 +527,7 @@ impl Builder {
             port,
             tls_name: self.tls_name,
             timeout,
+            timeout_set: self.timeout.is_some(),
             servers: self.servers,
             resolvers,
         })
@@ -1154,7 +1191,7 @@ mod tests {
     }
 
     #[aerospike_macro::test]
-    async fn defaults_are_port_3000_type_a_and_80ms() {
+    async fn defaults_are_port_3000_type_a_and_a_timeout_by_mode() {
         let dns = StubDnsServer::start().await;
         dns.a("seeds.example.com", &["10.0.0.1"]);
         let provider = DnsSeedCandidateProvider::builder()
@@ -1169,8 +1206,16 @@ mod tests {
         assert_eq!(provider.tls_name(), None);
         assert!(provider.needs_periodic_refresh());
         assert!(provider.supports_deadline());
-        assert_eq!(provider.refresh_timeout(), Some(Duration::from_millis(80)));
+        assert_eq!(provider.refresh_timeout(), Some(Duration::from_millis(2000)));
         assert_eq!(provider.name(), "dns");
+        // A timeout that was not set is the default of the mode; one that
+        // was set is kept.
+        assert!(provider.for_execution_mode(DiscoveryExecutionMode::Thread).is_none());
+        let on_tend = provider.for_execution_mode(DiscoveryExecutionMode::Tend).unwrap();
+        assert_eq!(on_tend.refresh_timeout(), Some(Duration::from_millis(80)));
+        assert_eq!(DEFAULT_TEND_TIMEOUT_MS, 80);
+        let set = builder(&dns, &["seeds.example.com"]).build().unwrap();
+        assert!(set.for_execution_mode(DiscoveryExecutionMode::Tend).is_none());
     }
 
     #[aerospike_macro::test]

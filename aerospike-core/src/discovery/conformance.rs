@@ -111,6 +111,7 @@ impl Refresher {
         static_seeds: Vec<Host>,
     ) -> Self {
         let mut policy = policy.clone();
+        policy.discovery_execution_mode = crate::discovery::DiscoveryExecutionMode::Tend;
         policy.discovery_refresh_interval = TEND_INTERVAL;
         policy.discovery_tend_refresh_deadline = u32::MAX;
         let recording = Arc::new(Recording {

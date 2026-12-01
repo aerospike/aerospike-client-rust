@@ -32,7 +32,8 @@ use serde::Deserialize;
 use crate::discovery::dns::{DnsSeedCandidateProvider, RecordType};
 use crate::discovery::{
     AddressTranslator, PassThroughAddressTranslator, PortMapAddressTranslator,
-    SeedCandidateProvider, SeedMergePolicy, StaticMapAddressTranslator, TranslationMissMode,
+    DiscoveryExecutionMode, SeedCandidateProvider, SeedMergePolicy, StaticMapAddressTranslator,
+    TranslationMissMode,
     AWS_TAGS_PROVIDER, BUILT_IN_PROVIDERS, BUILT_IN_TRANSLATORS, DNS_PROVIDER, PASS_THROUGH_TRANSLATOR,
     PORT_MAP_TRANSLATOR, STATIC_MAP_TRANSLATOR, STATIC_PROVIDER,
 };
@@ -303,7 +304,9 @@ pub struct Resolved {
     /// `Clear` resets the provider to the default (`provider: static`).
     provider: Setting<Arc<dyn SeedCandidateProvider>>,
     merge_policy: Option<SeedMergePolicy>,
+    execution_mode: Option<DiscoveryExecutionMode>,
     refresh_interval: Option<u32>,
+    refresh_timeout: Option<u32>,
     tend_refresh_deadline: Option<u32>,
     /// `Clear` resets the translator to the default (`static-map` without a
     /// `static_map`).
@@ -326,8 +329,14 @@ impl Resolved {
         if let Some(merge_policy) = self.merge_policy {
             policy.discovery_merge_policy = merge_policy;
         }
+        if let Some(mode) = self.execution_mode {
+            policy.discovery_execution_mode = mode;
+        }
         if let Some(interval) = self.refresh_interval {
             policy.discovery_refresh_interval = interval;
+        }
+        if let Some(timeout) = self.refresh_timeout {
+            policy.discovery_refresh_timeout = timeout;
         }
         if let Some(deadline) = self.tend_refresh_deadline {
             policy.discovery_tend_refresh_deadline = deadline;
@@ -403,14 +412,6 @@ impl ClientDiscoveryConfig {
         out: &mut Resolved,
     ) -> Result<()> {
         let map = block(DISCOVERY, value)?;
-        for key in ["execution_mode", "refresh_timeout_ms"] {
-            if map.contains_key(key) {
-                return Err(Error::invalid_argument(format!(
-                    "{DISCOVERY}.{key} is not supported: the Rust client runs discovery on the \
-                     tend task only"
-                )));
-            }
-        }
 
         let registry = &policy.discovery_registry;
         let provider_name = match map.get("provider") {
@@ -491,6 +492,26 @@ impl ClientDiscoveryConfig {
             let merge_policy: SeedMergePolicy = name.parse()?;
             out.applied.push(format!("discovery_merge_policy = {merge_policy}"));
             out.merge_policy = Some(merge_policy);
+        }
+        if let Some(value) = map.get("execution_mode") {
+            let name = enum_value(
+                &format!("{DISCOVERY}.execution_mode"),
+                value,
+                &DiscoveryExecutionMode::VALUES,
+            )?;
+            let mode: DiscoveryExecutionMode = name.parse()?;
+            out.applied.push(format!("discovery_execution_mode = {mode}"));
+            out.execution_mode = Some(mode);
+        }
+        if let Some(value) = map.get("refresh_timeout_ms") {
+            let timeout = int_value(
+                &format!("{DISCOVERY}.refresh_timeout_ms"),
+                value,
+                0,
+                i64::from(u32::MAX),
+            )?;
+            out.applied.push(format!("discovery_refresh_timeout = {timeout}"));
+            out.refresh_timeout = Some(timeout);
         }
         if let Some(value) = map.get("refresh_interval_ms") {
             let interval = int_value(&format!("{DISCOVERY}.refresh_interval_ms"), value, 0, i64::from(u32::MAX))?;
@@ -827,6 +848,8 @@ static:
       provider: static
       merge_policy: replace
       refresh_interval_ms: 60000
+      execution_mode: tend
+      refresh_timeout_ms: 7000
       tend_refresh_deadline_ms: 200
     translation:
       provider: static-map
@@ -852,6 +875,8 @@ static:
         assert_eq!(policy.discovery_merge_policy, SeedMergePolicy::Replace);
         assert_eq!(policy.discovery_refresh_interval, 60_000);
         assert_eq!(policy.discovery_tend_refresh_deadline, 200);
+        assert_eq!(policy.discovery_execution_mode, DiscoveryExecutionMode::Tend);
+        assert_eq!(policy.discovery_refresh_timeout, 7000);
         assert_eq!(policy.translation_on_miss, TranslationMissMode::Strict);
         // static-map without static_map: the default translator over ip_map.
         assert!(policy.address_translator.is_none());
@@ -1055,8 +1080,8 @@ static:
     #[test]
     fn invalid_settings_name_the_key_or_value() {
         let cases: &[(&str, &str)] = &[
-            ("discovery:\n      execution_mode: background\n", "static.client.discovery.execution_mode is not supported"),
-            ("discovery:\n      refresh_timeout_ms: 5\n", "static.client.discovery.refresh_timeout_ms is not supported"),
+            ("discovery:\n      execution_mode: background\n", "Invalid static.client.discovery.execution_mode value 'background': valid values: thread, tend"),
+            ("discovery:\n      refresh_timeout_ms: soon\n", "Invalid static.client.discovery.refresh_timeout_ms value 'soon': expected an integer"),
             ("discovery:\n      provider: consul\n", "Invalid static.client.discovery.provider value 'consul'"),
             ("discovery:\n      provider: dns\n", "static.client.discovery.dns is required with provider dns"),
             ("discovery:\n      provider: static\n      dns:\n        names: [a]\n", "static.client.discovery.dns is only valid with provider dns"),

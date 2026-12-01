@@ -28,8 +28,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use aerospike::discovery::{
-    AddressTranslator, Endpoint, PassThroughAddressTranslator, PortMapAddressTranslator,
-    SeedCandidateContext, SeedCandidateProvider, SeedMergePolicy, TranslationMissMode,
+    AddressTranslator, DiscoveryExecutionMode, Endpoint, PassThroughAddressTranslator,
+    PortMapAddressTranslator, SeedCandidateContext, SeedCandidateProvider, SeedMergePolicy,
+    TranslationMissMode,
 };
 use aerospike::{Client, ClientPolicy, ClientResultCode, ErrorKind, Host, Result};
 
@@ -356,6 +357,8 @@ struct Scripted {
     periodic: bool,
     deadline: bool,
     delay: Duration,
+    /// How long the first call takes, when that differs from the others.
+    first_delay: Duration,
 }
 
 impl Scripted {
@@ -369,6 +372,7 @@ impl Scripted {
             periodic,
             deadline: true,
             delay: Duration::ZERO,
+            first_delay: Duration::ZERO,
         })
     }
 
@@ -388,9 +392,14 @@ fn clone_result(r: &Result<Vec<Host>>) -> Result<Vec<Host>> {
 impl SeedCandidateProvider for Scripted {
     async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
         self.contexts.lock().unwrap().push(ctx.clone());
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let delay = if first && !self.first_delay.is_zero() {
+            self.first_delay
+        } else {
+            self.delay
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
         let mut answers = self.answers.lock().unwrap();
         let answer = if answers.is_empty() {
@@ -501,30 +510,38 @@ async fn provider_failure_at_init_keeps_the_static_seeds_or_fails_without_them()
     client.close().await.unwrap();
 }
 
+const MODES: [DiscoveryExecutionMode; 2] =
+    [DiscoveryExecutionMode::Thread, DiscoveryExecutionMode::Tend];
+
 #[aerospike_macro::test]
-async fn periodic_refresh_runs_on_the_tend_and_applies_the_merge_policy() {
+async fn periodic_refresh_applies_the_merge_policy_in_either_mode() {
     let a = FakeNode::start("BB9A").await;
     let b = FakeNode::start("BB9B").await;
     let c = Host::new("192.0.2.9", 3000);
-    for (merge_policy, expected) in [
-        (SeedMergePolicy::Merge, vec![a.host(), c.clone()]),
-        (SeedMergePolicy::Replace, vec![c.clone()]),
-    ] {
-        let provider = Scripted::new(vec![Ok(vec![b.host()]), Ok(vec![c.clone()])], true);
-        let p = ClientPolicy {
-            seed_candidate_provider: Some(provider.clone()),
-            discovery_merge_policy: merge_policy,
-            discovery_refresh_interval: 250,
-            discovery_tend_refresh_deadline: 100,
-            ..policy()
-        };
-        let client = connect(&p, &[&a]).await;
-        assert_eq!(client.seeds(), vec![a.host(), b.host()]);
-        wait_for("seed refresh", || client.seeds() == expected).await;
-        let contexts = provider.contexts.lock().unwrap().clone();
-        assert!(contexts.len() >= 2);
-        assert!(contexts[1].tend_iteration > 0);
-        client.close().await.unwrap();
+    for mode in MODES {
+        for (merge_policy, expected) in [
+            (SeedMergePolicy::Merge, vec![a.host(), c.clone()]),
+            (SeedMergePolicy::Replace, vec![c.clone()]),
+        ] {
+            let provider = Scripted::new(vec![Ok(vec![b.host()]), Ok(vec![c.clone()])], true);
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(provider.clone()),
+                discovery_execution_mode: mode,
+                discovery_merge_policy: merge_policy,
+                discovery_refresh_interval: 250,
+                discovery_tend_refresh_deadline: 100,
+                ..policy()
+            };
+            let client = connect(&p, &[&a]).await;
+            assert_eq!(client.seeds(), vec![a.host(), b.host()], "{mode}");
+            wait_for("seed refresh", || client.seeds() == expected).await;
+            let contexts = provider.contexts.lock().unwrap().clone();
+            assert!(contexts.len() >= 2);
+            assert_eq!(contexts[0].tend_iteration, 0, "{mode}");
+            assert!(contexts[1].tend_iteration > 0, "{mode}");
+            client.close().await.unwrap();
+            wait_for("provider close", || provider.closed.load(Ordering::SeqCst) == 1).await;
+        }
     }
 }
 
@@ -536,27 +553,33 @@ async fn periodic_refresh_runs_on_the_tend_and_applies_the_merge_policy() {
 async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
     let a = FakeNode::start("BB9A").await;
     let c = Host::new("192.0.2.9", 3000);
-    let provider = Scripted::new(
-        vec![
-            Ok(vec![Host::new("192.0.2.8", 0), a.host()]),
-            Ok(vec![c.clone(), Host::new("192.0.2.7", 0)]),
-            Ok(vec![]),
-        ],
-        true,
-    );
-    let p = ClientPolicy {
-        seed_candidate_provider: Some(provider.clone()),
-        discovery_merge_policy: SeedMergePolicy::Replace,
-        discovery_refresh_interval: 250,
-        discovery_tend_refresh_deadline: 100,
-        ..policy()
-    };
-    let client = connect(&p, &[&a]).await;
-    assert_eq!(client.seeds(), vec![a.host()], "the host with port 0 is not a seed");
-    wait_for("the second answer, less its port-0 host", || client.seeds() == vec![c.clone()]).await;
-    wait_for("the empty answer", || client.seeds().is_empty()).await;
-    assert_eq!(node_names(&client), vec!["BB9A"], "the cluster is still served");
-    client.close().await.unwrap();
+    for mode in MODES {
+        let provider = Scripted::new(
+            vec![
+                Ok(vec![Host::new("192.0.2.8", 0), a.host()]),
+                Ok(vec![c.clone(), Host::new("192.0.2.7", 0)]),
+                Ok(vec![]),
+            ],
+            true,
+        );
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(provider.clone()),
+            discovery_execution_mode: mode,
+            discovery_merge_policy: SeedMergePolicy::Replace,
+            // Slow enough that a tend reads each list before the next
+            // replaces it.
+            discovery_refresh_interval: 600,
+            discovery_tend_refresh_deadline: 100,
+            ..policy()
+        };
+        let client = connect(&p, &[&a]).await;
+        assert_eq!(client.seeds(), vec![a.host()], "the host with port 0 is not a seed");
+        wait_for("the second answer, less its port-0 host", || client.seeds() == vec![c.clone()])
+            .await;
+        wait_for("the empty answer", || client.seeds().is_empty()).await;
+        assert_eq!(node_names(&client), vec!["BB9A"], "the cluster is still served");
+        client.close().await.unwrap();
+    }
 }
 
 #[aerospike_macro::test]
@@ -569,6 +592,7 @@ async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds(
     let provider = scripted;
     let p = ClientPolicy {
         seed_candidate_provider: Some(provider.clone()),
+        discovery_execution_mode: DiscoveryExecutionMode::Tend,
         discovery_merge_policy: SeedMergePolicy::Replace,
         discovery_refresh_interval: 250,
         discovery_tend_refresh_deadline: 100,
@@ -590,6 +614,12 @@ async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds(
 async fn discovery_settings_are_validated_at_construction() {
     let a = FakeNode::start("BB9A").await;
     let periodic = || Scripted::new(vec![Ok(vec![])], true);
+    let no_deadline = || {
+        let mut s = Scripted::new(vec![Ok(vec![])], true);
+        Arc::get_mut(&mut s).unwrap().deadline = false;
+        s
+    };
+    let tend = DiscoveryExecutionMode::Tend;
     let cases: Vec<(ClientPolicy, &str)> = vec![
         (
             ClientPolicy {
@@ -602,6 +632,39 @@ async fn discovery_settings_are_validated_at_construction() {
         (
             ClientPolicy {
                 seed_candidate_provider: Some(periodic()),
+                discovery_refresh_timeout: 0,
+                ..policy()
+            },
+            "Invalid discovery refresh timeout: 0. Must be > 0",
+        ),
+        (
+            ClientPolicy {
+                seed_candidate_provider: Some(Arc::new(
+                    aerospike::discovery::dns::DnsSeedCandidateProvider::builder()
+                        .names(["seeds.example.com"])
+                        .servers(["127.0.0.1:1"])
+                        .timeout(300)
+                        .build()
+                        .unwrap(),
+                )),
+                discovery_refresh_timeout: 200,
+                ..policy()
+            },
+            "DNS seed provider timeout 300 must be less or equal to the discovery refresh timeout 200",
+        ),
+        (
+            ClientPolicy {
+                seed_candidate_provider: Some(periodic()),
+                discovery_execution_mode: tend,
+                discovery_refresh_interval: 100,
+                ..policy()
+            },
+            "Discovery refresh interval 100 must be greater or equal to the tend interval 250",
+        ),
+        (
+            ClientPolicy {
+                seed_candidate_provider: Some(periodic()),
+                discovery_execution_mode: tend,
                 discovery_tend_refresh_deadline: 0,
                 ..policy()
             },
@@ -610,6 +673,7 @@ async fn discovery_settings_are_validated_at_construction() {
         (
             ClientPolicy {
                 seed_candidate_provider: Some(periodic()),
+                discovery_execution_mode: tend,
                 discovery_tend_refresh_deadline: 126,
                 ..policy()
             },
@@ -617,14 +681,12 @@ async fn discovery_settings_are_validated_at_construction() {
         ),
         (
             ClientPolicy {
-                seed_candidate_provider: Some({
-                    let mut s = Scripted::new(vec![Ok(vec![])], true);
-                    Arc::get_mut(&mut s).unwrap().deadline = false;
-                    s
-                }),
+                seed_candidate_provider: Some(no_deadline()),
+                discovery_execution_mode: tend,
                 ..policy()
             },
-            "A seed candidate provider that needs periodic refresh must support a deadline",
+            "A seed candidate provider that needs periodic refresh must support a deadline in \
+             discovery execution mode tend",
         ),
         (
             ClientPolicy {
@@ -636,6 +698,7 @@ async fn discovery_settings_are_validated_at_construction() {
                         .build()
                         .unwrap(),
                 )),
+                discovery_execution_mode: tend,
                 discovery_tend_refresh_deadline: 100,
                 ..policy()
             },
@@ -647,13 +710,151 @@ async fn discovery_settings_are_validated_at_construction() {
         assert!(err.to_string().contains(expected), "{err} should contain {expected}");
     }
     // The checks apply only to a provider that needs periodic refresh.
+    for mode in MODES {
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(Scripted::new(vec![Ok(vec![])], false)),
+            discovery_execution_mode: mode,
+            discovery_refresh_interval: 100,
+            discovery_refresh_timeout: 0,
+            discovery_tend_refresh_deadline: 0,
+            ..policy()
+        };
+        connect(&p, &[&a]).await.close().await.unwrap();
+    }
+    // Thread mode asks for no deadline support, and does not look at the
+    // tend deadline.
     let p = ClientPolicy {
-        seed_candidate_provider: Some(Scripted::new(vec![Ok(vec![])], false)),
-        discovery_refresh_interval: 100,
+        seed_candidate_provider: Some(no_deadline()),
         discovery_tend_refresh_deadline: 0,
         ..policy()
     };
     connect(&p, &[&a]).await.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Thread mode: the discovery task
+// ---------------------------------------------------------------------------
+
+// Construction waits for the first refresh for the refresh timeout and no
+// longer. The client then starts on its static seeds, and the refresh is
+// used when it returns.
+#[aerospike_macro::test]
+async fn a_slow_first_refresh_does_not_hold_construction_and_is_applied_later() {
+    let a = FakeNode::start("BB9A").await;
+    let b = Host::new("192.0.2.2", 3000);
+    let mut scripted = Scripted::new(vec![Ok(vec![b.clone()])], true);
+    Arc::get_mut(&mut scripted).unwrap().first_delay = Duration::from_millis(1200);
+    let provider = scripted;
+    let p = ClientPolicy {
+        seed_candidate_provider: Some(provider.clone()),
+        discovery_refresh_interval: 60_000,
+        discovery_refresh_timeout: 200,
+        ..policy()
+    };
+    let begin = tokio::time::Instant::now();
+    let client = connect(&p, &[&a]).await;
+    let elapsed = begin.elapsed();
+    assert!(elapsed < Duration::from_millis(1000), "construction took {elapsed:?}");
+    assert_eq!(client.seeds(), vec![a.host()]);
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+    wait_for("the late first refresh", || client.seeds() == vec![a.host(), b.clone()]).await;
+    assert_eq!(provider.calls(), 1);
+    client.close().await.unwrap();
+    assert_eq!(provider.closed.load(Ordering::SeqCst), 1);
+}
+
+#[aerospike_macro::test]
+async fn a_slow_first_refresh_with_no_other_seed_fails_construction() {
+    let mut scripted = Scripted::new(vec![Ok(vec![Host::new("192.0.2.2", 3000)])], true);
+    Arc::get_mut(&mut scripted).unwrap().first_delay = Duration::from_millis(5000);
+    let provider = scripted;
+    let p = ClientPolicy {
+        seed_candidate_provider: Some(provider.clone()),
+        discovery_refresh_interval: 60_000,
+        discovery_refresh_timeout: 200,
+        ..policy()
+    };
+    let begin = tokio::time::Instant::now();
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    let elapsed = begin.elapsed();
+    assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{err}");
+    assert_eq!(err.result_code(), -27);
+    assert!(
+        err.to_string()
+            .contains("First refresh did not complete within the discovery refresh timeout 200ms"),
+        "{err}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(1000),
+        "{elapsed:?}"
+    );
+    // The refresh in flight is not waited for: it is dropped, and the
+    // provider closed.
+    wait_for("provider close", || provider.closed.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(provider.calls(), 1);
+}
+
+// A client with no active node asks for a refresh at once instead of
+// waiting out the refresh interval, and reaches the cluster through the
+// seed it brings. One such request is made per refresh interval. In tend
+// mode none is: the provider is next called when the interval is up.
+#[aerospike_macro::test]
+async fn a_tend_with_no_active_node_asks_for_an_urgent_refresh() {
+    let a = FakeNode::start("BB9A").await;
+    let dead = Host::new("127.0.0.1", 1);
+    for mode in MODES {
+        let provider = Scripted::new(vec![Ok(vec![dead.clone()]), Ok(vec![a.host()])], true);
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(provider.clone()),
+            discovery_execution_mode: mode,
+            discovery_merge_policy: SeedMergePolicy::Replace,
+            discovery_refresh_interval: 60_000,
+            ..policy()
+        };
+        let client = Client::new(&p, &Vec::<Host>::new()).await.expect("a client with no node");
+        assert!(client.nodes().is_empty());
+        if mode == DiscoveryExecutionMode::Tend {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert_eq!(provider.calls(), 1, "no urgent refresh in tend mode");
+            assert!(client.nodes().is_empty());
+        } else {
+            wait_for("the urgent refresh", || provider.calls() == 2).await;
+            wait_for("the node behind the new seed", || node_names(&client) == vec!["BB9A"]).await;
+            assert_eq!(client.seeds(), vec![a.host()]);
+            assert_eq!(provider.calls(), 2, "one urgent refresh per refresh interval");
+        }
+        client.close().await.unwrap();
+        wait_for("provider close", || provider.closed.load(Ordering::SeqCst) == 1).await;
+    }
+}
+
+// A slow provider holds no tend in thread mode: the tends go on at their
+// own pace while a refresh is in flight, and close waits for that refresh.
+#[aerospike_macro::test]
+async fn a_slow_refresh_holds_no_tend_and_close_waits_for_it() {
+    let a = FakeNode::start("BB9A").await;
+    let b = Host::new("192.0.2.2", 3000);
+    let mut scripted = Scripted::new(vec![Ok(vec![]), Ok(vec![b.clone()])], true);
+    Arc::get_mut(&mut scripted).unwrap().delay = Duration::from_millis(1500);
+    Arc::get_mut(&mut scripted).unwrap().first_delay = Duration::from_millis(1);
+    let provider = scripted;
+    let p = ClientPolicy {
+        seed_candidate_provider: Some(provider.clone()),
+        discovery_refresh_interval: 250,
+        discovery_refresh_timeout: 5000,
+        ..policy()
+    };
+    let client = connect(&p, &[&a]).await;
+    wait_for("the second refresh to start", || provider.calls() == 2).await;
+    // The node keeps being tended while the refresh sleeps.
+    let tended = a.requests().len();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(provider.calls(), 2, "the refresh is still in flight");
+    assert!(a.requests().len() >= tended + 2, "tends went on: {} then {}", tended, a.requests().len());
+
+    client.close().await.unwrap();
+    assert_eq!(provider.closed.load(Ordering::SeqCst), 1, "closed when close returns");
+    assert_eq!(*provider.last.lock().unwrap().as_ref().unwrap().as_ref().unwrap(), vec![b]);
 }
 
 // ---------------------------------------------------------------------------
