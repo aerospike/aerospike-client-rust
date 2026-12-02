@@ -22,7 +22,10 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+
+use crate::errors::Result;
 
 use crate::query::order_by::{Order, OrderBy, OrderByType};
 use crate::Record;
@@ -30,7 +33,7 @@ use crate::Value;
 
 /// Comparable form of one order key's value in a record.
 #[derive(Debug, Clone, PartialEq)]
-enum RankValue {
+pub enum RankValue {
     Integer(i64),
     Double(f64),
     Bytes(Vec<u8>),
@@ -38,12 +41,17 @@ enum RankValue {
 }
 
 impl RankValue {
+    #[cfg(test)]
     fn extract(record: &Record, order_by: &OrderBy) -> Self {
-        let Some(value) = record.bins.get(&order_by.bin_name) else {
-            return RankValue::Nil;
-        };
+        record
+            .bins
+            .get(&order_by.bin_name)
+            .map_or(RankValue::Nil, |value| Self::from_value(order_by.order_type, value))
+    }
 
-        match (order_by.order_type, value) {
+    /// The comparable form of an order key's bin value.
+    pub(crate) fn from_value(order_type: OrderByType, value: &Value) -> Self {
+        match (order_type, value) {
             (OrderByType::Integer, Value::Int(i)) => RankValue::Integer(*i),
             (OrderByType::Double, Value::Float(f)) => RankValue::Double(f64::from(f)),
             (OrderByType::Bytes, Value::Blob(b)) => RankValue::Bytes(b.clone()),
@@ -100,30 +108,60 @@ fn key_cmp(a: &RankValue, b: &RankValue, direction: Order) -> Ordering {
 struct Rank(Vec<RankValue>);
 
 impl Rank {
+    #[cfg(test)]
     fn extract(record: &Record, keys: &[OrderBy]) -> Self {
         Rank(keys.iter().map(|key| RankValue::extract(record, key)).collect())
     }
 }
 
 /// Compares two ranks key by key. `Less` means the first rank is better.
-fn rank_cmp(a: &Rank, b: &Rank, keys: &[OrderBy]) -> Ordering {
+fn rank_cmp(a: &[RankValue], b: &[RankValue], keys: &[OrderBy]) -> Ordering {
     keys.iter()
-        .zip(a.0.iter().zip(b.0.iter()))
+        .zip(a.iter().zip(b.iter()))
         .map(|(key, (x, y))| key_cmp(x, y, key.direction))
         .find(|cmp| *cmp != Ordering::Equal)
         .unwrap_or(Ordering::Equal)
 }
 
 /// Best-first order: the rank, then the digest ascending.
-fn best_cmp(a: (&Rank, &[u8; 20]), b: (&Rank, &[u8; 20]), keys: &[OrderBy]) -> Ordering {
+fn best_cmp(
+    a: (&[RankValue], &[u8; 20]),
+    b: (&[RankValue], &[u8; 20]),
+    keys: &[OrderBy],
+) -> Ordering {
     rank_cmp(a.0, b.0, keys).then_with(|| a.1.cmp(b.1))
 }
+
+/// Hashes a digest to its own leading bytes: a digest is already a uniform
+/// hash, so mixing it again buys nothing.
+#[derive(Default)]
+struct DigestHasher(u64);
+
+impl Hasher for DigestHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut head = [0u8; 8];
+        let len = bytes.len().min(8);
+        head[..len].copy_from_slice(&bytes[..len]);
+        self.0 = u64::from_le_bytes(head);
+    }
+
+    // The length prefix of a fixed-size key carries no information.
+    fn write_usize(&mut self, _: usize) {}
+}
+
+/// Rows a node sends before the retained set stops growing; a larger `k`
+/// grows its tables as it fills.
+const PREALLOCATED_ROWS: usize = 1024;
 
 /// Bounded Top-K accumulator.
 pub struct TopKAccumulator {
     keys: Arc<[OrderBy]>,
     limit: usize,
-    by_digest: HashMap<[u8; 20], Candidate>,
+    by_digest: HashMap<[u8; 20], Candidate, BuildHasherDefault<DigestHasher>>,
     /// The heap's greatest element is the next record to evict.
     worst_first: BinaryHeap<HeapKey>,
 }
@@ -133,47 +171,72 @@ impl TopKAccumulator {
         TopKAccumulator {
             keys: keys.into(),
             limit,
-            by_digest: HashMap::new(),
-            worst_first: BinaryHeap::new(),
+            by_digest: HashMap::with_capacity_and_hasher(
+                limit.saturating_add(1).min(PREALLOCATED_ROWS),
+                BuildHasherDefault::default(),
+            ),
+            worst_first: BinaryHeap::with_capacity(limit.saturating_add(1).min(PREALLOCATED_ROWS)),
         }
+    }
+
+    /// The statement's order keys.
+    pub(crate) fn keys(&self) -> Arc<[OrderBy]> {
+        self.keys.clone()
     }
 
     /// Offers one query response record with the last-update time its row
     /// carried (0 when the server sent none), retaining only the best `k`.
+    #[cfg(test)]
     pub fn accept(&mut self, record: Record, last_update_time: u64) {
         let digest = record
             .key
             .as_ref()
             .map_or_else(|| fallback_key(&record), |key| key.digest);
-        let candidate = Candidate {
-            rank: Rank::extract(&record, &self.keys),
-            record,
-            last_update_time,
-        };
+        let rank = Rank::extract(&record, &self.keys);
+        // A record in hand cannot fail to build.
+        let _ = self.offer(digest, &rank.0, last_update_time, || Ok(record));
+    }
 
+    /// Offers one row by its digest, order key and last-update time, and
+    /// calls `build` for its record only if the row is retained: most rows of
+    /// a wide query are not, and a record is the expensive part of a row.
+    pub(crate) fn offer(
+        &mut self,
+        digest: [u8; 20],
+        rank: &[RankValue],
+        last_update_time: u64,
+        build: impl FnOnce() -> Result<Record>,
+    ) -> Result<()> {
         if let Some(existing) = self.by_digest.get(&digest) {
-            if !self.replaces(&candidate, existing) {
-                return;
+            if !self.replaces(rank, last_update_time, existing) {
+                return Ok(());
             }
+            let candidate = Candidate {
+                rank: Rank(rank.to_vec()),
+                record: build()?,
+                last_update_time,
+            };
             self.by_digest.insert(digest, candidate);
             self.rebuild_heap();
-            return;
+            return Ok(());
         }
 
         if self.by_digest.len() >= self.limit {
             // Would be evicted at once.
             if let Some(worst) = self.worst_first.peek() {
-                if best_cmp(
-                    (&candidate.rank, &digest),
-                    (&worst.rank, &worst.digest),
-                    &self.keys,
-                ) != Ordering::Less
+                if best_cmp((rank, &digest), (&worst.rank.0, &worst.digest), &self.keys)
+                    != Ordering::Less
                 {
-                    return;
+                    return Ok(());
                 }
             }
         }
 
+        let candidate = Candidate {
+            rank: Rank(rank.to_vec()),
+            record: build()?,
+            last_update_time,
+        };
         self.worst_first.push(HeapKey {
             rank: candidate.rank.clone(),
             digest,
@@ -188,6 +251,7 @@ impl TopKAccumulator {
                 .expect("Top-K heap is non-empty when its map exceeds its limit");
             self.by_digest.remove(&worst.digest);
         }
+        Ok(())
     }
 
     /// Drains retained records in best-first order.
@@ -198,17 +262,17 @@ impl TopKAccumulator {
             .into_iter()
             .map(|(digest, candidate)| (candidate.rank, digest, candidate.record))
             .collect();
-        entries.sort_by(|a, b| best_cmp((&a.0, &a.1), (&b.0, &b.1), &keys));
+        entries.sort_by(|a, b| best_cmp((&a.0 .0, &a.1), (&b.0 .0, &b.1), &keys));
         entries.into_iter().map(|(_, _, record)| record).collect()
     }
 
     /// A duplicate digest keeps the later-updated copy; with the same
     /// last-update time, the better-ranked one.
-    fn replaces(&self, candidate: &Candidate, existing: &Candidate) -> bool {
-        if candidate.last_update_time != existing.last_update_time {
-            return candidate.last_update_time > existing.last_update_time;
+    fn replaces(&self, rank: &[RankValue], last_update_time: u64, existing: &Candidate) -> bool {
+        if last_update_time != existing.last_update_time {
+            return last_update_time > existing.last_update_time;
         }
-        rank_cmp(&candidate.rank, &existing.rank, &self.keys) == Ordering::Less
+        rank_cmp(rank, &existing.rank.0, &self.keys) == Ordering::Less
     }
 
     fn rebuild_heap(&mut self) {
@@ -243,8 +307,8 @@ impl HeapKey {
     /// Compares candidates in best-first order.
     fn best_cmp(&self, other: &Self) -> Ordering {
         best_cmp(
-            (&self.rank, &self.digest),
-            (&other.rank, &other.digest),
+            (&self.rank.0, &self.digest),
+            (&other.rank.0, &other.digest),
             &self.keys,
         )
     }
@@ -271,6 +335,7 @@ impl Ord for HeapKey {
 }
 
 /// Synthesizes a map key for a record without a digest.
+#[cfg(test)]
 fn fallback_key(record: &Record) -> [u8; 20] {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -342,6 +407,52 @@ mod tests {
 
     fn digests(records: &[Record]) -> Vec<u8> {
         records.iter().map(digest_of).collect()
+    }
+
+    #[test]
+    fn a_row_that_is_not_retained_never_has_its_record_built() {
+        let keys = by_score(Order::Desc);
+        let mut accumulator = TopKAccumulator::new(keys.clone(), 1);
+        accumulator.accept(score(1, 9), 0);
+
+        let worse = score(2, 3);
+        let rank = Rank::extract(&worse, &keys);
+        let mut built = false;
+        accumulator
+            .offer([2; 20], &rank.0, 0, || {
+                built = true;
+                Ok(worse)
+            })
+            .unwrap();
+        assert!(!built, "a row ranked below the retained set is dropped unbuilt");
+
+        let better = score(3, 12);
+        let rank = Rank::extract(&better, &keys);
+        let mut built = false;
+        accumulator
+            .offer([3; 20], &rank.0, 0, || {
+                built = true;
+                Ok(better)
+            })
+            .unwrap();
+        assert!(built);
+        assert_eq!(digests(&accumulator.take_results()), vec![3]);
+    }
+
+    #[test]
+    fn digests_that_share_leading_bytes_stay_distinct() {
+        let mut first = key_with_digest(7);
+        let mut second = key_with_digest(7);
+        first.digest[19] = 1;
+        second.digest[19] = 2;
+        let row = |key: Key, value: i64| {
+            let mut bins = IndexMap::new();
+            bins.insert("score".to_string(), Value::Int(value));
+            Record::new(Some(key), bins, None, 0, 0)
+        };
+
+        let merged = merge(by_score(Order::Desc), 10, vec![row(first, 1), row(second, 2)]);
+        assert_eq!(merged.len(), 2);
     }
 
     #[test]

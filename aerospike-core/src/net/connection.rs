@@ -1419,6 +1419,20 @@ impl<'a> BufferedConn<'a> {
         size
     }
 
+    /// Lends the next `size` bytes of the reply until the next read. Bytes
+    /// already buffered are lent in place, with no copy into the command
+    /// buffer; a read that needs the socket goes through `read_buffer`.
+    pub(crate) async fn take(&mut self, size: usize) -> Result<&[u8]> {
+        if size <= self.len() {
+            let start = self.pos;
+            self.pos += size;
+            self.bytes_read += size;
+            return Ok(&self.cache[start..start + size]);
+        }
+        self.read_buffer(size).await?;
+        Ok(&self.conn.buffer.data_buffer[..size])
+    }
+
     pub async fn read_buffer(&mut self, size: usize) -> Result<usize> {
         // A declared length larger than what is left of the message is
         // corruption, not a reason to block on the socket (or underflow

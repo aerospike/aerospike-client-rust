@@ -2290,7 +2290,7 @@ impl Client {
         statement: Arc<Statement>,
         sink: QuerySink,
         execute_where: Option<Arc<[u8]>>,
-        top_k: Option<Arc<aerospike_rt::Mutex<TopKAccumulator>>>,
+        top_k: Option<Arc<parking_lot::Mutex<TopKAccumulator>>>,
     ) {
         if policy.total_timeout() > 0 {
             let timed_sink = sink.clone();
@@ -2337,7 +2337,7 @@ impl Client {
         statement: Arc<Statement>,
         sink: QuerySink,
         execute_where: Option<Arc<[u8]>>,
-        top_k: Option<Arc<aerospike_rt::Mutex<TopKAccumulator>>>,
+        top_k: Option<Arc<parking_lot::Mutex<TopKAccumulator>>>,
     ) {
         let namespace = statement.namespace.clone();
         // Exponential backoff between whole-cluster retry rounds: the sleep
@@ -2498,7 +2498,7 @@ impl Client {
             match (done, sink.is_active()) {
                 (Ok(true), true) => {
                     if let Some(accumulator) = &top_k {
-                        let results = accumulator.lock().await.take_results();
+                        let results = accumulator.lock().take_results();
                         Self::push_top_k_results(results, &sink).await;
                     }
                     return;
@@ -2643,9 +2643,9 @@ impl Client {
     /// plain query.
     fn top_k_accumulator(
         statement: &Statement,
-    ) -> Option<Arc<aerospike_rt::Mutex<TopKAccumulator>>> {
+    ) -> Option<Arc<parking_lot::Mutex<TopKAccumulator>>> {
         statement.top_k.map(|k| {
-            Arc::new(aerospike_rt::Mutex::new(TopKAccumulator::new(
+            Arc::new(parking_lot::Mutex::new(TopKAccumulator::new(
                 statement.order_by.clone(),
                 k as usize,
             )))

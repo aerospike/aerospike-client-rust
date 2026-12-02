@@ -22,12 +22,18 @@ use crate::cluster::{Cluster, Node};
 use crate::commands::buffer::{self, Buffer};
 use crate::commands::field_type::FieldType;
 use crate::commands::Command;
+use crate::commands::ParticleType;
 use crate::errors::{Error, ErrorKind, Result};
 use crate::net::{BufferedConn, Connection};
-use crate::query::{NodePartitions, QuerySink, Recordset, StreamEntry, TopKAccumulator, RECORD_BATCH};
-use crate::value::bytes_to_particle;
-use aerospike_rt::Mutex;
+use crate::query::{
+    NodePartitions, OrderBy, QuerySink, RankValue, Recordset, StreamEntry, TopKAccumulator,
+    RECORD_BATCH,
+};
+use crate::value::{bytes_to_particle, FloatValue};
 use crate::{Key, Record, ResultCode, Value};
+use byteorder::{ByteOrder, NetworkEndian};
+use parking_lot::Mutex;
+use std::ops::Range;
 
 const TOP_K_DEFAULT_READ_TIMEOUT_MS: u32 = 10_000;
 
@@ -47,9 +53,61 @@ pub struct StreamCommand {
     /// command itself, which would forbid moving `node_partitions` back out
     /// at the end.
     _end: EndSignal,
-    /// Bounded accumulator of a Top-K query, shared by every node command;
-    /// `None` for a plain query.
-    top_k_buffer: Option<Arc<Mutex<TopKAccumulator>>>,
+    /// Ranking state of a Top-K query; `None` for a plain query.
+    top_k: Option<TopKRows>,
+}
+
+/// What a node command needs to rank Top-K rows as they arrive.
+///
+/// A row is parsed into the scratch fields and offered to the accumulator by
+/// its order key; its record is built only if the accumulator retains it. The
+/// scratch is reused from row to row, so a row that is not retained allocates
+/// nothing for its key or its scalar bins.
+struct TopKRows {
+    /// Bounded accumulator shared by every node command of the query.
+    accumulator: Arc<Mutex<TopKAccumulator>>,
+    keys: Arc<[OrderBy]>,
+    /// The current row's order key, one value per order-by clause.
+    rank: Vec<RankValue>,
+    namespace: Vec<u8>,
+    set_name: Vec<u8>,
+    /// The current row's bin names, back to back.
+    names: Vec<u8>,
+    /// The current row's non-nil bins: each name's span in `names`, and its value.
+    bins: Vec<(Range<usize>, Value)>,
+}
+
+impl TopKRows {
+    fn new(accumulator: Arc<Mutex<TopKAccumulator>>) -> Self {
+        let keys = accumulator.lock().keys();
+        TopKRows {
+            accumulator,
+            rank: vec![RankValue::Nil; keys.len()],
+            keys,
+            namespace: Vec::new(),
+            set_name: Vec::new(),
+            names: Vec::new(),
+            bins: Vec::new(),
+        }
+    }
+
+    fn start_row(&mut self) {
+        self.rank.fill(RankValue::Nil);
+        self.namespace.clear();
+        self.set_name.clear();
+        self.names.clear();
+        self.bins.clear();
+    }
+}
+
+/// The fixed part of a response row.
+struct RowHeader {
+    result_code: ResultCode,
+    info3: u8,
+    generation: u32,
+    expiration: u32,
+    field_count: usize,
+    op_count: usize,
 }
 
 /// Signals end-of-stream to the sink on drop.
@@ -75,7 +133,7 @@ impl StreamCommand {
             _end: EndSignal(sink.clone()),
             sink,
             node_partitions,
-            top_k_buffer,
+            top_k: top_k_buffer.map(TopKRows::new),
         }
     }
 
@@ -145,6 +203,19 @@ impl StreamCommand {
         let field_count = conn.buffer().read_u16(None) as usize; // almost certainly 0
         let op_count = conn.buffer().read_u16(None) as usize;
 
+        if self.top_k.is_some() {
+            let header = RowHeader {
+                result_code,
+                info3,
+                generation,
+                expiration,
+                field_count,
+                op_count,
+            };
+            let more = self.rank_top_k_row(conn, &header).await?;
+            return Ok((None, None, 0, more));
+        }
+
         let fields = Self::parse_key_fields(conn, field_count).await?;
         let (key, bval, last_update_time) = (fields.key, fields.bval, fields.last_update_time);
 
@@ -187,6 +258,130 @@ impl StreamCommand {
 
         let record = Record::new(Some(key), bins, None, generation, expiration);
         Ok((Some(record), bval, last_update_time, true))
+    }
+
+    /// Parses the rest of a Top-K row and offers it to the accumulator.
+    ///
+    /// A Top-K row is ranked, not delivered: it is counted but leaves no
+    /// resume cursor, so a retried partition is ranked again from the start,
+    /// and the accumulator shared by every node deduplicates by digest.
+    async fn rank_top_k_row(
+        &mut self,
+        conn: &mut BufferedConn<'_>,
+        header: &RowHeader,
+    ) -> Result<bool> {
+        let top_k = self
+            .top_k
+            .as_mut()
+            .expect("a Top-K row is ranked only by a Top-K command");
+        top_k.start_row();
+
+        let mut digest = [0u8; 20];
+        let mut user_key: Option<Value> = None;
+        let mut last_update_time = 0;
+
+        for _ in 0..header.field_count {
+            let head = conn.take(5).await?;
+            let (field_len, field_type) = (NetworkEndian::read_u32(head) as usize, head[4]);
+            let data_size = field_len
+                .checked_sub(1)
+                .ok_or_else(|| Error::bad_response("field shorter than its header"))?;
+
+            if field_type == FieldType::Key as u8 && data_size > 0 {
+                conn.read_buffer(data_size).await?;
+                let particle_type = conn.buffer().read_u8(None);
+                user_key = Some(bytes_to_particle(
+                    particle_type,
+                    conn.buffer(),
+                    data_size - 1,
+                )?);
+                continue;
+            }
+
+            let data = conn.take(data_size).await?;
+            match field_type {
+                x if x == FieldType::DigestRipe as u8 && data_size == 20 => {
+                    digest.copy_from_slice(data);
+                }
+                x if x == FieldType::Namespace as u8 => top_k.namespace.extend_from_slice(data),
+                x if x == FieldType::Table as u8 => top_k.set_name.extend_from_slice(data),
+                x if x == FieldType::Lut as u8 && data_size == 8 => {
+                    last_update_time = NetworkEndian::read_u64(data);
+                }
+                _ => {}
+            }
+        }
+
+        if header.info3 & buffer::INFO3_PARTITION_DONE != 0 {
+            if header.result_code != ResultCode::Ok {
+                self.sink
+                    .tracker()
+                    .partition_unavailable(&mut self.node_partitions, header.generation as u16);
+            }
+            return Ok(true);
+        }
+
+        for _ in 0..header.op_count {
+            let head = conn.take(8).await?;
+            let op_size = NetworkEndian::read_u32(head) as usize;
+            let (particle_type, name_size) = (head[5], head[7] as usize);
+            let particle_size = op_size
+                .checked_sub(4 + name_size)
+                .ok_or_else(|| Error::bad_response("operation shorter than its header"))?;
+
+            let name_start = top_k.names.len();
+            top_k.names.extend_from_slice(conn.take(name_size).await?);
+            let name = name_start..top_k.names.len();
+
+            let value = match ParticleType::try_from_u8(particle_type) {
+                Some(ParticleType::Integer) if particle_size == 8 => {
+                    Value::Int(NetworkEndian::read_i64(conn.take(8).await?))
+                }
+                Some(ParticleType::Float) if particle_size == 8 => {
+                    Value::Float(FloatValue::from(NetworkEndian::read_f64(conn.take(8).await?)))
+                }
+                _ => {
+                    conn.read_buffer(particle_size).await?;
+                    bytes_to_particle(particle_type, conn.buffer(), particle_size)?
+                }
+            };
+
+            if !value.is_nil() {
+                // A bin projected twice keeps its last value.
+                for (rank, key) in top_k.rank.iter_mut().zip(top_k.keys.iter()) {
+                    if key.bin_name.as_bytes() == &top_k.names[name.clone()] {
+                        *rank = RankValue::from_value(key.order_type, &value);
+                    }
+                }
+                top_k.bins.push((name, value));
+            }
+        }
+
+        if !self.sink.tracker().allow_record(&mut self.node_partitions) {
+            return Ok(true);
+        }
+        self.node_partitions.record_count += 1;
+
+        let (generation, expiration) = (header.generation, header.expiration);
+        let (namespace, set_name) = (&top_k.namespace, &top_k.set_name);
+        let (names, row_bins) = (&top_k.names, &mut top_k.bins);
+        top_k
+            .accumulator
+            .lock()
+            .offer(digest, &top_k.rank, last_update_time, || {
+                let mut bins: IndexMap<String, Value> = IndexMap::with_capacity(row_bins.len());
+                for (name, value) in row_bins.drain(..) {
+                    bins.insert(std::str::from_utf8(&names[name])?.to_owned(), value);
+                }
+                let key = Key {
+                    namespace: std::str::from_utf8(namespace)?.to_owned(),
+                    set_name: std::str::from_utf8(set_name)?.to_owned(),
+                    user_key,
+                    digest,
+                };
+                Ok(Record::new(Some(key), bins, None, generation, expiration))
+            })?;
+        Ok(true)
     }
 
     /// Hands the accumulated batch to the consumer and counts it against
@@ -248,21 +443,11 @@ impl StreamCommand {
 
             let res = self.parse_record(conn, size).await;
             match res {
-                Ok((Some(rec), bval, last_update_time, _)) => {
+                Ok((Some(rec), bval, _, _)) => {
                     // No lock on this path: the tracker's record-facing state
                     // is atomics, and the partition set has a single writer —
                     // this command.
                     if !self.sink.tracker().allow_record(&mut self.node_partitions) {
-                        continue 'outer;
-                    }
-
-                    if let Some(buffer) = &self.top_k_buffer {
-                        // A Top-K row is ranked, not delivered: it is counted
-                        // but leaves no resume cursor, so a retried partition
-                        // is ranked again from the start, and the accumulator
-                        // shared by every node deduplicates by digest.
-                        self.node_partitions.record_count += 1;
-                        buffer.lock().await.accept(rec, last_update_time);
                         continue 'outer;
                     }
 
@@ -455,7 +640,7 @@ impl Command for StreamCommand {
         let tracker = self.sink.tracker();
         conn.buffer.write_timeout(tracker.server_timeout());
         // A Top-K with no timeouts waits at most 10 s per read instead of 30 s.
-        if let Some(ms) = top_k_read_timeout(self.top_k_buffer.is_some(), tracker.has_no_timeouts()) {
+        if let Some(ms) = top_k_read_timeout(self.top_k.is_some(), tracker.has_no_timeouts()) {
             conn.set_socket_timeout(None, ms);
         }
         Ok(())
@@ -492,7 +677,7 @@ impl Command for StreamCommand {
     async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
         let result = self.parse_replies(conn).await;
         if let Err(e) = &result {
-            if top_k_reply_lost(self.top_k_buffer.is_some(), e) {
+            if top_k_reply_lost(self.top_k.is_some(), e) {
                 self.node_partitions.top_k_reply_lost = true;
             }
         }
