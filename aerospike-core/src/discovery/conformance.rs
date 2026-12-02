@@ -15,20 +15,23 @@
 
 //! Seams for the shared conformance runner (`tests/conformance.rs`).
 //!
-//! The `aerospike-client-conformance` fixtures exercise address translation
-//! and the seed refresh cycle as the cluster runs them, without a cluster.
-//! Both live behind the `Cluster` type, so this module reaches them the way
+//! The `aerospike-client-conformance` fixtures exercise address translation,
+//! the collision check on one peers reply and the seed refresh cycle as the
+//! cluster runs them, without a cluster.
+//! All live behind the `Cluster` type, so this module reaches them the way
 //! Java's `ConformanceAdapter` reaches its package-private seams. Hidden:
 //! kept reachable for the runner only, not API.
 
 use std::sync::{Arc, Mutex};
 
+use crate::cluster::peer_at_host;
+use crate::cluster::peers::Peer;
 use crate::cluster::seed_refresher::{Refresh, SeedRefresher};
 use crate::discovery::{
     translate, AddressTranslator, Endpoint, SeedCandidateContext, SeedCandidateProvider,
     StaticMapAddressTranslator,
 };
-use crate::errors::Result;
+use crate::errors::{Error, Result};
 use crate::locks::lock;
 use crate::net::Host;
 use crate::policy::ClientPolicy;
@@ -44,11 +47,51 @@ const TEND_INTERVAL: u32 = 1000;
 ///
 /// A strict miss, as [`translate`] reports it.
 pub fn translate_with_policy(policy: &ClientPolicy, advertised: &Endpoint) -> Result<Host> {
-    let translator: Arc<dyn AddressTranslator> = policy
+    translate(translator_of(policy).as_ref(), policy.translation_on_miss, advertised)
+}
+
+fn translator_of(policy: &ClientPolicy) -> Arc<dyn AddressTranslator> {
+    policy
         .address_translator
         .clone()
-        .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())));
-    translate(translator.as_ref(), policy.translation_on_miss, advertised)
+        .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())))
+}
+
+/// Runs the cluster's collision check on the peers of one peers reply.
+///
+/// Each peer is translated as [`translate_with_policy`] does, with no node
+/// known yet. Returns the names of the peers that may become nodes, and one
+/// collision per peer that shares its translated address with another.
+///
+/// # Errors
+///
+/// A strict miss, as [`translate`] reports it.
+pub fn collisions_with_policy(
+    policy: &ClientPolicy,
+    advertised: &[Endpoint],
+) -> Result<(Vec<String>, Vec<Error>)> {
+    let translator = translator_of(policy);
+    let mut peers = Vec::with_capacity(advertised.len());
+    for endpoint in advertised {
+        let host = translate(translator.as_ref(), policy.translation_on_miss, endpoint)?;
+        peers.push(Peer::new(endpoint.node_name.clone(), vec![host]));
+    }
+    let name = translator.name();
+    let mut nodes = Vec::new();
+    let mut collisions = Vec::new();
+    for peer in &peers {
+        let host = &peer.hosts[0];
+        match peer_at_host(&peer.node_name, host, &peers) {
+            Some(other) => collisions.push(Error::translation_collision(
+                &peer.node_name,
+                &other.node_name,
+                host,
+                &name,
+            )),
+            None => nodes.push(peer.node_name.clone()),
+        }
+    }
+    Ok((nodes, collisions))
 }
 
 /// A provider wrapper that keeps the inner provider's last answer, so a

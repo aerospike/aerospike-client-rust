@@ -221,6 +221,18 @@ fn same_address(a: &Host, b: &Host) -> bool {
     a.name == b.name && a.port == b.port
 }
 
+/// The first of `all_peers`, other than the peer named `node_name`, that
+/// translates to `host`.
+pub fn peer_at_host<'a>(
+    node_name: &str,
+    host: &Host,
+    all_peers: &'a [Peer],
+) -> Option<&'a Peer> {
+    all_peers.iter().find(|other| {
+        other.node_name != node_name && other.hosts.iter().any(|h| same_address(h, host))
+    })
+}
+
 /// The parts of the cluster view that must stop changing for initial
 /// convergence to be considered finished.
 ///
@@ -1220,17 +1232,13 @@ impl Cluster {
         known: &[Arc<Node>],
     ) -> Option<Error> {
         for host in &peer.hosts {
-            for other in all_peers {
-                if other.node_name != peer.node_name
-                    && other.hosts.iter().any(|h| same_address(h, host))
-                {
-                    return Some(Error::translation_collision(
-                        &peer.node_name,
-                        &other.node_name,
-                        host,
-                        &self.translator_name(),
-                    ));
-                }
+            if let Some(other) = peer_at_host(&peer.node_name, host, all_peers) {
+                return Some(Error::translation_collision(
+                    &peer.node_name,
+                    &other.node_name,
+                    host,
+                    &self.translator_name(),
+                ));
             }
             for node in known {
                 if node.is_active()
