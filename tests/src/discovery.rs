@@ -1623,6 +1623,60 @@ async fn a_write_retried_after_a_client_timeout_stays_on_the_master() {
     client.close().await.unwrap();
 }
 
+#[aerospike_macro::test]
+async fn a_command_to_a_node_refusing_connections_fails_without_waiting_out_its_timeout() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    a.peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()));
+    b.peers(&format!("[[BB9A,,[127.0.0.1:{}]]]", a.port()));
+    a.claims_no_partitions();
+    let client = connect(&policy(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
+    wait_for("B's partition map", || all_mastered_by(&client, "BB9B")).await;
+
+    let mut wp = WritePolicy::default();
+    wp.base_policy.socket_timeout = 2000;
+    wp.base_policy.total_timeout = 2000;
+    wp.base_policy.max_retries = 0;
+    let key = Key::new("test", "s", Value::from(1_i64)).unwrap();
+    let bins = [Bin::new("v", Value::from(1_i64))];
+
+    // A still lists B, so the client keeps B while its address refuses.
+    b.cut("127.0.0.1");
+    let mut last = String::new();
+    for attempt in 0..4 {
+        let started = tokio::time::Instant::now();
+        let err = client
+            .put(&wp, &key, &bins)
+            .await
+            .expect_err("B refuses connections");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "attempt {attempt} took {elapsed:?}: {err}"
+        );
+        last = format!("{err:?}");
+    }
+    // An attempt may first use up a pooled connection the cut dropped.
+    assert!(last.contains("Could not open network connection"), "{last}");
+    assert_eq!(b.data_messages.load(Ordering::SeqCst), 0);
+
+    // B answers again: once a refresh succeeds, a command waits for a
+    // connection and reaches it. The fake node never answers a write.
+    assert!(b.also_listen("127.0.0.1").await);
+    let node = client.get_node("BB9B").unwrap();
+    wait_for("B to be refreshed", || node.failures() == 0).await;
+    wp.base_policy.socket_timeout = 300;
+    wp.base_policy.total_timeout = 300;
+    let err = client
+        .put(&wp, &key, &bins)
+        .await
+        .expect_err("B never answers a write");
+    assert!(matches!(err.kind(), ErrorKind::Timeout), "{err}");
+    assert_eq!(b.data_messages.load(Ordering::SeqCst), 1, "{err}");
+    client.close().await.unwrap();
+}
+
 // CLIENT-5990: a node that joined the cluster moments before the client is
 // created, and has not reported its partition map yet, does not fail
 // `Client::new`. The node's map is picked up once it has one.
