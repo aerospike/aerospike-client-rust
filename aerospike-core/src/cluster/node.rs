@@ -111,6 +111,10 @@ pub struct Node {
     /// or halving when the previous window tripped.
     error_rate_count: AtomicUsize,
     node_max_error_rate: AtomicUsize,
+    /// Why the last background connection open failed, until an open or a
+    /// refresh succeeds. While it is set, a command that finds the pool
+    /// empty fails with it instead of waiting for a connection.
+    conn_fill_error: Arc<std::sync::Mutex<Option<Error>>>,
     /// Cached hostname that resolves to this node's IP. Populated by
     /// `Cluster::peer_exists` on the first successful DNS-aware match, so
     /// subsequent tends can short-circuit the lookup.
@@ -197,6 +201,7 @@ impl Node {
             move_tries: AtomicUsize::new(0),
             error_rate_count: AtomicUsize::new(0),
             node_max_error_rate: AtomicUsize::new(client_policy.max_error_rate),
+            conn_fill_error: Arc::new(std::sync::Mutex::new(None)),
             partition_generation: AtomicIsize::new(-1),
             peers_generation: AtomicIsize::new(-1),
             peers_count: AtomicUsize::new(0),
@@ -456,6 +461,9 @@ impl Node {
         }
 
         self.reset_failures();
+        // The node answers again: the next command waits for a fresh
+        // connection instead of failing on an open that failed earlier.
+        self.set_conn_fill_error(None);
         self.responded.store(true, Ordering::Relaxed);
         self.refresh_count.fetch_add(1, Ordering::Relaxed);
 
@@ -820,7 +828,27 @@ impl Node {
         // command's latency. Mirrors the Go client's `makeConnectionForPool`.
         self.metrics.incr_connections_pool_empty();
         self.spawn_background_conn_fill(hint);
+        // The last open failed and none has succeeded since, so no
+        // connection is on its way: fail like a direct connect would. The
+        // open spawned above still runs, and clears this once it succeeds.
+        if let Some(err) = self.conn_fill_error() {
+            return Err(err);
+        }
         Err(Error::pool_empty())
+    }
+
+    fn conn_fill_error(&self) -> Option<Error> {
+        self.conn_fill_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_conn_fill_error(&self, err: Option<Error>) {
+        *self
+            .conn_fill_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = err;
     }
 
     /// Spawns a detached task that opens one connection and parks it in the
@@ -844,13 +872,23 @@ impl Node {
             return;
         };
 
+        let fill_error = self.conn_fill_error.clone();
         aerospike_rt::spawn(async move {
             // The slot was reserved above; settle it either way. `make_conn`
             // records the attempt/success/failure connection metrics itself.
-            match queue.make_conn().await {
-                Ok(conn) => queue.put_back(conn),
-                Err(_) => queue.reduce_capacity(),
-            }
+            let outcome = match queue.make_conn().await {
+                Ok(conn) => {
+                    queue.put_back(conn);
+                    None
+                }
+                Err(err) => {
+                    queue.reduce_capacity();
+                    Some(err)
+                }
+            };
+            *fill_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
             if threshold > 0 {
                 opening.fetch_sub(1, Ordering::Relaxed);
             }
@@ -1512,6 +1550,45 @@ mod node_tests {
                 "queue[{i}] must have exactly 1 reserved connection"
             );
         }
+    }
+
+    /// After a background open has failed, a pool miss reports that failure
+    /// instead of `ConnectionPoolEmpty`, and still spawns an open, whose
+    /// success restores the wait.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pool_miss_after_a_failed_open_reports_that_failure_until_an_open_succeeds() {
+        let node = test_node();
+        node.set_conn_fill_error(Some(crate::errors::Error::connection(
+            "Could not open network connection".to_string(),
+        )));
+
+        let err = node.get_connection(0).unwrap_err();
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::Connection),
+            "expected the open's failure, got {err:?}"
+        );
+
+        // Let the spawned open run (dummy connection, completes fast).
+        for _ in 0..20 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if node.conn_fill_error().is_none() {
+                break;
+            }
+        }
+        assert!(
+            node.conn_fill_error().is_none(),
+            "a successful open clears the failure"
+        );
+        let _held = node
+            .get_connection(0)
+            .expect("the opened connection is in the pool");
+
+        let err = node.get_connection(0).unwrap_err();
+        assert!(
+            err.is_pool_empty(),
+            "expected ConnectionPoolEmpty, got {err:?}"
+        );
     }
 
     /// A pool miss spawns a background fill; a subsequent `get_connection`
