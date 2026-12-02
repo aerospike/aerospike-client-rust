@@ -544,7 +544,13 @@ async fn periodic_refresh_applies_the_merge_policy_in_either_mode() {
                 ..policy()
             };
             let client = connect(&p, &[&a]).await;
-            assert_eq!(client.seeds(), vec![a.host(), b.host()], "{mode}");
+            // The first periodic refresh can run before construction hands
+            // the client back; the initial list is only there to see until
+            // the provider's second call.
+            let seeds = client.seeds();
+            if provider.calls() == 1 {
+                assert_eq!(seeds, vec![a.host(), b.host()], "{mode}");
+            }
             wait_for("seed refresh", || client.seeds() == expected).await;
             let contexts = provider.contexts.lock().unwrap().clone();
             assert!(contexts.len() >= 2);
