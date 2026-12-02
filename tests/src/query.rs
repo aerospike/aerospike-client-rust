@@ -3107,7 +3107,7 @@ mod guardrails_and_top_k_retries {
             })
         };
         let o = f.run(&policy, Kind::TopK).await;
-        keep_open.abort();
+        aerospike_rt::abort(keep_open);
         assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
         assert!(o.ids.is_empty(), "partial top-k: {} rows", o.ids.len());
         f.cleanup().await;
