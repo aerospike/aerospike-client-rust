@@ -179,7 +179,11 @@ jobs:
   # Packaging rehearsal: the two leaf crates are packaged and verified, the
   # three that depend on them are packaged without verification (their verify
   # build resolves the in-tree crates from crates.io, so it only passes once
-  # the leaves of the same version are published).
+  # the leaves of the same version are published). The unverified set is
+  # packaged in one invocation on a toolchain that resolves the in-tree crates
+  # against each other (Cargo 1.90 or later): one crate at a time, each is
+  # resolved against the copy on crates.io, which lacks whatever feature the
+  # tree has added since the last release.
   # ────────────────────────────────────────────────────────────────────────
   package:
     name: package (dry run)
@@ -209,9 +213,9 @@ jobs:
           set -euo pipefail
           cargo package -p aerospike-rt
           cargo package -p aerospike-macro
-          for pkg in aerospike-core aerospike-sync aerospike; do
-            cargo package -p "${pkg}" --no-verify
-          done
+          rustup toolchain install stable --profile minimal
+          cargo +stable package --no-verify \
+            -p aerospike-rt -p aerospike-macro -p aerospike-core -p aerospike-sync -p aerospike
           # The facade tarball must carry the test harness the bench includes
           # and nothing from outside the include list.
           cargo package -p aerospike --no-verify --list > package-list.txt
