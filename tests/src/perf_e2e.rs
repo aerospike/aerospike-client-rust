@@ -28,7 +28,6 @@
 // concurrency: on v2 that separated a 1.76 ms -> 1.45 ms per-batch change
 // cleanly (5 runs each, no overlap) where latency could not.
 
-#[cfg(feature = "rt-tokio")]
 use std::sync::Arc;
 
 use aerospike::*;

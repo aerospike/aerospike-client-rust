@@ -14,7 +14,8 @@
 // the License.
 
 //! The shared L1 conformance fixtures of `aerospike-client-conformance`, run
-//! against this client: address translation (`translate`), the seed merge
+//! against this client: address translation (`translate`), translation
+//! collisions in one peers reply (`collision`), the seed merge
 //! policy (`merge`), the `dns` and `aws-tags` seed providers against the
 //! fixture server the repository ships, and server certificate name matching
 //! (`tls`). Every row is compared with the result `tests/conformance/
@@ -49,7 +50,7 @@ use rustls::server::ParsedCertificate;
 use serde_norway::Value;
 
 use aerospike::discovery::aws::{AddressField, AwsEc2TagSeedCandidateProvider, Credentials};
-use aerospike::discovery::conformance::{translate_with_policy, Refresher};
+use aerospike::discovery::conformance::{collisions_with_policy, translate_with_policy, Refresher};
 use aerospike::discovery::dns::{DnsSeedCandidateProvider, RecordType};
 use aerospike::discovery::{
     Endpoint, PassThroughAddressTranslator, PortMapAddressTranslator, SeedCandidateContext,
@@ -61,7 +62,7 @@ use aerospike::{Client, ClientPolicy, ErrorKind, Host};
 const RUNTIME: &str = "rust";
 const FIXTURE_SET_VERSION: &str = "1.1.0";
 const FIXTURE_ROOTS: [&str; 2] = ["discovery", "tls"];
-const FIXTURE_KINDS: [&str; 5] = ["translate", "merge", "dns", "aws-tags", "tls"];
+const FIXTURE_KINDS: [&str; 6] = ["translate", "collision", "merge", "dns", "aws-tags", "tls"];
 const DECLARED: &str = "tests/conformance/rust-declared.yaml";
 
 const PASS: &str = "pass";
@@ -126,6 +127,7 @@ async fn run(dir: PathBuf) {
         } else {
             match row.kind.as_str() {
                 "translate" => translate_row(row),
+                "collision" => collision_row(row),
                 "merge" => merge_row(row).await,
                 "tls" => tls_row(row),
                 "dns" | "aws-tags" => {
@@ -369,11 +371,10 @@ fn apply_declarations(rows: &mut [Row]) {
 // translate
 // ---------------------------------------------------------------------------
 
-fn translate_row(row: &Row) -> Outcome {
+/// The client policy a row's `config` selects: its translator and miss mode,
+/// or the legacy `ip_map`.
+fn translation_policy(row: &Row) -> Result<ClientPolicy, Outcome> {
     let config = get(&row.data, "config").cloned().unwrap_or(Value::Null);
-    let input = get(&row.data, "input").expect("input");
-    let expect = get(&row.data, "expect").expect("expect");
-
     let mut policy = ClientPolicy::default();
     match get(&config, "translation") {
         None => policy.ip_map = get(&config, "ip_map").map(string_map),
@@ -381,7 +382,7 @@ fn translate_row(row: &Row) -> Outcome {
             if let Some(on_miss) = get(translation, "on_miss").and_then(Value::as_str) {
                 policy.translation_on_miss = match on_miss.parse::<TranslationMissMode>() {
                     Ok(mode) => mode,
-                    Err(e) => return Outcome::fail(format!("on_miss: {e}")),
+                    Err(e) => return Err(Outcome::fail(format!("on_miss: {e}"))),
                 };
             }
             let provider = str_of(translation, "provider");
@@ -394,31 +395,45 @@ fn translate_row(row: &Row) -> Outcome {
                     let map = get(translation, "port_map").map(string_map).unwrap_or_default();
                     match PortMapAddressTranslator::new(map) {
                         Ok(t) => Arc::new(t),
-                        Err(e) => return Outcome::fail(format!("port-map: {e}")),
+                        Err(e) => return Err(Outcome::fail(format!("port-map: {e}"))),
                     }
                 }
                 other => {
-                    return Outcome::new(
+                    return Err(Outcome::new(
                         UNSUPPORTED,
                         Some(format!("translator {other} is not implemented")),
-                    )
+                    ))
                 }
             });
         }
     }
+    Ok(policy)
+}
 
+/// An advertised endpoint of a row's `input`.
+fn endpoint_of(input: &Value) -> Endpoint {
     let source_list = if str_of(input, "sourceList") == "alternate" {
         SourceList::Alternate
     } else {
         SourceList::Standard
     };
-    let advertised = Endpoint::new(
+    Endpoint::new(
         str_of(input, "nodeName").to_string(),
         get(input, "tlsName").and_then(Value::as_str).map(str::to_string),
         str_of(input, "host").to_string(),
         port_of(input, "port"),
         source_list,
-    );
+    )
+}
+
+fn translate_row(row: &Row) -> Outcome {
+    let input = get(&row.data, "input").expect("input");
+    let expect = get(&row.data, "expect").expect("expect");
+    let policy = match translation_policy(row) {
+        Ok(policy) => policy,
+        Err(outcome) => return outcome,
+    };
+    let advertised = endpoint_of(input);
     let error = get(expect, "error");
 
     match translate_with_policy(&policy, &advertised) {
@@ -467,6 +482,87 @@ fn translate_row(row: &Row) -> Outcome {
 
 fn endpoint_string(host: &str, port: u16, tls_name: Option<&str>) -> String {
     format!("host={host} port={port} tlsName={}", tls_name.unwrap_or("null"))
+}
+
+// ---------------------------------------------------------------------------
+// collision
+// ---------------------------------------------------------------------------
+
+/// Every peer of one peers reply translated and checked for collisions, as
+/// the cluster does before it connects to any of them.
+fn collision_row(row: &Row) -> Outcome {
+    let expect = get(&row.data, "expect").expect("expect");
+    let policy = match translation_policy(row) {
+        Ok(policy) => policy,
+        Err(outcome) => return outcome,
+    };
+    let advertised: Vec<Endpoint> = get(&row.data, "input")
+        .and_then(Value::as_sequence)
+        .expect("input")
+        .iter()
+        .map(endpoint_of)
+        .collect();
+
+    let (mut nodes, collisions) = match collisions_with_policy(&policy, &advertised) {
+        Ok(result) => result,
+        Err(e) => return Outcome::fail(format!("threw {e}")),
+    };
+    let mut expected_nodes: Vec<String> = get(expect, "nodes")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .map(scalar)
+        .collect();
+    nodes.sort();
+    expected_nodes.sort();
+    if nodes != expected_nodes {
+        return Outcome::fail(format!("expected nodes {expected_nodes:?}, got {nodes:?}"));
+    }
+
+    let messages: Vec<String> = collisions.iter().map(ToString::to_string).collect();
+    if let Some(e) = collisions
+        .iter()
+        .find(|e| !matches!(e.kind(), ErrorKind::TranslationCollision))
+    {
+        return Outcome::fail(format!("reported {e}"));
+    }
+    let expected: Vec<Vec<String>> = get(expect, "errors")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .map(|error| {
+            assert_eq!(str_of(error, "category"), "translation-collision", "{row}");
+            collision_facts(get(error, "messageContains").expect("messageContains"))
+        })
+        .collect();
+    // Each expected collision is reported, and nothing else is: a message
+    // naming a pair satisfies the fixture entry for that pair, or the entry
+    // of either peer when the fixture leaves the pairing open.
+    for facts in &expected {
+        if !messages.iter().any(|m| facts.iter().all(|f| m.contains(f))) {
+            return Outcome::fail(format!("no collision contains {facts:?}: {messages:?}"));
+        }
+    }
+    for message in &messages {
+        if !expected.iter().any(|facts| facts.iter().all(|f| message.contains(f))) {
+            return Outcome::fail(format!("unexpected collision: {message}"));
+        }
+    }
+    Outcome::pass()
+}
+
+/// The strings a collision message must contain: each node name, the shared
+/// `host:port` and the translator.
+fn collision_facts(contains: &Value) -> Vec<String> {
+    let mut facts: Vec<String> = get(contains, "nodeNames")
+        .and_then(Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .map(scalar)
+        .collect();
+    facts.push(format!("{}:{}", str_of(contains, "host"), port_of(contains, "port")));
+    facts.push(str_of(contains, "translator").to_string());
+    facts
 }
 
 // ---------------------------------------------------------------------------

@@ -60,16 +60,19 @@ jobs:
         set -euo pipefail
         echo "VERSION=${VERSION:-<unset>} IS_SNAPSHOT=${IS_SNAPSHOT:-<unset>}"
 
-        rustup toolchain install 1.87 --profile minimal
-        rustup default 1.87
+        # The crates are packaged in one invocation so the in-tree ones
+        # resolve against each other, which takes Cargo 1.90 or later; one at
+        # a time, each resolves against the copy on crates.io.
+        rustup toolchain install stable --profile minimal
+        rustup default stable
         rustc --version
         cargo --version
 
         mkdir -p build
 
+        cargo package --no-verify --allow-dirty \
+          -p aerospike -p aerospike-core -p aerospike-rt -p aerospike-sync -p aerospike-macro
         for pkg in aerospike aerospike-core aerospike-rt aerospike-sync aerospike-macro; do
-          echo "Packaging ${pkg}..."
-          cargo package -p "${pkg}" --no-verify --allow-dirty
           cp "target/package/${pkg}-"*.crate build/
         done
 
