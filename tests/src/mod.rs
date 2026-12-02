@@ -30,6 +30,8 @@ mod cdt_map;
 mod cluster;
 mod compression;
 mod connection_seed;
+// The fake nodes these tests drive are tokio listeners and tasks.
+#[cfg(feature = "rt-tokio")]
 mod discovery;
 #[cfg(feature = "dynamic-config")]
 mod dynamic_config;
