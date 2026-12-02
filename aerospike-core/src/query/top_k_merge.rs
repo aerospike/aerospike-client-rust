@@ -33,7 +33,7 @@ use crate::Value;
 
 /// Comparable form of one order key's value in a record.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum RankValue {
+pub enum RankValue {
     Integer(i64),
     Double(f64),
     Bytes(Vec<u8>),
