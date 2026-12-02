@@ -79,6 +79,21 @@ pub struct Partitions {
 
 pub type PartitionTable = HashMap<String, Partitions>;
 
+/// How a query over every partition of a namespace divides among its master
+/// nodes: each node with the partition ids it owns, in ascending order.
+pub type FullRangePlan = Vec<(Arc<Node>, Vec<u16>)>;
+
+/// The full-range plans worked out from one partition-map snapshot.
+///
+/// A plan is a pure function of the snapshot it was built from, so it is
+/// kept only for as long as that snapshot is the published one: the snapshot
+/// is held here, and a plan is served only to a caller holding the same one.
+#[derive(Debug)]
+struct FullRangePlans {
+    snapshot: Arc<PartitionTable>,
+    by_namespace: HashMap<String, Arc<FullRangePlan>>,
+}
+
 impl Partitions {}
 
 /// Atomically published nodes and vector capability.
@@ -120,6 +135,9 @@ pub struct Cluster {
 
     // Which partition contains the key.
     pub(crate) partition_map: AtomicArc<PartitionTable>,
+
+    // Full-range query plans of the current partition-map snapshot.
+    full_range_plans: parking_lot::RwLock<Option<FullRangePlans>>,
 
     // Random node index.
     node_index: AtomicIsize,
@@ -399,6 +417,7 @@ impl Cluster {
             }),
 
             partition_map: AtomicArc::from(HashMap::default()),
+            full_range_plans: parking_lot::RwLock::new(None),
             node_index: AtomicIsize::new(0),
             replica_index: AtomicIsize::new(0),
             tend_count: std::sync::atomic::AtomicUsize::new(0),
@@ -488,6 +507,7 @@ impl Cluster {
         // performed in tend thread" invariant (see `tend()`) is preserved.
         // This makes the cleanup race-free without any cross-thread sync.
         cluster.partition_map.store(Arc::new(HashMap::default()));
+        *cluster.full_range_plans.write() = None;
         cluster.hashed_pass.store(Arc::new(None));
         cluster.set_nodes(vec![]);
         cluster.aliases.store(Arc::new(HashMap::new()));
@@ -2734,6 +2754,46 @@ impl Cluster {
     /// Requires that at least one node is known, that the partition map has
     /// at least one namespace, and that every known node has parsed a
     /// partition map at least once.
+    /// The full-range plan of `namespace` built from exactly this snapshot,
+    /// if one is kept and every node in it is still active.
+    pub(crate) fn full_range_plan(
+        &self,
+        snapshot: &Arc<PartitionTable>,
+        namespace: &str,
+    ) -> Option<Arc<FullRangePlan>> {
+        let plans = self.full_range_plans.read();
+        let plans = plans.as_ref()?;
+        if !Arc::ptr_eq(&plans.snapshot, snapshot) {
+            return None;
+        }
+        let plan = plans.by_namespace.get(namespace)?;
+        plan.iter()
+            .all(|(node, _)| node.is_active())
+            .then(|| Arc::clone(plan))
+    }
+
+    /// Keeps the full-range plan of `namespace` for this snapshot, dropping
+    /// the plans of any earlier one.
+    pub(crate) fn keep_full_range_plan(
+        &self,
+        snapshot: &Arc<PartitionTable>,
+        namespace: &str,
+        plan: FullRangePlan,
+    ) {
+        let mut plans = self.full_range_plans.write();
+        match plans.as_mut() {
+            Some(kept) if Arc::ptr_eq(&kept.snapshot, snapshot) => {
+                kept.by_namespace.insert(namespace.to_owned(), Arc::new(plan));
+            }
+            _ => {
+                *plans = Some(FullRangePlans {
+                    snapshot: Arc::clone(snapshot),
+                    by_namespace: HashMap::from([(namespace.to_owned(), Arc::new(plan))]),
+                });
+            }
+        }
+    }
+
     pub fn partition_map_ready(&self) -> bool {
         let nodes = self.nodes();
         !nodes.is_empty()

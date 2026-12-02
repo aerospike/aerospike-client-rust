@@ -301,6 +301,9 @@ pub struct PartitionTracker {
     /// task died without handing its partitions back, so there is no telling
     /// which of them to mark.
     rerun_all: bool,
+    /// No partition has a status yet: the slots were created for this run
+    /// with no seed digest, and no round has been assigned.
+    untouched: bool,
 }
 
 impl PartitionTracker {
@@ -350,6 +353,7 @@ impl PartitionTracker {
             )));
         }
 
+        let untouched = partition_filter.partitions.is_none() && partition_filter.digest.is_none();
         if partition_filter.partitions.is_none() {
             let begin = partition_filter.begin;
             let count = partition_filter.count;
@@ -399,6 +403,7 @@ impl PartitionTracker {
             deadline: policy.deadline(),
             errors: Vec::new(),
             rerun_all: false,
+            untouched,
         })
     }
 
@@ -435,6 +440,40 @@ impl PartitionTracker {
         // and cloned and dropped the node twice, four atomics on a counter
         // every in-flight query shares, which was most of a small query's CPU.
         let pmap = cluster.partition_map.load();
+
+        // The first round of a query over every partition, sent to masters,
+        // divides the same way for every query until the partition map
+        // changes: with no status to consult, the assignment depends on the
+        // snapshot alone. Such a round takes the division worked out by an
+        // earlier query from this same snapshot instead of walking 4,096
+        // partitions again, which is most of what a small query costs.
+        let plannable = std::mem::take(&mut self.untouched)
+            && self.iteration == 1
+            && self.node_filter.is_none()
+            && self.shared.partition_begin == 0
+            && self.shared.partitions.len() == node::PARTITIONS
+            && matches!(self.replica, Replica::Master | Replica::Sequence);
+        if plannable {
+            if let Some(plan) = cluster.full_range_plan(&pmap, namespace) {
+                let list = plan
+                    .iter()
+                    .map(|(node, parts)| {
+                        let mut np = NodePartitions::new(
+                            Arc::clone(node),
+                            0,
+                            Arc::clone(&self.shared.partitions),
+                            self.shared.partition_begin,
+                        );
+                        np.parts_full.clone_from(parts);
+                        np
+                    })
+                    .collect();
+                return self.install_round(list);
+            }
+        }
+
+        // A plan holds only assignments to a partition's master.
+        let mut all_masters = true;
         let mut table: Option<&Partitions> = None;
 
         self.assign_partitions(namespace, |partition| {
@@ -445,8 +484,20 @@ impl PartitionTracker {
                 table = Some(found);
                 found
             };
-            partition.get_node_in(cluster, table)
-        })
+            let node = partition.get_node_in(cluster, table)?;
+            all_masters &= partition.sequence == 0;
+            Ok(node)
+        })?;
+
+        if plannable && all_masters {
+            let plan = self
+                .node_partitions_list
+                .iter()
+                .map(|np| (Arc::clone(&np.node), np.parts_full.clone()))
+                .collect();
+            cluster.keep_full_range_plan(&pmap, namespace, plan);
+        }
+        Ok(())
     }
 
     /// Plans a round: files each partition that is due under the node
@@ -544,6 +595,11 @@ impl PartitionTracker {
             }
         }
 
+        self.install_round(list)
+    }
+
+    /// Takes a round's per-node sets and divides the record budget among them.
+    fn install_round(&mut self, mut list: Vec<NodePartitions>) -> Result<()> {
         let node_size = list.len();
         if node_size == 0 {
             return Err(Error::client_error("No nodes were assigned"));
@@ -1139,5 +1195,120 @@ mod tests {
         }
         let per_query = t0.elapsed().as_secs_f64() * 1e6 / ROUNDS as f64;
         println!("build + walk + free of 4096 partitions: {per_query:.1} us per query");
+    }
+
+    /// A cluster of two nodes that hold every partition of `test` between
+    /// them, with no connection behind either.
+    fn two_node_cluster() -> (Arc<Cluster>, [Arc<Node>; 2]) {
+        let cluster = Cluster::new_unconnected(crate::ClientPolicy::default());
+        let nodes = [Arc::new(Node::test_node("A")), Arc::new(Node::test_node("B"))];
+        (cluster, nodes)
+    }
+
+    /// Publishes a partition map in which `master_of` picks each partition's
+    /// master and the other node is its replica.
+    fn publish(cluster: &Cluster, nodes: &[Arc<Node>; 2], master_of: impl Fn(usize) -> usize) {
+        let mut table = vec![(0, None); 2 * node::PARTITIONS];
+        for id in 0..node::PARTITIONS {
+            let master = master_of(id);
+            table[id] = (0, Some(Arc::clone(&nodes[master])));
+            table[node::PARTITIONS + id] = (0, Some(Arc::clone(&nodes[1 - master])));
+        }
+        let partitions = Partitions {
+            nodes: table,
+            replicas: 2,
+            sc_mode: false,
+        };
+        cluster.partition_map.store(Arc::new(std::collections::HashMap::from([(
+            "test".to_string(),
+            partitions,
+        )])));
+    }
+
+    /// Assigns the first round of a query over `filter` and returns each
+    /// node's name with the partitions it was given.
+    fn first_round(cluster: &Arc<Cluster>, filter: PartitionFilter) -> Vec<(String, Vec<u16>)> {
+        let policy = QueryPolicy::default();
+        let mut tracker = PartitionTracker::new(&policy, filter, &[]).unwrap();
+        tracker.assign_partitions_to_nodes(cluster, "test").unwrap();
+        tracker
+            .node_partitions_list
+            .iter()
+            .map(|np| (np.node.name().to_string(), np.parts_full.clone()))
+            .collect()
+    }
+
+    fn kept_plan(cluster: &Arc<Cluster>) -> bool {
+        cluster
+            .full_range_plan(&cluster.partition_map.load(), "test")
+            .is_some()
+    }
+
+    #[test]
+    fn a_full_range_round_reuses_the_division_of_its_partition_map() {
+        let (cluster, nodes) = two_node_cluster();
+        publish(&cluster, &nodes, |id| id % 2);
+
+        assert!(!kept_plan(&cluster));
+        let walked = first_round(&cluster, PartitionFilter::all());
+        assert!(kept_plan(&cluster));
+        let reused = first_round(&cluster, PartitionFilter::all());
+
+        assert_eq!(walked, reused);
+        assert_eq!(walked.len(), 2);
+        assert_eq!(walked[0].0, "A");
+        assert_eq!(walked[0].1.len(), node::PARTITIONS / 2);
+        assert!(walked[0].1.iter().all(|id| id % 2 == 0));
+        assert!(walked[1].1.iter().all(|id| id % 2 == 1));
+    }
+
+    #[test]
+    fn a_new_partition_map_is_never_answered_from_the_old_division() {
+        let (cluster, nodes) = two_node_cluster();
+        publish(&cluster, &nodes, |id| id % 2);
+        first_round(&cluster, PartitionFilter::all());
+        assert!(kept_plan(&cluster));
+
+        // Every partition changes master.
+        publish(&cluster, &nodes, |id| 1 - id % 2);
+        assert!(!kept_plan(&cluster));
+        let after = first_round(&cluster, PartitionFilter::all());
+
+        let of = |name: &str| &after.iter().find(|(node, _)| node == name).unwrap().1;
+        assert!(of("A").iter().all(|id| id % 2 == 1));
+        assert!(of("B").iter().all(|id| id % 2 == 0));
+        assert_eq!(of("A").len() + of("B").len(), node::PARTITIONS);
+    }
+
+    #[test]
+    fn a_node_that_went_inactive_is_routed_around_at_once() {
+        let (cluster, nodes) = two_node_cluster();
+        publish(&cluster, &nodes, |id| id % 2);
+        first_round(&cluster, PartitionFilter::all());
+        assert!(kept_plan(&cluster));
+
+        // The partition map still names A; the node itself is gone.
+        nodes[0].close();
+        assert!(!kept_plan(&cluster));
+        let after = first_round(&cluster, PartitionFilter::all());
+
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].0, "B");
+        assert_eq!(after[0].1.len(), node::PARTITIONS);
+        assert!(
+            !kept_plan(&cluster),
+            "a division that fell back to replicas is not kept"
+        );
+    }
+
+    #[test]
+    fn a_partial_range_is_walked_and_keeps_no_division() {
+        let (cluster, nodes) = two_node_cluster();
+        publish(&cluster, &nodes, |id| id % 2);
+
+        let round = first_round(&cluster, PartitionFilter::by_range(0, 16));
+
+        assert_eq!(round.iter().map(|(_, parts)| parts.len()).sum::<usize>(), 16);
+        assert!(!kept_plan(&cluster));
     }
 }
