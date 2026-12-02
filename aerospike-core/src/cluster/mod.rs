@@ -81,7 +81,7 @@ pub type PartitionTable = HashMap<String, Partitions>;
 
 /// How a query over every partition of a namespace divides among its master
 /// nodes: each node with the partition ids it owns, in ascending order.
-pub(crate) type FullRangePlan = Vec<(Arc<Node>, Vec<u16>)>;
+pub type FullRangePlan = Vec<(Arc<Node>, Vec<u16>)>;
 
 /// The full-range plans worked out from one partition-map snapshot.
 ///
