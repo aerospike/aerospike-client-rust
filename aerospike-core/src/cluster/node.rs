@@ -133,6 +133,36 @@ pub struct Node {
     opening_connections: Arc<AtomicUsize>,
 }
 
+/// One place in the cluster-wide count of connections being opened in the
+/// background ([`ClientPolicy::opening_connection_threshold`]). The place is
+/// given up when this is dropped, so an open that fails, panics or is dropped
+/// with its task cannot hold it for good.
+struct OpeningPlace(Option<Arc<AtomicUsize>>);
+
+impl OpeningPlace {
+    /// `None` when `threshold` opens are under way already. A threshold of
+    /// zero is no limit, and nothing is counted.
+    fn take(opening: &Arc<AtomicUsize>, threshold: usize) -> Option<Self> {
+        if threshold == 0 {
+            return Some(Self(None));
+        }
+        opening
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < threshold).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self(Some(opening.clone())))
+    }
+}
+
+impl Drop for OpeningPlace {
+    fn drop(&mut self) {
+        if let Some(opening) = &self.0 {
+            opening.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Await a spawned probe task. A panicked task degrades to a failed probe
 /// (`None`) on both runtimes, so the tend task survives.
 async fn await_spawned_task<T>(handle: aerospike_rt::task::JoinHandle<Option<T>>) -> Option<T> {
@@ -858,22 +888,21 @@ impl Node {
     /// capacity (all slots hold live or in-flight connections — the retrying
     /// caller will pick one up as it is returned).
     fn spawn_background_conn_fill(&self, hint: u8) {
-        let threshold = self.client_policy.opening_connection_threshold;
-        let opening = self.opening_connections.clone();
-        if threshold > 0 && opening.fetch_add(1, Ordering::Relaxed) + 1 > threshold {
-            opening.fetch_sub(1, Ordering::Relaxed);
+        let Some(place) = OpeningPlace::take(
+            &self.opening_connections,
+            self.client_policy.opening_connection_threshold,
+        ) else {
             return;
-        }
+        };
 
         let Some(slot) = self.connection_pool.reserve_queue(usize::from(hint)) else {
-            if threshold > 0 {
-                opening.fetch_sub(1, Ordering::Relaxed);
-            }
             return;
         };
 
         let fill_error = self.conn_fill_error.clone();
         aerospike_rt::spawn(async move {
+            // Held until the open is over, however it ends.
+            let _place = place;
             // The slot was reserved above; it goes back to its queue unless
             // a connection is parked on it. `make_conn` records the
             // attempt/success/failure connection metrics itself.
@@ -890,9 +919,6 @@ impl Node {
             *fill_error
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
-            if threshold > 0 {
-                opening.fetch_sub(1, Ordering::Relaxed);
-            }
         });
     }
 
@@ -1635,6 +1661,36 @@ mod node_tests {
             crate::metrics::MetricsPolicy::default(),
         ));
         Node::new(policy, nv, metrics, opening, None)
+    }
+
+    /// A background open that never gets to finish (its task is dropped with
+    /// the runtime, or it panics) used to keep its place in the cluster-wide
+    /// count of opens for good: with a threshold of 1, no node of the cluster
+    /// would open a connection in the background again.
+    #[cfg(feature = "rt-tokio")]
+    #[test]
+    fn a_background_open_that_never_finishes_gives_up_its_slot_and_its_place() {
+        let opening = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let policy = ClientPolicy {
+            opening_connection_threshold: 1,
+            ..ClientPolicy::default()
+        };
+        let node = node_with_policy(policy, opening.clone());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The open is spawned and not run: nothing awaits on this runtime.
+        runtime.block_on(async {
+            let _ = node.get_connection(0).unwrap_err();
+        });
+        assert_eq!(opening.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(node.connection_pool.total_reserved(), 1);
+
+        drop(runtime);
+        assert_eq!(node.connection_pool.total_reserved(), 0, "the slot");
+        assert_eq!(opening.load(std::sync::atomic::Ordering::Relaxed), 0, "the place");
     }
 
     /// "No limit" written as the largest count: the bound on the sweep used

@@ -176,6 +176,11 @@
     no longer does. At the other end, `max_conns_per_node = 0` built a client that could run no
     command: every one waited out its timeout on an empty pool. `Client::new` now refuses it with
     an `InvalidArgument` error that names the field.
+  * [CLIENT-6081] A background open that never finished, because its task panicked or was dropped
+    with the runtime, kept its place in the count behind
+    `ClientPolicy::opening_connection_threshold` for good. With a threshold set, enough of them
+    stopped every node of the cluster from opening connections in the background. The place is now
+    given back however the open ends.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
