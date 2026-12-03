@@ -235,9 +235,14 @@ enum LeasePlan {
 }
 
 /// The largest capacity of a buffer that is the connection's own. Above it
-/// a buffer is a lease.
+/// a buffer is a lease. The buffer a connection starts with is its own
+/// whatever the threshold.
 const fn own_limit(threshold: usize) -> usize {
-    threshold
+    if threshold > INITIAL_BUFFER_SIZE {
+        threshold
+    } else {
+        INITIAL_BUFFER_SIZE
+    }
 }
 
 /// The plan for a resize to `size` of a buffer of `capacity` bytes.
@@ -3088,6 +3093,27 @@ mod proofs {
         }
     }
 
+    /// B14. A size that fits never takes a buffer; the buffer is given up
+    /// only for a size at or under the threshold, and only where it is
+    /// above both the threshold and the size a connection starts with: the
+    /// buffer of its own is never given up, whatever the threshold.
+    #[kani::proof]
+    fn a_size_that_fits_keeps_the_buffer_unless_a_lease_is_given_up() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        let plan = lease_plan(size, capacity, threshold);
+
+        if size <= capacity {
+            assert!(plan != LeasePlan::Lease);
+        }
+        if plan == LeasePlan::GiveBack {
+            assert!(size <= threshold && capacity > threshold);
+            assert!(capacity > INITIAL_BUFFER_SIZE);
+        }
+        if capacity <= INITIAL_BUFFER_SIZE && size <= capacity {
+            assert!(plan == LeasePlan::Keep);
+        }
+    }
+
     /// B10. A buffer is taken from the pool exactly when the size does not
     /// fit and is above the threshold; so a buffer above the threshold is
     /// never grown in place, where its capacity would stop being a class's.
@@ -3112,6 +3138,37 @@ mod proofs {
         kani::assume(capacity > threshold && capacity > INITIAL_BUFFER_SIZE);
 
         assert!(lease_plan(size, capacity, threshold) == LeasePlan::GiveBack);
+    }
+
+    /// B14. No churn: after a lease or a give-back, the next resize to any
+    /// size that fits what is then held does neither again, unless it
+    /// crosses the threshold the other way.
+    #[kani::proof]
+    fn the_plan_settles() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        let next: usize = kani::any();
+
+        match lease_plan(size, capacity, threshold) {
+            LeasePlan::GiveBack => {
+                // What is kept is small: no size makes it be given up.
+                assert!(lease_plan(next, kept(size), threshold) != LeasePlan::GiveBack);
+            }
+            LeasePlan::Lease => {
+                // The pool gives at least the size asked.
+                let leased: usize = kani::any();
+                kani::assume(leased >= size);
+                if next <= leased && next > threshold {
+                    assert!(lease_plan(next, leased, threshold) == LeasePlan::Keep);
+                }
+            }
+            LeasePlan::Keep => {
+                // Grown in place where the size does not fit: still its own.
+                if size > capacity {
+                    let grown = grown_capacity(size, capacity, threshold);
+                    assert!(lease_plan(next, grown, threshold) != LeasePlan::GiveBack);
+                }
+            }
+        }
     }
 
     /// B14. Growing in place gives room for the size, at least doubles the
@@ -3211,6 +3268,24 @@ mod tests {
         // The returned lease is reused by the next big growth.
         buf.resize_buffer(100_000).unwrap();
         assert_eq!(buf.data_buffer.as_ptr(), leased_ptr);
+    }
+
+    /// A threshold below the size of the buffer a connection starts with must
+    /// not make every resize allocate: the small buffer is not a lease.
+    #[test]
+    fn pooled_resize_of_a_small_buffer_does_not_allocate() {
+        let mut buf = Buffer::with_pool(512, test_pool());
+
+        buf.resize_buffer(100).unwrap();
+        let ptr = buf.data_buffer.as_ptr();
+        for size in [200, 50, 400, 100] {
+            buf.resize_buffer(size).unwrap();
+            assert_eq!(
+                buf.data_buffer.as_ptr(),
+                ptr,
+                "a resize to {size} bytes that fits the buffer must keep it"
+            );
+        }
     }
 
     /// B9, by enumeration (Kani does not finish on it). A buffer with a pool
