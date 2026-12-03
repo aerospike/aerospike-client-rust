@@ -362,6 +362,8 @@ pub struct ClientPolicy {
     /// need only one connection pool per node. Machines with larger number of CPU cores may have
     /// their performance limited by contention for pooled connections. Contention for pooled
     /// connections can be reduced by creating multiple mini connection pools per node.
+    ///
+    /// Default: 1. Zero is taken as 1.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub conn_pools_per_node: u8,
 

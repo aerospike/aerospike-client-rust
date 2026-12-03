@@ -633,7 +633,8 @@ impl ConnectionPool {
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
     ) -> Self {
         let num_conns = policy.max_conns_per_node;
-        let num_queues = policy.conn_pools_per_node;
+        // A pool has at least one queue, whatever the policy says.
+        let num_queues = policy.conn_pools_per_node.max(1);
         let queues = ConnectionPool::initialize_queues(
             num_conns,
             num_queues,
@@ -1433,6 +1434,23 @@ mod tests {
             .make_conn(0)
             .await
             .expect("pool must have capacity after all connections were closed and dropped");
+    }
+    /// `conn_pools_per_node` is a count the caller sets freely; none at all
+    /// used to divide by zero while the capacity was shared out.
+    #[test]
+    fn a_pool_asked_for_no_queues_has_one() {
+        let policy = ClientPolicy {
+            conn_pools_per_node: 0,
+            max_conns_per_node: 3,
+            ..ClientPolicy::default()
+        };
+        let p = ConnectionPool::new(Host::new("some-url", 30000), policy, None, None, None);
+        assert_eq!(p.queues().len(), 1);
+        assert!(p.get(7).is_err(), "an empty pool has no connection, and no panic");
+        let slot = p.reserve_queue(7).expect("a slot is free");
+        assert_eq!(p.total_reserved(), 1);
+        drop(slot);
+        assert_eq!(p.total_reserved(), 0, "a slot dropped unused goes back");
     }
 
     /// A slot is settled once, whichever way it goes: back to the queue when

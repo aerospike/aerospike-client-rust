@@ -167,6 +167,8 @@
   * [CLIENT-6078] With the buffer pool on and `buffer_pool_threshold` under 1024, a connection
     reallocated its buffer on every command, because the 1024 bytes it starts with counted as
     oversized. The connection keeps its own buffer up to 1024 bytes whatever the threshold.
+  * [CLIENT-6079] `Client::new` panicked with a division by zero when
+    `ClientPolicy::conn_pools_per_node` was 0. Zero is now taken as one pool.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -1213,10 +1213,6 @@ impl Node {
     /// Returns the number of connections processed (reaped + refreshed).
     pub(crate) async fn reap_and_refresh_idle_connections(&self) -> usize {
         let policy = &self.client_policy;
-        if policy.conn_pools_per_node == 0 {
-            return 0;
-        }
-
         // Global budget shared across queues: how many may be closed without
         // taking the node below `min_conns_per_node`.
         let mut droppable = self
