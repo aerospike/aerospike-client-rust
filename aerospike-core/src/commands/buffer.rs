@@ -204,6 +204,50 @@ pub struct ParsedFields {
 /// Initial capacity of a (non-pooled) command buffer.
 const INITIAL_BUFFER_SIZE: usize = 1024;
 
+/// The capacity to grow a buffer of its own to, for a size that does not
+/// fit and is at or under the threshold: twice what it has, as a `Vec`
+/// grows.
+const fn grown_capacity(size: usize, capacity: usize, _threshold: usize) -> usize {
+    let doubled = capacity.saturating_mul(2);
+    if doubled < size {
+        size
+    } else {
+        doubled
+    }
+}
+
+/// What a resize does with the allocation of a buffer that leases from the
+/// pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeasePlan {
+    /// The size does not fit and is above the threshold: take a buffer
+    /// from the pool, and give it the one held.
+    Lease,
+    /// A buffer above the threshold is held for a size at or under it:
+    /// give it to the pool and keep a small one.
+    GiveBack,
+    /// Resize the buffer held.
+    Keep,
+}
+
+/// The largest capacity of a buffer that is the connection's own. Above it
+/// a buffer is a lease.
+const fn own_limit(threshold: usize) -> usize {
+    threshold
+}
+
+/// The plan for a resize to `size` of a buffer of `capacity` bytes.
+const fn lease_plan(size: usize, capacity: usize, threshold: usize) -> LeasePlan {
+    let own = own_limit(threshold);
+    if size > capacity && size > threshold {
+        LeasePlan::Lease
+    } else if capacity > own && size <= threshold {
+        LeasePlan::GiveBack
+    } else {
+        LeasePlan::Keep
+    }
+}
+
 // Holds data buffer for the command
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
@@ -345,31 +389,36 @@ impl Buffer {
     /// consecutive large commands run on this connection).
     fn resize_pooled(&mut self, size: usize) {
         let pool = self.pool.as_ref().expect("resize_pooled requires a pool");
-        let capacity = self.data_buffer.capacity();
 
-        if size > capacity && size > self.reclaim_threshold {
-            // Grow into a pooled buffer, preserving current contents.
-            let mut fresh = pool.get(size);
-            fresh.extend_from_slice(&self.data_buffer);
-            fresh.resize(size, 0);
-            let old = std::mem::replace(&mut self.data_buffer, fresh);
-            pool.put(old);
-            return;
+        match lease_plan(size, self.data_buffer.capacity(), self.reclaim_threshold) {
+            LeasePlan::Lease => {
+                // Grow into a pooled buffer, preserving current contents.
+                let mut fresh = pool.get(size);
+                fresh.extend_from_slice(&self.data_buffer);
+                fresh.resize(size, 0);
+                let old = std::mem::replace(&mut self.data_buffer, fresh);
+                pool.put(old);
+            }
+            LeasePlan::GiveBack => {
+                // Shrunk back below the boundary: return the lease, keep a
+                // small connection-owned buffer.
+                let keep = size.min(self.data_buffer.len());
+                let mut small = Vec::with_capacity(size.max(INITIAL_BUFFER_SIZE));
+                small.extend_from_slice(&self.data_buffer[..keep]);
+                small.resize(size, 0);
+                let old = std::mem::replace(&mut self.data_buffer, small);
+                pool.put(old);
+            }
+            LeasePlan::Keep => {
+                let capacity = self.data_buffer.capacity();
+                if size > capacity {
+                    let target = grown_capacity(size, capacity, self.reclaim_threshold);
+                    self.data_buffer
+                        .reserve_exact(target - self.data_buffer.len());
+                }
+                self.data_buffer.resize(size, 0);
+            }
         }
-
-        if capacity > self.reclaim_threshold && size <= self.reclaim_threshold {
-            // Shrunk back below the boundary: return the lease, keep a
-            // small connection-owned buffer.
-            let keep = size.min(self.data_buffer.len());
-            let mut small = Vec::with_capacity(size.max(INITIAL_BUFFER_SIZE));
-            small.extend_from_slice(&self.data_buffer[..keep]);
-            small.resize(size, 0);
-            let old = std::mem::replace(&mut self.data_buffer, small);
-            pool.put(old);
-            return;
-        }
-
-        self.data_buffer.resize(size, 0);
     }
 
     pub(crate) const fn reset_offset(&mut self) {
@@ -2980,6 +3029,93 @@ impl Buffer {
 
         self.end();
         Ok(())
+    }
+}
+
+/// Proofs by Kani (`cargo kani`) of how a buffer leases from the pool: see
+/// `proofs/client/README.md` at the workspace root.
+///
+/// The decision of a resize ([`lease_plan`]) is proved for every size,
+/// capacity and threshold. What a resize then does to the bytes is three
+/// arms of a few `Vec` calls, on which Kani does not finish even for
+/// buffers of five bytes: that part is tested, over every combination of
+/// the sizes around each boundary
+/// (`tests::pooled_and_plain_resize_agree_at_every_boundary`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::net::buffer_pool::TieredBufferPool;
+
+    /// The capacity of the buffer a `GiveBack` leaves.
+    const fn kept(size: usize) -> usize {
+        if size > INITIAL_BUFFER_SIZE {
+            size
+        } else {
+            INITIAL_BUFFER_SIZE
+        }
+    }
+
+    /// B10. A buffer is taken from the pool exactly when the size does not
+    /// fit and is above the threshold; so a buffer above the threshold is
+    /// never grown in place, where its capacity would stop being a class's.
+    #[kani::proof]
+    fn a_size_above_the_threshold_that_does_not_fit_is_leased() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        let plan = lease_plan(size, capacity, threshold);
+
+        assert!((plan == LeasePlan::Lease) == (size > capacity && size > threshold));
+        // Growing in place is for sizes at or under the threshold only.
+        if plan == LeasePlan::Keep && size > capacity {
+            assert!(size <= threshold);
+        }
+    }
+
+    /// B11. Nothing above the threshold is held for a size at or under it,
+    /// but the buffer a connection starts with.
+    #[kani::proof]
+    fn a_lease_is_given_up_for_a_small_size() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        kani::assume(size <= threshold);
+        kani::assume(capacity > threshold && capacity > INITIAL_BUFFER_SIZE);
+
+        assert!(lease_plan(size, capacity, threshold) == LeasePlan::GiveBack);
+    }
+
+    /// B15. A buffer that is dropped gives what it holds to the pool, once:
+    /// the pool keeps it where it is of a class. A pool of the classes 2
+    /// and 4, any length in the buffer.
+    fn drop_gives_the_buffer_back(capacity: usize) {
+        let pool = TieredBufferPool::for_proofs();
+        let mut buffer = Buffer::with_pool(kani::any(), pool.clone());
+        let len: usize = kani::any();
+        kani::assume(len <= capacity);
+        let mut data = vec![0u8; capacity];
+        // SAFETY: within what was allocated and written.
+        unsafe { data.set_len(len) };
+        buffer.data_buffer = data;
+
+        drop(buffer);
+
+        assert!(pool.held(2) == usize::from(capacity == 2));
+        assert!(pool.held(4) == usize::from(capacity == 4));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn drop_gives_a_small_lease_back() {
+        drop_gives_the_buffer_back(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn drop_gives_a_large_lease_back() {
+        drop_gives_the_buffer_back(4);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn drop_of_a_buffer_of_no_class_gives_nothing() {
+        drop_gives_the_buffer_back(3);
     }
 }
 

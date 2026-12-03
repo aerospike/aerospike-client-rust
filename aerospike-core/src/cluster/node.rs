@@ -865,7 +865,7 @@ impl Node {
             return;
         }
 
-        let Some(queue) = self.connection_pool.reserve_queue(usize::from(hint)) else {
+        let Some(slot) = self.connection_pool.reserve_queue(usize::from(hint)) else {
             if threshold > 0 {
                 opening.fetch_sub(1, Ordering::Relaxed);
             }
@@ -874,15 +874,16 @@ impl Node {
 
         let fill_error = self.conn_fill_error.clone();
         aerospike_rt::spawn(async move {
-            // The slot was reserved above; settle it either way. `make_conn`
-            // records the attempt/success/failure connection metrics itself.
-            let outcome = match queue.make_conn().await {
+            // The slot was reserved above; it goes back to its queue unless
+            // a connection is parked on it. `make_conn` records the
+            // attempt/success/failure connection metrics itself.
+            let outcome = match slot.queue().make_conn().await {
                 Ok(conn) => {
-                    queue.put_back(conn);
+                    slot.park(conn);
                     None
                 }
                 Err(err) => {
-                    queue.reduce_capacity();
+                    drop(slot);
                     Some(err)
                 }
             };
@@ -1249,18 +1250,18 @@ impl Node {
         let mut queues_without_work = 0;
         for queue in queues.iter().cycle().take(max_probe_attempts) {
             match queue.inspect_tail(droppable > 0, expiry_horizon) {
-                Some(TailVerdict::Retire(conn)) => {
+                Some(TailVerdict::Retire(conn, slot)) => {
                     drop(conn);
-                    queue.reduce_capacity();
+                    drop(slot);
                     droppable = droppable.saturating_sub(1);
                     self.metrics.incr_connections_closed(CloseReason::Idle);
                     total_processed += 1;
                     queues_without_work = 0;
                 }
-                Some(TailVerdict::KeepAlive(conn)) => {
+                Some(TailVerdict::KeepAlive(conn, slot)) => {
                     // Probe runs concurrently from here; pool mutation waits below.
-                    // The queue stays outside the task so its slot can be freed
-                    // even if the task dies.
+                    // The slot stays outside the task so that it is freed
+                    // even if the task dies, or if this pass does.
                     let pp = probe_policy;
                     let handle = aerospike_rt::spawn(async move {
                         let mut conn = conn;
@@ -1269,7 +1270,7 @@ impl Node {
                             Err(_) => None,
                         }
                     });
-                    probe_handles.push((queue.clone(), handle));
+                    probe_handles.push((slot, handle));
                     queues_without_work = 0;
                 }
                 // Settled (front is fresh, so everything behind it is fresher) or
@@ -1288,11 +1289,11 @@ impl Node {
         // been running since spawn, so awaiting them in order costs only the
         // slowest one. A healed connection re-pools into its own queue, and a
         // failed one frees that queue's reserved slot.
-        for (queue, handle) in probe_handles {
+        for (slot, handle) in probe_handles {
             if let Some(conn) = await_spawned_task(handle).await {
-                queue.put_back(conn);
+                slot.park(conn);
             } else {
-                queue.reduce_capacity();
+                drop(slot);
                 self.metrics.incr_connections_closed(CloseReason::Error);
             }
             total_processed += 1;

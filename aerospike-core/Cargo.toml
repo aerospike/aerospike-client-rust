@@ -110,3 +110,11 @@ aerospike = { path = "../", default-features = false, features = ["async"] }
 aerospike-macro = { workspace = true }
 tokio = { version = "1.53.2", features = ["full"] }
 webpki-roots = "1"
+
+[target.'cfg(aerospike_loom)'.dependencies]
+loom = "0.7"
+
+# `kani` is set by the Kani model checker (`cargo kani`), `aerospike_loom` by
+# the loom runs: see `proofs/client/README.md` at the workspace root.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(aerospike_loom)'] }

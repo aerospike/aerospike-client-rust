@@ -14,18 +14,17 @@
 // the License.
 
 use std::ops::{Deref, DerefMut, Drop};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::commands::admin_command::SessionInfo;
 use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, OpenFailure};
 use crate::net::connection::{ConnectPhase, IdleStatus};
+use crate::net::sync::{self, AtomicUsize, Mutex, Ordering};
 use crate::net::{Connection, ConnectionState, Host};
 use crate::policy::ClientPolicy;
 use aerospike_rt::time::Instant;
 use std::collections::VecDeque;
-use std::sync::Mutex;
 
 /// Why one `try_make_conn` attempt failed. Only the authentication phase is
 /// worth distinguishing: under `for_login_only` it is the one failure a fresh
@@ -53,17 +52,161 @@ pub struct LoginOnly {
     pub session: Option<SessionInfo>,
 }
 
+/// The accounting of one queue: the idle items, and the count of slots in
+/// use. A slot is in use from the moment it is reserved until it is released,
+/// whether its item is idle here, out with a caller, or still being made.
+///
+/// At every moment `idle items <= reserved <= capacity`, provided each caller
+/// keeps the two rules of a slot: an item is parked only by the holder of a
+/// reserved slot, and a slot is released once, by its holder, when no item
+/// stands for it any more. [`Slot`] keeps the rules for the code that opens
+/// connections.
+///
+/// Generic so that the proofs can hold a token in place of a connection: see
+/// `proofs/client/README.md` at the workspace root.
+#[derive(Debug)]
+struct Slots<C> {
+    idle: Mutex<VecDeque<C>>,
+    reserved: AtomicUsize,
+    capacity: usize,
+}
+
+impl<C> Slots<C> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            idle: Mutex::new(VecDeque::with_capacity(capacity)),
+            reserved: AtomicUsize::new(0),
+            capacity,
+        }
+    }
+
+    /// Takes one slot if one is free.
+    fn try_reserve(&self) -> bool {
+        let capacity = self.capacity;
+        self.reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+                (reserved < capacity).then_some(reserved + 1)
+            })
+            .is_ok()
+    }
+
+    /// Gives one slot up.
+    fn release(&self) {
+        let _ = self
+            .reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
+                reserved.checked_sub(1)
+            });
+    }
+
+    fn reserved(&self) -> usize {
+        self.reserved.load(Ordering::Acquire)
+    }
+
+    fn len(&self) -> usize {
+        sync::lock(&self.idle).len()
+    }
+
+    /// Takes the item parked last. Its slot stays reserved, now the caller's.
+    fn take_newest(&self) -> Option<C> {
+        sync::lock(&self.idle).pop_back()
+    }
+
+    /// Parks an item on the slot its caller holds. Gives the item back when
+    /// the queue is full, which the rules of a slot rule out.
+    fn park(&self, item: C) -> std::result::Result<(), C> {
+        let mut idle = sync::lock(&self.idle);
+        if idle.len() < self.capacity {
+            idle.push_back(item);
+            Ok(())
+        } else {
+            Err(item)
+        }
+    }
+
+    /// Takes every idle item, oldest first. Their slots stay reserved, now
+    /// the caller's.
+    fn drain(&self) -> Vec<C> {
+        sync::lock(&self.idle).drain(..).collect()
+    }
+
+    /// Takes the item parked first if `wanted` says so; its slot stays
+    /// reserved, now the caller's. A queue in use by another caller at this
+    /// moment is not waited for.
+    fn try_take_oldest_if(&self, wanted: impl FnOnce(&C) -> bool) -> Oldest<C> {
+        let Some(mut idle) = sync::try_lock(&self.idle) else {
+            return Oldest::InUse;
+        };
+        if idle.front().is_some_and(wanted) {
+            idle.pop_front().map_or(Oldest::Left, Oldest::Taken)
+        } else {
+            Oldest::Left
+        }
+    }
+}
+
+/// What [`Slots::try_take_oldest_if`] did.
+#[derive(Debug, PartialEq, Eq)]
+enum Oldest<C> {
+    /// Another caller holds the queue: it was not looked at.
+    InUse,
+    /// The queue is empty, or its oldest item was not wanted.
+    Left,
+    Taken(C),
+}
+
+/// Queue `index`'s share of `num_conns` connections among `num_queues`
+/// queues: an equal share, and one more for the first queues while the
+/// division leaves a remainder. The shares add up to `num_conns`.
+const fn queue_capacity(num_conns: usize, num_queues: usize, index: usize) -> usize {
+    let share = num_conns / num_queues;
+    if index < num_conns % num_queues {
+        share + 1
+    } else {
+        share
+    }
+}
+
+/// The queue looked at after queue `index`, going round.
+const fn next_queue(index: usize, num_queues: usize) -> usize {
+    if index + 1 >= num_queues {
+        0
+    } else {
+        index + 1
+    }
+}
+
+/// What tend does with a queue's oldest connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailAction {
+    Leave,
+    Retire,
+    KeepAlive,
+}
+
+/// `may_retire`: closing one more connection keeps the node at or above
+/// `min_conns_per_node`.
+const fn tail_action(status: IdleStatus, may_retire: bool) -> TailAction {
+    match status {
+        // Surplus retires when its own clock runs out.
+        IdleStatus::Expired if may_retire => TailAction::Retire,
+        // Floor-protected and expired (a missed pass) or about to expire:
+        // heal it. Never reached while retiring is still allowed, so a
+        // probe can never renew a clock the pool is waiting on.
+        IdleStatus::Expired | IdleStatus::ExpiringSoon if !may_retire => TailAction::KeepAlive,
+        // Fresh, or expiring surplus, which is left to age out.
+        _ => TailAction::Leave,
+    }
+}
+
 #[derive(Debug)]
 struct SharedQueue {
-    connections: Mutex<VecDeque<Connection>>,
-    // Total number of connections associated with the queue.
-    // These connections may be in flight and not in the queue.
-    reserved: AtomicUsize,
+    /// The idle connections and the count of slots in use.
+    slots: Slots<Connection>,
     /// Connections currently handed to a background timeout-recovery task
     /// (they keep their `reserved` slot meanwhile). Read at snapshot time as
     /// the `connections_recovering` gauge.
     recovering: AtomicUsize,
-    capacity: usize,
     host: Host,
     policy: ClientPolicy,
     hashed_pass: Option<String>,
@@ -101,10 +244,8 @@ impl Queue {
         let hashed_pass = policy.hashed_pass().ok().flatten();
         let session = Mutex::new(login_only.as_ref().and_then(|l| l.session.clone()));
         let shared = SharedQueue {
-            connections: Mutex::new(VecDeque::with_capacity(capacity)),
-            reserved: AtomicUsize::new(0),
+            slots: Slots::new(capacity),
             recovering: AtomicUsize::new(0),
-            capacity,
             host,
             policy,
             hashed_pass,
@@ -124,30 +265,37 @@ impl Queue {
     /// Checks if the queue has capacity for another connection.
     /// If so, it will increase the reserved value by one and return true.
     /// Otherwise, return false.
+    ///
+    /// The caller then owes the queue one `put_back` or one
+    /// `reduce_capacity`. Prefer [`reserve`](Self::reserve), which cannot
+    /// forget.
     pub fn reserve_capacity(&self) -> bool {
-        let capacity = self.0.capacity;
-        self.0
-            .reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
-                (reserved < capacity).then_some(reserved + 1)
-            })
-            .is_ok()
+        self.0.slots.try_reserve()
     }
 
-    /// Decreases the reserved value by one, opening up capacity for more connections.
+    /// Takes one slot if one is free. The slot is given back when the
+    /// [`Slot`] is dropped, unless a connection was put on it first.
+    pub fn reserve(&self) -> Option<Slot> {
+        self.reserve_capacity().then(|| self.adopt_slot())
+    }
+
+    /// A [`Slot`] for a slot that is already reserved and that the caller
+    /// holds: that of a connection it took out of the queue.
+    fn adopt_slot(&self) -> Slot {
+        Slot {
+            queue: self.clone(),
+            held: true,
+        }
+    }
+
     #[cfg(test)]
     fn reserved(&self) -> usize {
-        self.0.reserved.load(Ordering::Acquire)
+        self.0.slots.reserved()
     }
 
     /// Decreases the reserved value by one, opening up capacity for more connections.
     pub fn reduce_capacity(&self) {
-        let _ = self
-            .0
-            .reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
-                reserved.checked_sub(1)
-            });
+        self.0.slots.release();
     }
 
     /// Creates a new connection based on the queue's `ClientPolicy`.
@@ -184,21 +332,12 @@ impl Queue {
         // Snapshot the current session under the lock, then drop the guard
         // before any await so the mutex doesn't get held across .await
         // points (it's a std::sync::Mutex, not async-aware).
-        let guard = self
-            .0
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = sync::lock(&self.0.session);
         guard.as_ref().filter(|s| !s.is_expired()).cloned()
     }
 
     fn store_session(&self, session: SessionInfo) {
-        let mut guard = self
-            .0
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(session);
+        *sync::lock(&self.0.session) = Some(session);
     }
 
     /// Performs the credential exchange over a short-lived TLS connection to
@@ -272,12 +411,7 @@ impl Queue {
                     conn.attach_buffer_pool(pool.clone());
                 }
                 if let Some(s) = fresh_session {
-                    let mut guard = self
-                        .0
-                        .session
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = Some(s);
+                    *sync::lock(&self.0.session) = Some(s);
                 }
                 if let Some(metrics) = self.metrics() {
                     metrics.incr_connections_successful();
@@ -318,60 +452,40 @@ impl Queue {
 
     /// Takes a connection out of the queue.
     pub fn get(&self) -> Result<PooledConnection> {
-        let connection;
-        loop {
-            let mut connections = self
-                .0
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // LIFO: the most recently returned connection is the freshest and
-            // the most likely to be healthy. Retirement of idle connections is
-            // tend's job exclusively (it holds the min-conns budget); checkout
-            // checks health only.
-            if let Some(conn) = connections.pop_back() {
-                drop(connections);
-                // A server restart leaves the pool full of sockets the peer has
-                // already closed. Handing one to a command makes it fail on its
-                // first read (`early eof`) and burn a retry, so discard it here
-                // and take the next one.
-                if !conn.is_alive() {
-                    if let Some(metrics) = self.metrics() {
-                        metrics.incr_connections_closed(CloseReason::Error);
-                    }
-                    drop(conn);
-                    self.reduce_capacity();
-                    continue;
-                }
-                connection = conn;
-                break;
+        // LIFO: the most recently returned connection is the freshest and
+        // the most likely to be healthy. Retirement of idle connections is
+        // tend's job exclusively (it holds the min-conns budget); checkout
+        // checks health only.
+        while let Some(conn) = self.0.slots.take_newest() {
+            // The connection's slot is now this caller's.
+            let slot = self.adopt_slot();
+            // A server restart leaves the pool full of sockets the peer has
+            // already closed. Handing one to a command makes it fail on its
+            // first read (`early eof`) and burn a retry, so discard it here
+            // and take the next one.
+            if conn.is_alive() {
+                return Ok(slot.lend(conn));
             }
-            return Err(Error::no_more_connections());
+            if let Some(metrics) = self.metrics() {
+                metrics.incr_connections_closed(CloseReason::Error);
+            }
         }
-        Ok(PooledConnection {
-            queue: self.clone(),
-            conn: Some(connection),
-        })
+        Err(Error::no_more_connections())
     }
 
     /// Puts the connection back into the queue.
     /// Putting back a connection in the queue does not reserve capacity.
     /// You should reserve capacity before putting back the connection in the queue.
     pub fn put_back(&self, conn: Connection) {
-        let mut connections = self
-            .0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if conn.state == ConnectionState::Ready && connections.len() < self.0.capacity {
-            connections.push_back(conn);
-        } else {
-            if conn.state == ConnectionState::Ready {
-                if let Some(metrics) = self.metrics() {
-                    metrics.incr_connections_closed(CloseReason::PoolOverflow);
-                }
+        if conn.state != ConnectionState::Ready {
+            drop(conn);
+            self.reduce_capacity();
+            return;
+        }
+        if let Err(conn) = self.0.slots.park(conn) {
+            if let Some(metrics) = self.metrics() {
+                metrics.incr_connections_closed(CloseReason::PoolOverflow);
             }
-            drop(connections);
             drop(conn);
             self.reduce_capacity();
         }
@@ -382,30 +496,19 @@ impl Queue {
     /// `closed_connections` with the node-removed reason. Connections out on
     /// loan are untouched; they settle through `PooledConnection::drop`.
     pub fn clear(&self) {
-        let drained: Vec<Connection> = {
-            let mut connections = self
-                .0
-                .connections
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            connections.drain(..).collect()
-        };
-        for mut conn in drained {
+        for mut conn in self.0.slots.drain() {
+            let slot = self.adopt_slot();
             conn.close();
             if let Some(metrics) = self.metrics() {
                 metrics.incr_connections_closed(CloseReason::NodeRemoved);
             }
-            self.reduce_capacity();
+            drop(slot);
         }
     }
 
     /// Returns the current number of connection in the queue.
     pub fn num_conns(&self) -> usize {
-        self.0
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.0.slots.len()
     }
 
     /// Connections from this queue currently in background timeout recovery.
@@ -414,10 +517,9 @@ impl Queue {
     }
 
     /// Reserved count: total connections owned by this queue, including
-    /// ones currently out on loan to callers. Reaped conns must have
-    /// [`reduce_capacity`] called separately to release their slot.
+    /// ones currently out on loan to callers.
     pub fn reserved_count(&self) -> usize {
-        self.0.reserved.load(Ordering::Acquire)
+        self.0.slots.reserved()
     }
 
     /// Inspect the oldest pooled connection and, when it needs attention,
@@ -428,32 +530,73 @@ impl Queue {
     /// this tend.
     ///
     /// The pool is LIFO (`get` and `put_back` both work the back), so the
-    /// front is always the least recently used connection: once it is
-    /// `Fresh`, everything behind it is fresher.
+    /// front is the connection that has been idle longest. Its deadline is
+    /// the earliest in the queue to within the time a command spends between
+    /// its last read and the return of its connection (the deadline is set
+    /// at the read, the order at the return). A connection that expires
+    /// behind a fresher front is retired once the front has gone, or is
+    /// taken by a command first.
     pub(crate) fn inspect_tail(
         &self,
         may_retire: bool,
         expiry_horizon: std::time::Duration,
     ) -> Option<TailVerdict> {
-        let mut connections = self.0.connections.try_lock().ok()?;
-        let Some(oldest) = connections.front() else {
-            return Some(TailVerdict::Settled);
-        };
-        let verdict = match oldest.idle_status(Instant::now(), expiry_horizon) {
-            // Surplus retires when its own clock runs out.
-            IdleStatus::Expired if may_retire => {
-                TailVerdict::Retire(connections.pop_front().unwrap())
+        let mut action = TailAction::Leave;
+        let taken = self.0.slots.try_take_oldest_if(|oldest| {
+            action = tail_action(oldest.idle_status(Instant::now(), expiry_horizon), may_retire);
+            action != TailAction::Leave
+        });
+        match (taken, action) {
+            (Oldest::InUse, _) => None,
+            (Oldest::Left, _) => Some(TailVerdict::Settled),
+            (Oldest::Taken(conn), TailAction::Retire) => {
+                Some(TailVerdict::Retire(conn, self.adopt_slot()))
             }
-            // Floor-protected and expired (a missed pass) or about to expire:
-            // heal it. Never reached while retiring is still allowed, so a
-            // probe can never renew a clock the pool is waiting on.
-            IdleStatus::Expired | IdleStatus::ExpiringSoon if !may_retire => {
-                TailVerdict::KeepAlive(connections.pop_front().unwrap())
-            }
-            // Fresh — or expiring surplus, which is left to age out.
-            _ => TailVerdict::Settled,
-        };
-        Some(verdict)
+            (Oldest::Taken(conn), _) => Some(TailVerdict::KeepAlive(conn, self.adopt_slot())),
+        }
+    }
+}
+
+/// One slot of a queue, reserved and not yet settled. Dropping it gives the
+/// slot back, so that code which reserves and then fails, panics or is
+/// cancelled cannot leave the queue one connection short for good. Putting a
+/// connection on the slot ([`park`](Self::park), [`lend`](Self::lend)) hands
+/// the slot on with the connection.
+#[derive(Debug)]
+#[must_use = "dropping a slot gives it back to the queue"]
+pub struct Slot {
+    queue: Queue,
+    held: bool,
+}
+
+impl Slot {
+    /// Parks an idle connection on the slot.
+    pub fn park(mut self, conn: Connection) {
+        self.held = false;
+        self.queue.put_back(conn);
+    }
+
+    /// Hands the slot's connection to a caller; the slot is settled when the
+    /// caller drops it.
+    pub fn lend(mut self, conn: Connection) -> PooledConnection {
+        self.held = false;
+        PooledConnection {
+            queue: self.queue.clone(),
+            conn: Some(conn),
+        }
+    }
+
+    /// The queue the slot belongs to.
+    pub const fn queue(&self) -> &Queue {
+        &self.queue
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.held {
+            self.queue.reduce_capacity();
+        }
     }
 }
 
@@ -462,10 +605,11 @@ impl Queue {
 pub enum TailVerdict {
     /// The tail needs no attention; everything behind it is fresher.
     Settled,
-    /// Expired surplus, taken out of the queue: close it.
-    Retire(Connection),
-    /// Expired or expiring but floor-protected, taken out: probe and re-pool.
-    KeepAlive(Connection),
+    /// Expired surplus, taken out of the queue with its slot: close it.
+    Retire(Connection, Slot),
+    /// Expired or expiring but floor-protected, taken out with its slot:
+    /// probe and re-pool.
+    KeepAlive(Connection, Slot),
 }
 
 impl Clone for Queue {
@@ -512,17 +656,10 @@ impl ConnectionPool {
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
     ) -> Vec<Queue> {
         let num_queues = usize::from(num_queues);
-        let max = num_conns / num_queues;
-        let mut rem = num_conns % num_queues;
         let mut queues = Vec::with_capacity(num_queues);
-        for _ in 0..num_queues {
-            let mut capacity = max;
-            if rem > 0 {
-                capacity += 1;
-                rem -= 1;
-            }
+        for index in 0..num_queues {
             queues.push(Queue::with_capacity(
-                capacity,
+                queue_capacity(num_conns, num_queues, index),
                 host.clone(),
                 policy.clone(),
                 login_only.clone(),
@@ -571,10 +708,7 @@ impl ConnectionPool {
             let mut i = usize::from(hint % self.num_queues);
             loop {
                 let connection = self.queues[i].get();
-                i += 1;
-                if i >= self.queues.len() {
-                    i = 0;
-                }
+                i = next_queue(i, self.queues.len());
                 if matches!(&connection, Err(e) if matches!(e.kind(), crate::ErrorKind::NoMoreConnections))
                 {
                     attempts -= 1;
@@ -594,24 +728,13 @@ impl ConnectionPool {
         let mut attempts = self.num_queues;
         let mut i = hint % num_queues;
         loop {
-            let queue = &self.queues[i % num_queues];
-            i += 1;
-            if i >= self.queues.len() {
-                i = 0;
-            }
-            if queue.reserve_capacity() {
-                match queue.make_conn().await {
-                    Ok(conn) => {
-                        return Ok(PooledConnection {
-                            queue: queue.clone(),
-                            conn: Some(conn),
-                        });
-                    }
-                    Err(e) => {
-                        queue.reduce_capacity();
-                        return Err(e);
-                    }
-                }
+            let queue = &self.queues[i];
+            i = next_queue(i, num_queues);
+            // The slot goes back to the queue if the open fails, and also if
+            // this future is dropped while the open is under way.
+            if let Some(slot) = queue.reserve() {
+                let conn = queue.make_conn().await?;
+                return Ok(slot.lend(conn));
             }
             attempts -= 1;
             if attempts == 0 {
@@ -625,22 +748,18 @@ impl ConnectionPool {
     }
 
     /// Reserves a connection slot on the first queue (starting from `hint`)
-    /// that has capacity, returning a clone of that queue. The caller owns the
-    /// reserved slot: it must eventually `put_back` a connection or call
-    /// `reduce_capacity`. Returns `None` when every queue is at capacity
-    /// (pool exhausted — all slots hold live or in-flight connections).
-    pub fn reserve_queue(&self, hint: usize) -> Option<Queue> {
+    /// that has capacity. The slot is given back when the returned [`Slot`]
+    /// is dropped, unless a connection is put on it. Returns `None` when
+    /// every queue is at capacity (pool exhausted — all slots hold live or
+    /// in-flight connections).
+    pub fn reserve_queue(&self, hint: usize) -> Option<Slot> {
         let num_queues = usize::from(self.num_queues);
         let mut i = hint % num_queues;
         for _ in 0..num_queues {
-            let queue = &self.queues[i % num_queues];
-            i += 1;
-            if i >= self.queues.len() {
-                i = 0;
+            if let Some(slot) = self.queues[i].reserve() {
+                return Some(slot);
             }
-            if queue.reserve_capacity() {
-                return Some(queue.clone());
-            }
+            i = next_queue(i, num_queues);
         }
         None
     }
@@ -1132,7 +1251,7 @@ mod tests {
         // Simulate a caller that already holds a reserved slot (e.g. via
         // make_conn which reserves before connecting) but tries to put_back
         // into a full queue. Manually bump reserved to emulate.
-        q.0.reserved.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        q.0.slots.reserved.fetch_add(1, super::Ordering::AcqRel);
         assert_eq!(q.reserved(), 3);
 
         q.put_back(overflow);
@@ -1283,9 +1402,9 @@ mod tests {
         );
 
         // Releasing a slot makes it reservable again.
-        q0.reduce_capacity();
+        drop(q0);
         assert!(p.reserve_queue(0).is_some());
-        q1.reduce_capacity();
+        drop(q1);
     }
 
     // Tests the Drop/Closed path — Netsocket::TestDummy bypasses TCP so the
@@ -1314,5 +1433,521 @@ mod tests {
             .make_conn(0)
             .await
             .expect("pool must have capacity after all connections were closed and dropped");
+    }
+
+    /// A slot is settled once, whichever way it goes: back to the queue when
+    /// it is dropped, on with the connection when one is put on it.
+    #[aerospike_macro::test]
+    async fn a_slot_is_settled_once_whichever_way_it_goes() {
+        let host = Host::new("some-url", 30000);
+        let policy = ClientPolicy {
+            max_conns_per_node: 2,
+            ..ClientPolicy::default()
+        };
+        let q = Queue::with_capacity(2, host.clone(), policy.clone(), None, None, None);
+        let conn = || async { Connection::new(&host, &policy, None).await.unwrap() };
+
+        // Parked: the connection is idle and holds the slot.
+        q.reserve().expect("free").park(conn().await);
+        assert_eq!((q.reserved(), q.num_conns()), (1, 1));
+
+        // Lent: the slot is settled when the caller is done.
+        let lent = q.reserve().expect("free").lend(conn().await);
+        assert_eq!((q.reserved(), q.num_conns()), (2, 1));
+        assert!(q.reserve().is_none(), "the queue is full");
+        drop(lent);
+        assert_eq!((q.reserved(), q.num_conns()), (2, 2));
+
+        // Taken out and closed: the slot goes back.
+        let mut taken = q.get().expect("idle");
+        taken.invalidate();
+        drop(taken);
+        assert_eq!((q.reserved(), q.num_conns()), (1, 1));
+
+        // Parked in a state the queue does not keep: the slot goes back.
+        let mut broken = conn().await;
+        broken.state = ConnectionState::Closed;
+        q.reserve().expect("free").park(broken);
+        assert_eq!((q.reserved(), q.num_conns()), (1, 1));
+
+        q.clear();
+        assert_eq!((q.reserved(), q.num_conns()), (0, 0));
+    }
+
+    /// A caller that stops waiting for an open, as a task dropped at
+    /// shutdown or a panic on the way does, used to keep the slot for good.
+    #[aerospike_macro::test]
+    async fn an_open_that_is_abandoned_gives_its_slot_back() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+
+        let policy = ClientPolicy {
+            max_conns_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        let p = ConnectionPool::new(Host::new("some-url", 30000), policy, None, None, None);
+
+        // The moment between the reservation and the connection, held open.
+        let slot = p.reserve_queue(0).expect("free");
+        let mut abandoned = Box::pin(async move {
+            let _slot = slot;
+            std::future::pending::<()>().await;
+        });
+        let waker = futures::task::noop_waker();
+        assert!(matches!(
+            abandoned.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        ));
+        assert_eq!(p.total_reserved(), 1);
+        drop(abandoned);
+        assert_eq!(p.total_reserved(), 0);
+        let _c = p.make_conn(0).await.expect("the slot is free again");
+    }
+
+    /// The queues' shares add up to the limit and are within one of each
+    /// other, for every number of queues and a range of limits that includes
+    /// the largest.
+    #[test]
+    fn the_capacity_is_shared_out_whole() {
+        let limits = (0..=1024).chain(usize::MAX - 1024..=usize::MAX);
+        for num_conns in limits {
+            for num_queues in 1..=255usize {
+                let shares = (0..num_queues).map(|i| super::queue_capacity(num_conns, num_queues, i));
+                let (mut total, mut least, mut most) = (0usize, usize::MAX, 0);
+                for share in shares {
+                    total = total.checked_add(share).expect("the shares fit the limit");
+                    least = least.min(share);
+                    most = most.max(share);
+                }
+                assert_eq!(total, num_conns, "{num_conns} among {num_queues}");
+                assert!(most - least <= 1, "{num_conns} among {num_queues}");
+            }
+        }
+    }
+}
+
+/// Every interleaving of a few threads on one queue's accounting: see
+/// `proofs/client/README.md` at the workspace root.
+#[cfg(all(test, aerospike_loom))]
+mod loom_tests {
+    use super::{ClientPolicy, Host, Oldest, Queue, Slots};
+    use loom::sync::Arc;
+    use loom::thread;
+
+    /// Three callers want a slot of a queue of two: two get one, whatever the
+    /// order.
+    #[test]
+    fn loom_reservations_never_pass_the_capacity() {
+        loom::model(|| {
+            let slots = Arc::new(Slots::<usize>::new(2));
+            let callers: Vec<_> = (0..3)
+                .map(|_| {
+                    let slots = slots.clone();
+                    thread::spawn(move || usize::from(slots.try_reserve()))
+                })
+                .collect();
+            let reserved: usize = callers.into_iter().map(|c| c.join().unwrap()).sum();
+            assert_eq!(reserved, 2);
+            assert_eq!(slots.reserved(), 2);
+        });
+    }
+
+    /// Two callers want the one slot of a queue: one gets it, and the item
+    /// it parks on the slot is kept.
+    #[test]
+    fn loom_an_item_parked_on_a_held_slot_is_kept() {
+        loom::model(|| {
+            let slots = Arc::new(Slots::<usize>::new(1));
+            let callers: Vec<_> = (0..2)
+                .map(|id| {
+                    let slots = slots.clone();
+                    thread::spawn(move || {
+                        if slots.try_reserve() {
+                            assert!(slots.park(id).is_ok(), "a held slot has room");
+                        }
+                    })
+                })
+                .collect();
+            for caller in callers {
+                caller.join().unwrap();
+            }
+            assert_eq!((slots.reserved(), slots.len()), (1, 1));
+        });
+    }
+
+    /// One caller opens and parks, one takes and closes, one clears the
+    /// queue, as a node removed under load: no slot is lost and none is
+    /// given back twice, so the count ends at the number of idle items.
+    #[test]
+    fn loom_parking_taking_and_clearing_keep_the_count() {
+        loom::model(|| {
+            let slots = Arc::new(Slots::<usize>::new(2));
+            assert!(slots.try_reserve());
+            assert!(slots.park(0).is_ok());
+
+            let opener = {
+                let slots = slots.clone();
+                thread::spawn(move || {
+                    if slots.try_reserve() {
+                        assert!(slots.park(1).is_ok(), "a held slot has room");
+                    }
+                })
+            };
+            let taker = {
+                let slots = slots.clone();
+                thread::spawn(move || {
+                    if slots.take_newest().is_some() {
+                        slots.release();
+                    }
+                })
+            };
+            let clearer = {
+                let slots = slots.clone();
+                thread::spawn(move || {
+                    for _ in slots.drain() {
+                        slots.release();
+                    }
+                })
+            };
+            opener.join().unwrap();
+            taker.join().unwrap();
+            clearer.join().unwrap();
+            assert_eq!(slots.reserved(), slots.len());
+        });
+    }
+
+    /// A connection out with a caller comes back while tend looks at the
+    /// oldest one: tend either sees the queue or skips it, and the count
+    /// holds either way.
+    #[test]
+    fn loom_the_idle_sweep_and_a_return_keep_the_count() {
+        loom::model(|| {
+            let slots = Arc::new(Slots::<usize>::new(2));
+            assert!(slots.try_reserve());
+            assert!(slots.park(0).is_ok());
+            assert!(slots.try_reserve()); // out with a caller
+
+            let returning = {
+                let slots = slots.clone();
+                thread::spawn(move || assert!(slots.park(1).is_ok(), "a held slot has room"))
+            };
+            let sweep = {
+                let slots = slots.clone();
+                thread::spawn(move || {
+                    if let Oldest::Taken(oldest) = slots.try_take_oldest_if(|_| true) {
+                        assert_eq!(oldest, 0, "the oldest is the one parked first");
+                        slots.release();
+                    }
+                })
+            };
+            returning.join().unwrap();
+            sweep.join().unwrap();
+            assert_eq!(slots.reserved(), slots.len());
+        });
+    }
+
+    /// Two callers race for the one slot of a real queue and give it up
+    /// unused: the slot is free at the end, and was never held twice.
+    #[test]
+    fn loom_a_slot_dropped_unused_goes_back_once() {
+        loom::model(|| {
+            let policy = ClientPolicy::default();
+            let queue = Queue::with_capacity(1, Host::new("h", 3000), policy, None, None, None);
+            let callers: Vec<_> = (0..2)
+                .map(|_| {
+                    let queue = queue.clone();
+                    thread::spawn(move || {
+                        if let Some(slot) = queue.reserve() {
+                            assert_eq!(queue.reserved_count(), 1);
+                            drop(slot);
+                        }
+                    })
+                })
+                .collect();
+            for caller in callers {
+                caller.join().unwrap();
+            }
+            assert_eq!(queue.reserved_count(), 0);
+            assert!(queue.reserve().is_some());
+        });
+    }
+}
+
+/// Proofs by the Kani model checker: see `proofs/client/README.md` at the
+/// workspace root. The queue's accounting holds a token in place of a
+/// connection, and is checked from every state within its invariant
+/// (`idle items <= reserved <= capacity`) rather than along sequences of
+/// calls.
+#[cfg(kani)]
+mod proofs {
+    use super::{
+        next_queue, queue_capacity, sync, tail_action, IdleStatus, Oldest, Ordering, Slots,
+        TailAction,
+    };
+
+    const CAPACITY: usize = 2;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Token(u8);
+
+    /// Any queue of two slots within the invariant, with the number of idle
+    /// items and of reserved slots it was built with.
+    fn any_slots() -> (Slots<Token>, usize, usize) {
+        let slots = Slots::new(CAPACITY);
+        let len: usize = kani::any();
+        let reserved: usize = kani::any();
+        kani::assume(len <= reserved && reserved <= CAPACITY);
+        {
+            let mut idle = sync::lock(&slots.idle);
+            if len > 0 {
+                idle.push_back(Token(kani::any()));
+            }
+            if len > 1 {
+                idle.push_back(Token(kani::any()));
+            }
+        }
+        slots.reserved.store(reserved, Ordering::Relaxed);
+        (slots, len, reserved)
+    }
+
+    fn check_invariant(slots: &Slots<Token>) {
+        assert!(slots.len() <= slots.reserved());
+        assert!(slots.reserved() <= CAPACITY);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_slot_is_reserved_exactly_when_one_is_free() {
+        let (slots, len, reserved) = any_slots();
+        let got = slots.try_reserve();
+        assert_eq!(got, reserved < CAPACITY);
+        assert_eq!(slots.reserved(), reserved + usize::from(got));
+        assert_eq!(slots.len(), len);
+        check_invariant(&slots);
+    }
+
+    /// The caller holds a slot with no idle item on it (`len < reserved`).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_slot_released_by_its_holder_keeps_the_invariant() {
+        let (slots, len, reserved) = any_slots();
+        kani::assume(len < reserved);
+        slots.release();
+        assert_eq!(slots.reserved(), reserved - 1);
+        assert_eq!(slots.len(), len);
+        check_invariant(&slots);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_release_never_takes_the_count_below_zero() {
+        let slots = Slots::<Token>::new(CAPACITY);
+        slots.release();
+        assert_eq!(slots.reserved(), 0);
+    }
+
+    /// The caller holds a slot with no idle item on it: there is room. One
+    /// harness for each number of idle items, which the solver needs fixed
+    /// to follow a push.
+    fn check_park_on_a_held_slot(len: usize) {
+        let slots = Slots::new(CAPACITY);
+        for _ in 0..len {
+            sync::lock(&slots.idle).push_back(Token(kani::any()));
+        }
+        let reserved: usize = kani::any();
+        kani::assume(len < reserved && reserved <= CAPACITY);
+        slots.reserved.store(reserved, Ordering::Relaxed);
+
+        let item = Token(kani::any());
+        assert!(slots.park(item).is_ok());
+        assert_eq!(slots.len(), len + 1);
+        assert_eq!(slots.reserved(), reserved);
+        check_invariant(&slots);
+        assert_eq!(slots.take_newest(), Some(item));
+    }
+
+    #[kani::proof]
+    fn an_item_parked_on_a_held_slot_of_an_empty_queue_is_kept() {
+        check_park_on_a_held_slot(0);
+    }
+
+    #[kani::proof]
+    fn an_item_parked_on_a_held_slot_beside_another_is_kept() {
+        check_park_on_a_held_slot(1);
+    }
+
+    #[kani::proof]
+    fn an_item_parked_on_a_full_queue_is_given_back() {
+        let (slots, len, _) = any_slots();
+        kani::assume(len == CAPACITY);
+        let item = Token(kani::any());
+        assert_eq!(slots.park(item), Err(item));
+        assert_eq!(slots.len(), CAPACITY);
+        check_invariant(&slots);
+    }
+
+    #[kani::proof]
+    fn taking_an_item_leaves_its_slot_reserved() {
+        let (slots, len, reserved) = any_slots();
+        let taken = slots.take_newest();
+        assert_eq!(taken.is_some(), len > 0);
+        assert_eq!(slots.len(), len - usize::from(taken.is_some()));
+        assert_eq!(slots.reserved(), reserved);
+        check_invariant(&slots);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_newest_is_taken_first_and_the_oldest_is_the_tail() {
+        let slots = Slots::<Token>::new(CAPACITY);
+        let (first, second) = (Token(kani::any()), Token(kani::any()));
+        assert!(slots.try_reserve() && slots.park(first).is_ok());
+        assert!(slots.try_reserve() && slots.park(second).is_ok());
+        if kani::any() {
+            assert_eq!(slots.take_newest(), Some(second));
+            assert_eq!(slots.take_newest(), Some(first));
+        } else {
+            assert_eq!(slots.try_take_oldest_if(|_| true), Oldest::Taken(first));
+            assert_eq!(slots.try_take_oldest_if(|_| true), Oldest::Taken(second));
+        }
+        assert_eq!(slots.take_newest(), None);
+    }
+
+    #[kani::proof]
+    fn the_oldest_is_taken_only_when_wanted() {
+        let (slots, len, reserved) = any_slots();
+        let wanted: bool = kani::any();
+        let taken = slots.try_take_oldest_if(|_| wanted);
+        assert!(taken != Oldest::InUse, "no other caller holds the queue");
+        let took = matches!(taken, Oldest::Taken(_));
+        assert_eq!(took, wanted && len > 0);
+        assert_eq!(slots.len(), len - usize::from(took));
+        assert_eq!(slots.reserved(), reserved);
+        check_invariant(&slots);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn clearing_takes_every_idle_item() {
+        let (slots, len, reserved) = any_slots();
+        let drained = slots.drain();
+        assert_eq!(drained.len(), len);
+        assert_eq!(slots.len(), 0);
+        assert_eq!(slots.reserved(), reserved);
+        // Each item's slot is the caller's to release.
+        for _ in drained {
+            slots.release();
+        }
+        assert_eq!(slots.reserved(), reserved - len);
+        check_invariant(&slots);
+    }
+
+    /// A queue looked at while another caller holds it is skipped, not waited
+    /// for.
+    #[kani::proof]
+    fn a_queue_in_use_is_skipped() {
+        let (slots, len, _) = any_slots();
+        let held = sync::lock(&slots.idle);
+        assert!(slots.try_take_oldest_if(|_| true) == Oldest::InUse);
+        assert_eq!(held.len(), len);
+    }
+
+    /// Each queue has an equal share or one more, the first queues take the
+    /// remainder, and the shares add up to the limit (`extra` queues hold
+    /// `share + 1`, the others `share`): no queue is two apart from another
+    /// and nothing is lost in the division. Over limits of 8 bits, where the
+    /// solver can follow a division; the test
+    /// `the_capacity_is_shared_out_whole` walks the wider range.
+    #[kani::proof]
+    #[kani::solver(kissat)]
+    fn the_capacity_is_shared_out_whole() {
+        let num_conns = usize::from(kani::any::<u8>());
+        let num_queues = usize::from(kani::any::<u8>());
+        let index: usize = kani::any();
+        kani::assume(num_queues >= 1 && index < num_queues);
+
+        let share = num_conns / num_queues;
+        let extra = num_conns % num_queues;
+        assert_eq!(
+            queue_capacity(num_conns, num_queues, index),
+            share + usize::from(index < extra)
+        );
+        assert_eq!(extra * (share + 1) + (num_queues - extra) * share, num_conns);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn the_shares_of_up_to_four_queues_add_up() {
+        let num_conns: usize = kani::any();
+        let num_queues: usize = kani::any();
+        kani::assume((1..=4).contains(&num_queues));
+        let mut total = 0;
+        let mut index = 0;
+        while index < num_queues {
+            total += queue_capacity(num_conns, num_queues, index);
+            index += 1;
+        }
+        assert_eq!(total, num_conns);
+    }
+
+    #[kani::proof]
+    fn the_next_queue_is_one_on_going_round() {
+        let num_queues: usize = kani::any();
+        let index: usize = kani::any();
+        kani::assume(index < num_queues);
+        let next = next_queue(index, num_queues);
+        assert!(next < num_queues);
+        assert_eq!(next, (index + 1) % num_queues);
+    }
+
+    /// From any hint, as many steps as there are queues look at each queue
+    /// once and end where they began.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn a_round_looks_at_every_queue_once() {
+        let num_queues: usize = kani::any();
+        let hint: usize = kani::any();
+        kani::assume((1..=4).contains(&num_queues));
+        let start = hint % num_queues;
+        let mut seen = [0u8; 4];
+        let mut index = start;
+        let mut steps = 0;
+        while steps < num_queues {
+            seen[index] += 1;
+            index = next_queue(index, num_queues);
+            steps += 1;
+        }
+        assert_eq!(index, start);
+        let mut queue = 0;
+        while queue < num_queues {
+            assert_eq!(seen[queue], 1);
+            queue += 1;
+        }
+    }
+
+    fn any_status() -> IdleStatus {
+        match kani::any::<u8>() % 3 {
+            0 => IdleStatus::Fresh,
+            1 => IdleStatus::ExpiringSoon,
+            _ => IdleStatus::Expired,
+        }
+    }
+
+    /// The floor (`min_conns_per_node`) is never closed, a fresh connection
+    /// is never touched, and a connection the pool is waiting to retire is
+    /// never kept alive.
+    #[kani::proof]
+    fn the_idle_sweep_keeps_the_floor_and_leaves_the_fresh_alone() {
+        let status = any_status();
+        let may_retire: bool = kani::any();
+        let action = tail_action(status, may_retire);
+        assert_eq!(
+            action == TailAction::Retire,
+            may_retire && status == IdleStatus::Expired
+        );
+        assert_eq!(
+            action == TailAction::KeepAlive,
+            !may_retire && status != IdleStatus::Fresh
+        );
     }
 }

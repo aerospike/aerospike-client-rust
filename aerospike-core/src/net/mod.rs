@@ -27,3 +27,4 @@ mod connection;
 mod connection_pool;
 pub mod host;
 mod parser;
+mod sync;
