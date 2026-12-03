@@ -859,13 +859,14 @@ impl Connection {
             )));
         }
         let mut decoder = ZlibDecoder::new(compressed_data);
-        let mut decompressed = vec![0u8; uncompressed_size];
-        decoder
-            .read_exact(&mut decompressed)
-            .map_err(|e| Error::client_error(format!("Decompression error: {e}")))?;
+        let mut decompressed = self.buffer.zeroed(uncompressed_size);
+        if let Err(e) = decoder.read_exact(&mut decompressed) {
+            self.buffer.recycle(decompressed);
+            return Err(Error::client_error(format!("Decompression error: {e}")));
+        }
 
         // Replace buffer with decompressed data (which includes the inner proto header)
-        self.buffer.data_buffer = decompressed;
+        self.buffer.replace_data(decompressed);
         self.buffer.data_offset = 0;
         self.response_decompressed = true;
 
@@ -1741,6 +1742,56 @@ impl<'a> ConnectionRecovery<'a> {
 
         assert!(self.conn.bytes_read == total_size);
         Ok(last_record)
+    }
+}
+
+#[cfg(test)]
+mod buffer_lease_tests {
+    use super::*;
+    use crate::policy::ClientPolicy;
+    use std::io::Write;
+
+    /// A compressed reply is inflated into the connection's buffer. The buffer
+    /// held before is a lease from the pool and must go back to it, and the one
+    /// the reply is inflated into must be a lease too, or every compressed reply
+    /// costs the pool a buffer and the allocator two.
+    #[aerospike_macro::test]
+    async fn inflating_a_reply_keeps_the_buffer_lease() {
+        let policy = ClientPolicy::default();
+        let pool = crate::net::buffer_pool::TieredBufferPool::from_policy(&policy)
+            .expect("pool enabled by default");
+        let mut conn = Connection::new(&Host::new("127.0.0.1", 0), &policy, None)
+            .await
+            .unwrap();
+        conn.attach_buffer_pool(pool.clone());
+
+        // The reply's compressed bytes are read into a leased buffer.
+        conn.buffer.resize_buffer(100_000).unwrap();
+        assert_eq!(conn.buffer.data_buffer.capacity(), 128 * 1024);
+        assert_eq!(pool.retained_bytes(), 0);
+
+        // A reply of 200,000 bytes: a proto header (version 2, type 3), zeros.
+        let mut reply = vec![0u8; 200_000];
+        reply[0] = 2;
+        reply[1] = 3;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&reply).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        conn.inflate(&compressed, reply.len()).unwrap();
+
+        assert_eq!(conn.buffer.data_buffer.len(), reply.len());
+        assert_eq!(
+            pool.retained_bytes(),
+            128 * 1024,
+            "the buffer held before the reply was inflated must return to the pool"
+        );
+        assert_eq!(
+            conn.buffer.data_buffer.capacity(),
+            256 * 1024,
+            "the reply must be inflated into a buffer leased from the pool"
+        );
     }
 }
 

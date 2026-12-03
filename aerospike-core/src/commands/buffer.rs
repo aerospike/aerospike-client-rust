@@ -323,6 +323,35 @@ impl Buffer {
         }
     }
 
+    /// `size` zero bytes to fill and hand to [`replace_data`](Self::replace_data):
+    /// a lease from the pool where [`resize_buffer`](Self::resize_buffer)
+    /// would take one.
+    pub(crate) fn zeroed(&self, size: usize) -> Vec<u8> {
+        match &self.pool {
+            Some(pool) if size > self.reclaim_threshold => {
+                let mut data = pool.get(size);
+                data.resize(size, 0);
+                data
+            }
+            _ => vec![0u8; size],
+        }
+    }
+
+    /// Makes `data` the buffer's contents. The buffer held before goes back
+    /// to the pool, as it does when the buffer shrinks.
+    pub(crate) fn replace_data(&mut self, data: Vec<u8>) {
+        let old = std::mem::replace(&mut self.data_buffer, data);
+        self.recycle(old);
+    }
+
+    /// Gives up a buffer taken with [`zeroed`](Self::zeroed) that will not
+    /// be used.
+    pub(crate) fn recycle(&self, data: Vec<u8>) {
+        if let Some(pool) = &self.pool {
+            pool.put(data);
+        }
+    }
+
     /// Enable or disable compression pre-padding and configure the size
     /// gate. Must be called before `begin()`. When enabled, reserves 16
     /// bytes at the start of the buffer for the compressed message header

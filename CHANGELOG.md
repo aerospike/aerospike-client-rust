@@ -155,6 +155,10 @@
   * [CLIENT-6075] `Client::new` panicked with a division by zero when
     `ClientPolicy::buffer_pool_max_size` was above `1 << 62`: the size classes were counted by
     doubling past the top of `usize`. The largest class is now built without the overflow.
+  * [CLIENT-6076] A compressed reply made the connection give up its pooled buffer: the inflated
+    reply went into a fresh allocation that replaced the lease, so the next large command leased
+    again and the allocation was never returned to the pool. The inflated reply now goes into a
+    pooled buffer and the one it replaces returns to the pool.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
