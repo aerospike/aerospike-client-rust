@@ -206,13 +206,17 @@ const INITIAL_BUFFER_SIZE: usize = 1024;
 
 /// The capacity to grow a buffer of its own to, for a size that does not
 /// fit and is at or under the threshold: twice what it has, as a `Vec`
-/// grows.
-const fn grown_capacity(size: usize, capacity: usize, _threshold: usize) -> usize {
+/// grows, but not past the limit of a buffer of its own. Grown past it, the
+/// buffer would be taken for a lease and given up at the next resize, and
+/// every command would allocate.
+const fn grown_capacity(size: usize, capacity: usize, threshold: usize) -> usize {
+    let limit = own_limit(threshold);
     let doubled = capacity.saturating_mul(2);
-    if doubled < size {
+    let target = if doubled < limit { doubled } else { limit };
+    if target < size {
         size
     } else {
-        doubled
+        target
     }
 }
 
@@ -3110,6 +3114,21 @@ mod proofs {
         assert!(lease_plan(size, capacity, threshold) == LeasePlan::GiveBack);
     }
 
+    /// B14. Growing in place gives room for the size, at least doubles the
+    /// buffer while the limit allows (so that growth stays amortized), and
+    /// stays at or under the limit of a buffer of its own.
+    #[kani::proof]
+    fn growth_in_place_stays_under_the_limit() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        kani::assume(lease_plan(size, capacity, threshold) == LeasePlan::Keep && size > capacity);
+
+        let grown = grown_capacity(size, capacity, threshold);
+
+        assert!(grown >= size && grown > capacity);
+        assert!(grown <= own_limit(threshold));
+        assert!(grown >= capacity.saturating_mul(2) || grown == own_limit(threshold));
+    }
+
     /// B15. A buffer that is dropped gives what it holds to the pool, once:
     /// the pool keeps it where it is of a class. A pool of the classes 2
     /// and 4, any length in the buffer.
@@ -3192,6 +3211,84 @@ mod tests {
         // The returned lease is reused by the next big growth.
         buf.resize_buffer(100_000).unwrap();
         assert_eq!(buf.data_buffer.as_ptr(), leased_ptr);
+    }
+
+    /// B9, by enumeration (Kani does not finish on it). A buffer with a pool
+    /// and one without, after the same three resizes, for every combination
+    /// of the sizes around each boundary and every threshold below: the
+    /// same length and the same bytes, what was written kept as far as
+    /// every resize reached and zero where a resize added bytes. And the
+    /// accounting: a buffer above the threshold is a lease of the class of
+    /// its size, and nothing above the threshold is held for a size under.
+    #[test]
+    fn pooled_and_plain_resize_agree_at_every_boundary() {
+        const SIZES: [usize; 14] = [
+            0, 1, 512, 1023, 1024, 1025, 8191, 8192, 8193, 16_384, 16_385, 70_000, 1_048_576,
+            1_048_577,
+        ];
+        const THRESHOLDS: [usize; 7] = [0, 512, 1024, 2000, 8192, 10_000, 65_536];
+        let fill = |data: &mut Vec<u8>| {
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = (i % 251) as u8 + 1;
+            }
+        };
+        let class = |size: usize| {
+            if size > 1_048_576 {
+                size
+            } else {
+                size.max(8192).next_power_of_two()
+            }
+        };
+
+        for threshold in THRESHOLDS {
+            for first in SIZES {
+                for second in SIZES {
+                    for third in SIZES {
+                        let pool = test_pool();
+                        let mut pooled = Buffer::with_pool(threshold, pool.clone());
+                        let mut plain = Buffer::new(threshold);
+                        pooled.resize_buffer(first).unwrap();
+                        plain.resize_buffer(first).unwrap();
+                        fill(&mut pooled.data_buffer);
+                        fill(&mut plain.data_buffer);
+
+                        let mut written = first;
+                        for size in [second, third] {
+                            let before = pooled.data_buffer.capacity();
+                            pooled.resize_buffer(size).unwrap();
+                            plain.resize_buffer(size).unwrap();
+                            written = written.min(size);
+                            let case = (threshold, first, second, third);
+
+                            assert_eq!(pooled.data_buffer.len(), size, "{case:?}");
+                            assert!(pooled.data_buffer == plain.data_buffer, "{case:?}");
+                            assert!(
+                                pooled.data_buffer[..written]
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(i, byte)| *byte == (i % 251) as u8 + 1),
+                                "{case:?}: bytes written are kept"
+                            );
+                            assert!(
+                                pooled.data_buffer[written..].iter().all(|byte| *byte == 0),
+                                "{case:?}: bytes added are zero"
+                            );
+
+                            let capacity = pooled.data_buffer.capacity();
+                            if size > threshold && size > before {
+                                assert_eq!(capacity, class(size), "{case:?}: a lease");
+                            }
+                            if size <= threshold {
+                                assert!(
+                                    capacity <= threshold.max(INITIAL_BUFFER_SIZE),
+                                    "{case:?}: {capacity} bytes held for a size under the threshold"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

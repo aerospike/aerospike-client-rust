@@ -159,6 +159,11 @@
     reply went into a fresh allocation that replaced the lease, so the next large command leased
     again and the allocation was never returned to the pool. The inflated reply now goes into a
     pooled buffer and the one it replaces returns to the pool.
+  * [CLIENT-6077] With the buffer pool on, a command just under
+    `ClientPolicy::buffer_pool_threshold` could grow the connection's own buffer to twice its size,
+    past the threshold. The buffer was then given up and reallocated on the following commands.
+    With the default threshold of 64 KiB this affected commands of 32 KiB to 64 KiB. Growth in
+    place now stops at the threshold.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
