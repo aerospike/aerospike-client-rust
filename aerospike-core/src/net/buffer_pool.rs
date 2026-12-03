@@ -136,13 +136,18 @@ impl<B: Pooled> Tiers<B> {
         let classes = (max.ilog2() - min.ilog2() + 1) as usize;
         let mut tiers = Vec::with_capacity(classes);
         let mut size = min;
-        while size <= max {
+        loop {
             let max_slots = (tier_bytes / size).clamp(2, 64);
             tiers.push(Tier {
                 size,
                 max_slots,
                 generations: Mutex::new(Generations::with_slots(max_slots)),
             });
+            // Stop on the last class, not past it: doubling the largest
+            // power of two wraps to zero.
+            if size >= max {
+                break;
+            }
             size <<= 1;
         }
         Self { min, max, tiers }
@@ -409,6 +414,23 @@ mod tests {
         // Without the throttle, 100 passes would have freed everything
         // through the victim generation.
         assert_eq!(p.retained_bytes(), retained_after_first);
+    }
+
+    /// The largest power of two is a size the policy accepts. Building the
+    /// tiers must stop there: doubling the size past it wraps to zero, which
+    /// the next tier's slot count then divided by.
+    #[test]
+    fn the_largest_size_class_builds() {
+        let (done, built) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let top = 1usize << (usize::BITS - 1);
+            let p = TieredBufferPool::new(top >> 1, top, DEFAULT_PER_TIER_BYTES);
+            let _ = done.send(p.tiers.tiers.len());
+        });
+        let tiers = built
+            .recv_timeout(Duration::from_millis(250))
+            .expect("building the tiers of the largest size class does not end");
+        assert_eq!(tiers, 2);
     }
 
     /// What a pool of the default sizes can hold while idle: the bound the
@@ -730,6 +752,18 @@ mod proofs {
     #[kani::unwind(10)]
     fn new_builds_one_class() {
         new_builds::<10, 10>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn new_builds_the_largest_class_alone() {
+        new_builds::<63, 63>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn new_builds_up_to_the_largest_class() {
+        new_builds::<60, 63>();
     }
 
     /// B1. For any range of classes and any size: no class for a size above

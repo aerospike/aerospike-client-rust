@@ -152,6 +152,9 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-6075] `Client::new` panicked with a division by zero when
+    `ClientPolicy::buffer_pool_max_size` was above `1 << 62`: the size classes were counted by
+    doubling past the top of `usize`. The largest class is now built without the overflow.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
