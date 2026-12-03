@@ -1242,7 +1242,9 @@ impl Node {
         let mut probe_handles = Vec::new();
         let mut total_processed = 0usize;
         let queues = self.connection_pool.queues();
-        let max_probe_attempts = queues.len() * (policy.max_conns_per_node + 1);
+        let max_probe_attempts = queues
+            .len()
+            .saturating_mul(policy.max_conns_per_node.saturating_add(1));
         let mut queues_without_work = 0;
         for queue in queues.iter().cycle().take(max_probe_attempts) {
             match queue.inspect_tail(droppable > 0, expiry_horizon) {
@@ -1611,6 +1613,41 @@ mod node_tests {
             .get_connection(0)
             .expect("retry must pick up the background-filled connection");
         drop(conn);
+    }
+
+    fn node_with_policy(policy: ClientPolicy, opening: Arc<std::sync::atomic::AtomicUsize>) -> Node {
+        let nv = Arc::new(NodeValidator {
+            name: "test-node".to_string(),
+            aliases: vec![Host::new("127.0.0.1", 3000)],
+            address: "127.0.0.1:3000".to_string(),
+            client_policy: policy.clone(),
+            version: Version::default(),
+            cluster_name: None,
+            session: None,
+            login_host: None,
+            detect_load_balancer: false,
+            seed: false,
+            alternate_missing: false,
+
+            hostname: None,
+        });
+        let metrics = Arc::new(crate::metrics::NodeMetrics::new(
+            crate::metrics::MetricsPolicy::default(),
+        ));
+        Node::new(policy, nv, metrics, opening, None)
+    }
+
+    /// "No limit" written as the largest count: the bound on the sweep used
+    /// to overflow.
+    #[aerospike_macro::test]
+    async fn the_idle_sweep_runs_with_no_practical_limit_on_connections() {
+        let policy = ClientPolicy {
+            max_conns_per_node: usize::MAX,
+            conn_pools_per_node: 2,
+            ..ClientPolicy::default()
+        };
+        let node = node_with_policy(policy, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        assert_eq!(node.reap_and_refresh_idle_connections().await, 0);
     }
 
     /// `opening_connection_threshold` caps concurrent background opens

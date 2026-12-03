@@ -52,6 +52,11 @@ pub struct LoginOnly {
     pub session: Option<SessionInfo>,
 }
 
+/// The most connections a queue sets room aside for when it is built. A
+/// queue allowed more grows as they arrive: the limit is a count the caller
+/// sets freely, up to "no limit" written as `usize::MAX`.
+const PREALLOCATED: usize = 256;
+
 /// The accounting of one queue: the idle items, and the count of slots in
 /// use. A slot is in use from the moment it is reserved until it is released,
 /// whether its item is idle here, out with a caller, or still being made.
@@ -74,7 +79,7 @@ struct Slots<C> {
 impl<C> Slots<C> {
     fn new(capacity: usize) -> Self {
         Self {
-            idle: Mutex::new(VecDeque::with_capacity(capacity)),
+            idle: Mutex::new(VecDeque::with_capacity(capacity.min(PREALLOCATED))),
             reserved: AtomicUsize::new(0),
             capacity,
         }
@@ -1540,6 +1545,21 @@ mod tests {
                 assert_eq!(total, num_conns, "{num_conns} among {num_queues}");
                 assert!(most - least <= 1, "{num_conns} among {num_queues}");
             }
+        }
+    }
+
+    /// "No limit" written as the largest count: the queue used to set aside
+    /// room for that many connections at once, which no allocator can give.
+    #[test]
+    fn a_pool_with_no_practical_limit_builds() {
+        for pools in [1, 3] {
+            let policy = ClientPolicy {
+                conn_pools_per_node: pools,
+                max_conns_per_node: usize::MAX,
+                ..ClientPolicy::default()
+            };
+            let p = ConnectionPool::new(Host::new("some-url", 30000), policy, None, None, None);
+            assert!(p.reserve_queue(0).is_some());
         }
     }
 }

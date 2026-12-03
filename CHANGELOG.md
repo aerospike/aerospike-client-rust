@@ -169,6 +169,13 @@
     oversized. The connection keeps its own buffer up to 1024 bytes whatever the threshold.
   * [CLIENT-6079] `Client::new` panicked with a division by zero when
     `ClientPolicy::conn_pools_per_node` was 0. Zero is now taken as one pool.
+  * [CLIENT-6080] `Client::new` panicked with a capacity overflow when
+    `ClientPolicy::max_conns_per_node` was very large, such as `usize::MAX` for "no limit": each
+    pool set room aside for every connection it was allowed. A pool now sets aside room for at most
+    256 and grows as connections arrive. The idle sweep's bound overflowed for the same value and
+    no longer does. At the other end, `max_conns_per_node = 0` built a client that could run no
+    command: every one waited out its timeout on an empty pool. `Client::new` now refuses it with
+    an `InvalidArgument` error that names the field.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

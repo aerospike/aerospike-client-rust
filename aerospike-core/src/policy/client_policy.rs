@@ -351,7 +351,7 @@ pub struct ClientPolicy {
 
     /// Maximum number of synchronous connections allowed per server node.
     ///
-    /// Default: 256
+    /// Default: 256. Zero is refused when the client is created.
     #[cfg_attr(
         feature = "dynamic-config",
         config(rename = "max_connections_per_node", startup)
@@ -782,7 +782,13 @@ impl ClientPolicy {
         // Reported here so that the pools and nodes, which hash the same
         // password later, never meet a password bcrypt refuses.
         self.hashed_pass()?;
-        if self.max_conns_per_node > 0 && self.min_conns_per_node > self.max_conns_per_node {
+        if self.max_conns_per_node == 0 {
+            return Err(Error::invalid_argument(
+                "ClientPolicy.max_conns_per_node is 0: a node allowed no connection can run no \
+                 command. Set it to the number of connections a node may hold",
+            ));
+        }
+        if self.min_conns_per_node > self.max_conns_per_node {
             return Err(Error::client_error("minimum number of connections specified in the ClientPolicy is bigger than total connection pool size"));
         }
 
@@ -1190,6 +1196,26 @@ impl ClientPolicy {
 mod tests {
     use super::*;
     use aerospike_rt::time::Duration;
+
+    /// A node allowed no connection can run no command: every one of them
+    /// would wait out its timeout on an empty pool. Refused where the message
+    /// can name the field.
+    #[test]
+    fn a_policy_that_allows_no_connection_is_refused() {
+        let policy = ClientPolicy {
+            max_conns_per_node: 0,
+            ..ClientPolicy::default()
+        };
+        let err = policy.validate().expect_err("no connection, no client");
+        assert!(matches!(err.kind(), crate::ErrorKind::InvalidArgument));
+        assert!(err.to_string().contains("max_conns_per_node"), "{err}");
+
+        let policy = ClientPolicy {
+            max_conns_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        assert!(policy.validate().is_ok());
+    }
 
     /// A minimal TLS config: enough for the policy layer, which only ever
     /// asks whether one is present.
