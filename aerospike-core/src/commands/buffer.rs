@@ -1141,7 +1141,7 @@ impl Buffer {
         }
 
         self.size_buffer()?;
-        self.write_header(&policy.base_policy, INFO1_BATCH, 0, field_count, 0);
+        self.write_header_batch(&policy.base_policy, field_count);
 
         if let Some(filter) = policy.filter_expression() {
             self.write_filter_expression(filter, filter_size)?;
@@ -1306,7 +1306,7 @@ impl Buffer {
         }
 
         self.size_buffer()?;
-        self.write_header(&policy.base_policy, INFO1_BATCH, 0, 1, 0);
+        self.write_header_batch(&policy.base_policy, 1);
 
         let field_size_offset = self.data_offset;
         self.write_field_header(0, FieldType::BatchIndex);
@@ -1368,7 +1368,7 @@ impl Buffer {
         }
 
         self.size_buffer()?;
-        self.write_header(&policy.base_policy, INFO1_BATCH, 0, 1, 0);
+        self.write_header_batch(&policy.base_policy, 1);
 
         let field_size_offset = self.data_offset;
         self.write_field_header(0, FieldType::BatchIndex);
@@ -2054,6 +2054,7 @@ impl Buffer {
         self.data_offset += OPERATION_HEADER_SIZE as usize;
     }
 
+    /// The header of a command that only reads.
     fn write_header(
         &mut self,
         policy: &BasePolicy,
@@ -2062,58 +2063,13 @@ impl Buffer {
         field_count: u16,
         operation_count: u16,
     ) {
-        let mut read_attr = read_attr;
-        let b = self.compress_offset;
-        let mut info_attr: u8 = 0;
+        self.write_header_read(policy, read_attr, write_attr, 0, field_count, operation_count);
+    }
 
-        match policy.read_mode_sc {
-            ReadModeSc::Session => {}
-            ReadModeSc::Linearize => info_attr |= INFO3_SC_READ_TYPE,
-            ReadModeSc::AllowReplica => info_attr |= INFO3_SC_READ_RELAX,
-            ReadModeSc::AllowUnavailable => {
-                info_attr |= INFO3_SC_READ_TYPE | INFO3_SC_READ_RELAX;
-            }
-        }
-
-        if policy.read_mode_ap == ReadModeAp::All {
-            read_attr |= INFO1_READ_MODE_AP_ALL;
-        }
-
-        if policy.use_compression {
-            read_attr |= INFO1_COMPRESS_RESPONSE;
-        }
-
-        // Write all header data except total size which must be written last.
-        self.data_buffer[8] = MSG_REMAINING_HEADER_SIZE; // Message header length.
-        self.data_buffer[9] = read_attr;
-        self.data_buffer[10] = write_attr;
-        self.data_buffer[11] = info_attr;
-
-        for i in 12..26 {
-            self.data_buffer[i] = 0;
-        }
-
-        // Write all header data except total size which must be written last.
-        self.data_buffer[b + 8] = MSG_REMAINING_HEADER_SIZE; // Message header length.
-        self.data_buffer[b + 9] = read_attr;
-        self.data_buffer[b + 10] = write_attr;
-
-        for i in 11..26 {
-            self.data_buffer[b + i] = 0;
-        }
-
-        // INFO4 byte (b + 12): error-detail verbosity bits (no MRT attrs on
-        // the read path). Written after the zeroing loop above.
-        self.data_buffer[b + 12] = error_verbosity_bits(policy.error_detail_verbosity);
-
-        self.data_offset = b + 18;
-        self.write_u32(policy.read_touch_ttl.into());
-
-        self.data_offset = b + 26;
-        self.write_u16(field_count);
-        self.write_u16(operation_count);
-
-        self.data_offset = b + MSG_TOTAL_HEADER_SIZE as usize;
+    /// The header of a batch. The read mode of a strong-consistency
+    /// namespace is not in it: each row carries its own.
+    fn write_header_batch(&mut self, policy: &BasePolicy, field_count: u16) {
+        self.write_header_attrs(policy, INFO1_BATCH, 0, 0, field_count, 0);
     }
 
     fn write_header_read(
@@ -2125,8 +2081,6 @@ impl Buffer {
         field_count: u16,
         operation_count: u16,
     ) {
-        let mut read_attr = read_attr;
-        let b = self.compress_offset;
         let mut info_attr = info_attr;
 
         match policy.read_mode_sc {
@@ -2137,6 +2091,30 @@ impl Buffer {
                 info_attr |= INFO3_SC_READ_TYPE | INFO3_SC_READ_RELAX;
             }
         }
+
+        self.write_header_attrs(
+            policy,
+            read_attr,
+            write_attr,
+            info_attr,
+            field_count,
+            operation_count,
+        );
+    }
+
+    /// A header with `info_attr` as its third attribute byte, whatever the
+    /// policy's strong-consistency read mode.
+    fn write_header_attrs(
+        &mut self,
+        policy: &BasePolicy,
+        read_attr: u8,
+        write_attr: u8,
+        info_attr: u8,
+        field_count: u16,
+        operation_count: u16,
+    ) {
+        let mut read_attr = read_attr;
+        let b = self.compress_offset;
 
         if policy.read_mode_ap == ReadModeAp::All {
             read_attr |= INFO1_READ_MODE_AP_ALL;
@@ -3328,6 +3306,10 @@ mod proofs {
         drop_gives_the_buffer_back(3);
     }
 }
+
+#[cfg(test)]
+#[path = "request_tests.rs"]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {

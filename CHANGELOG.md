@@ -259,6 +259,13 @@
     the walk of the fields had stopped, and the command could return a record made of the wrong
     bytes. Such a reply is now a `BadResponse`. Where nothing follows the fields (a write, a
     delete, a failed command) they stay optional, and what was read before the bad field is kept.
+  * [CLIENT-6127] A get, an exists and an operate that only reads never sent
+    `BasePolicy::read_mode_sc`: the header writer cleared the byte right after setting it. On a
+    strong-consistency namespace a read asked for as `Linearize`, `AllowReplica` or
+    `AllowUnavailable` ran as a `Session` read. Batch reads, queries and an operate that also writes
+    were not affected. The read mode is now sent. On an AP namespace the server refuses a
+    `Linearize` read with `UnsupportedFeature`: such a get used to succeed there, because the
+    mode never reached the server.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -1,0 +1,440 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! Tests of the requests the client builds.
+//!
+//! A request is built in two passes: the first adds up its size, the second
+//! writes it into a buffer of that size. Nothing in the writer checks one
+//! against the other, and every length and count in the request is a number
+//! the writer computed apart from the bytes it then wrote. The tests here
+//! build requests and read them back the way a server does, with
+//! [`request_of`]: a request that does not add up is refused.
+
+use byteorder::{ByteOrder, NetworkEndian};
+
+use super::{
+    Buffer, AS_MSG_TYPE, BATCH_MSG_GEN, BATCH_MSG_INFO, BATCH_MSG_INFO4, BATCH_MSG_REPEAT,
+    BATCH_MSG_TTL, CL_MSG_VERSION, MSG_REMAINING_HEADER_SIZE, MSG_TOTAL_HEADER_SIZE,
+};
+use crate::commands::field_type::FieldType;
+
+/// A request as the server reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub info1: u8,
+    pub info2: u8,
+    pub info3: u8,
+    pub info4: u8,
+    pub generation: u32,
+    pub ttl: u32,
+    pub timeout: u32,
+    pub fields: Vec<Field>,
+    pub ops: Vec<Op>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Field {
+    pub kind: u8,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Op {
+    pub kind: u8,
+    pub particle: u8,
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// One row of a batch request. A row that repeats the one before it has
+/// no header of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub index: u32,
+    pub digest: [u8; 20],
+    pub header: Option<RowHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowHeader {
+    pub flags: u8,
+    pub info1: u8,
+    pub info2: u8,
+    pub info3: u8,
+    pub info4: Option<u8>,
+    pub generation: Option<u16>,
+    pub ttl: Option<u32>,
+    pub fields: Vec<Field>,
+    pub ops: Vec<Op>,
+}
+
+impl Request {
+    pub fn field(&self, kind: FieldType) -> Option<&[u8]> {
+        let kind = kind as u8;
+        self.fields
+            .iter()
+            .find(|field| field.kind == kind)
+            .map(|field| field.data.as_slice())
+    }
+}
+
+/// A cursor over the bytes of a request. Every read is checked: a request
+/// that declares more than it holds is an error, with the place.
+struct Walk<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn take(&mut self, count: usize, what: &str) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(count).filter(|end| *end <= self.bytes.len());
+        let Some(end) = end else {
+            return Err(format!(
+                "{what}: {count} bytes at {} of {}",
+                self.at,
+                self.bytes.len()
+            ));
+        };
+        let taken = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(taken)
+    }
+
+    fn u8(&mut self, what: &str) -> Result<u8, String> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn u16(&mut self, what: &str) -> Result<u16, String> {
+        Ok(NetworkEndian::read_u16(self.take(2, what)?))
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32, String> {
+        Ok(NetworkEndian::read_u32(self.take(4, what)?))
+    }
+
+    fn fields(&mut self, count: u16) -> Result<Vec<Field>, String> {
+        let mut fields = Vec::new();
+        for _ in 0..count {
+            let size = self.u32("field size")? as usize;
+            if size == 0 {
+                return Err(format!("a field of size 0 at {}", self.at - 4));
+            }
+            let kind = self.u8("field type")?;
+            let data = self.take(size - 1, "field data")?.to_vec();
+            fields.push(Field { kind, data });
+        }
+        Ok(fields)
+    }
+
+    fn ops(&mut self, count: u16) -> Result<Vec<Op>, String> {
+        let mut ops = Vec::new();
+        for _ in 0..count {
+            let size = self.u32("operation size")? as usize;
+            let start = self.at;
+            let kind = self.u8("operation type")?;
+            let particle = self.u8("particle type")?;
+            let _version = self.u8("operation version")?;
+            let name_len = self.u8("bin name length")? as usize;
+            let name = self.take(name_len, "bin name")?.to_vec();
+            let Some(value_len) = size.checked_sub(4 + name_len) else {
+                return Err(format!(
+                    "an operation of size {size} with a bin name of {name_len} bytes at {start}"
+                ));
+            };
+            let value = self.take(value_len, "operation value")?.to_vec();
+            ops.push(Op {
+                kind,
+                particle,
+                name,
+                value,
+            });
+        }
+        Ok(ops)
+    }
+
+    fn done(&self, what: &str) -> Result<(), String> {
+        if self.at == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what} ends at {} and its bytes at {}",
+                self.at,
+                self.bytes.len()
+            ))
+        }
+    }
+}
+
+/// The request in `buffer`, read the way a server reads it. Every length
+/// and count must be the length and count of what follows, and the request
+/// must end where its buffer ends.
+pub fn request_of(buffer: &Buffer) -> Result<Request, String> {
+    request_in(&buffer.data_buffer[buffer.compress_offset..])
+}
+
+pub fn request_in(bytes: &[u8]) -> Result<Request, String> {
+    let mut walk = Walk { bytes, at: 0 };
+    let proto = NetworkEndian::read_u64(walk.take(8, "proto header")?);
+    let (version, kind, size) = (proto >> 56, (proto >> 48) & 0xff, proto & 0xffff_ffff_ffff);
+    if version != u64::from(CL_MSG_VERSION) || kind != u64::from(AS_MSG_TYPE) {
+        return Err(format!("proto version {version}, type {kind}"));
+    }
+    if size != (bytes.len() - 8) as u64 {
+        return Err(format!(
+            "the proto size is {size} and {} bytes follow",
+            bytes.len() - 8
+        ));
+    }
+    let header_len = walk.u8("header length")?;
+    if header_len != MSG_REMAINING_HEADER_SIZE {
+        return Err(format!("a header length of {header_len}"));
+    }
+    let info1 = walk.u8("info1")?;
+    let info2 = walk.u8("info2")?;
+    let info3 = walk.u8("info3")?;
+    let info4 = walk.u8("info4")?;
+    let result = walk.u8("result code")?;
+    if result != 0 {
+        return Err(format!("a result code of {result} in a request"));
+    }
+    let generation = walk.u32("generation")?;
+    let ttl = walk.u32("ttl")?;
+    let timeout = walk.u32("timeout")?;
+    let field_count = walk.u16("field count")?;
+    let op_count = walk.u16("operation count")?;
+    assert_eq!(walk.at, MSG_TOTAL_HEADER_SIZE as usize);
+    let fields = walk.fields(field_count)?;
+    let ops = walk.ops(op_count)?;
+    walk.done("the request")?;
+    Ok(Request {
+        info1,
+        info2,
+        info3,
+        info4,
+        generation,
+        ttl,
+        timeout,
+        fields,
+        ops,
+    })
+}
+
+/// The rows of a batch request, and the flags of the batch.
+pub fn rows_of(request: &Request) -> Result<(u8, Vec<Row>), String> {
+    let bytes = request
+        .field(FieldType::BatchIndex)
+        .ok_or("no batch field")?;
+    let mut walk = Walk { bytes, at: 0 };
+    let count = walk.u32("row count")?;
+    let flags = walk.u8("batch flags")?;
+    let mut rows = Vec::new();
+    for _ in 0..count {
+        let index = walk.u32("row index")?;
+        let mut digest = [0; 20];
+        digest.copy_from_slice(walk.take(20, "digest")?);
+        let row_flags = walk.u8("row flags")?;
+        if row_flags == BATCH_MSG_REPEAT {
+            rows.push(Row {
+                index,
+                digest,
+                header: None,
+            });
+            continue;
+        }
+        if row_flags & BATCH_MSG_INFO == 0 {
+            return Err(format!("row flags of {row_flags:#x}"));
+        }
+        let info1 = walk.u8("row info1")?;
+        let info2 = walk.u8("row info2")?;
+        let info3 = walk.u8("row info3")?;
+        let info4 = if row_flags & BATCH_MSG_INFO4 == 0 {
+            None
+        } else {
+            Some(walk.u8("row info4")?)
+        };
+        let generation = if row_flags & BATCH_MSG_GEN == 0 {
+            None
+        } else {
+            Some(walk.u16("row generation")?)
+        };
+        let ttl = if row_flags & BATCH_MSG_TTL == 0 {
+            None
+        } else {
+            Some(walk.u32("row ttl")?)
+        };
+        let field_count = walk.u16("row field count")?;
+        let op_count = walk.u16("row operation count")?;
+        let fields = walk.fields(field_count)?;
+        let ops = walk.ops(op_count)?;
+        rows.push(Row {
+            index,
+            digest,
+            header: Some(RowHeader {
+                flags: row_flags,
+                info1,
+                info2,
+                info3,
+                info4,
+                generation,
+                ttl,
+                fields,
+                ops,
+            }),
+        });
+    }
+    walk.done("the batch field")?;
+    Ok((flags, rows))
+}
+
+mod header {
+    use super::super::{
+        BATCH_MSG_INFO, INFO1_COMPRESS_RESPONSE, INFO1_READ, INFO1_READ_MODE_AP_ALL,
+        INFO3_SC_READ_RELAX, INFO3_SC_READ_TYPE,
+    };
+    use super::{request_of, rows_of, Buffer};
+    use crate::batch::BatchOperation;
+    use crate::operations::{scalar, OperationType};
+    use crate::policy::{
+        BasePolicy, BatchPolicy, ReadModeAp, ReadModeSc, ReadPolicy, WritePolicy,
+    };
+    use crate::{BatchReadPolicy, Bins, Key};
+
+    fn key() -> Key {
+        Key::new("test", "set", crate::Value::from(1)).unwrap()
+    }
+
+    const BOTH: u8 = INFO3_SC_READ_TYPE | INFO3_SC_READ_RELAX;
+    const MODES: [(ReadModeSc, u8); 4] = [
+        (ReadModeSc::Session, 0),
+        (ReadModeSc::Linearize, INFO3_SC_READ_TYPE),
+        (ReadModeSc::AllowReplica, INFO3_SC_READ_RELAX),
+        (ReadModeSc::AllowUnavailable, BOTH),
+    ];
+
+    /// The requests that only read, each built with `policy`.
+    fn reads(policy: &BasePolicy, compress: bool) -> Vec<(&'static str, Buffer)> {
+        let mut built = Vec::new();
+        let mut build = |name, set: &dyn Fn(&mut Buffer) -> crate::Result<()>| {
+            let mut buffer = Buffer::new(0);
+            buffer.set_compress(compress, 0);
+            set(&mut buffer).unwrap();
+            built.push((name, buffer));
+        };
+        build("get", &|b| b.set_read(policy, &key(), &Bins::All));
+        build("get bins", &|b| {
+            b.set_read(policy, &key(), &Bins::from(["a", "b"]))
+        });
+        build("get header", &|b| b.set_read(policy, &key(), &Bins::None));
+        let read_policy = ReadPolicy {
+            base_policy: policy.clone(),
+        };
+        build("exists", &|b| b.set_exists(&read_policy, &key()));
+        let write_policy = WritePolicy {
+            base_policy: policy.clone(),
+            ..WritePolicy::default()
+        };
+        build("operate", &|b| {
+            b.set_operate(&write_policy, &key(), &[scalar::get_bin("a")])
+        });
+        built
+    }
+
+    #[test]
+    fn a_read_carries_its_strong_consistency_read_mode() {
+        for compress in [false, true] {
+            for (mode, bits) in MODES {
+                let policy = BasePolicy {
+                    read_mode_sc: mode,
+                    ..BasePolicy::default()
+                };
+                for (name, buffer) in reads(&policy, compress) {
+                    let request = request_of(&buffer).unwrap();
+                    let what = format!("{name} with {mode:?}, compress {compress}");
+                    assert_eq!(request.info3 & BOTH, bits, "{what}");
+                    assert_eq!(request.info1 & INFO1_READ, INFO1_READ, "{what}");
+                    assert_eq!((request.info2, request.info4), (0, 0), "{what}");
+                    assert_eq!((request.generation, request.timeout), (0, 0), "{what}");
+                    // A read does not touch the record's time to live.
+                    assert_eq!(request.ttl, 0, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The bin names of a read are its operations.
+    #[test]
+    fn a_read_of_bins_names_them() {
+        let policy = BasePolicy::default();
+        let mut buffer = Buffer::new(0);
+        buffer
+            .set_read(&policy, &key(), &Bins::from(["a", "bc"]))
+            .unwrap();
+        let request = request_of(&buffer).unwrap();
+        let names: Vec<&[u8]> = request.ops.iter().map(|op| op.name.as_slice()).collect();
+        assert_eq!(names, [&b"a"[..], &b"bc"[..]]);
+        for op in &request.ops {
+            assert_eq!((op.kind, op.particle), (OperationType::Read as u8, 0));
+            assert!(op.value.is_empty());
+        }
+    }
+
+    /// The header of a batch has no read mode of its own: each row carries
+    /// the mode it is read with.
+    #[test]
+    fn a_batch_carries_its_read_mode_in_its_rows() {
+        for (mode, bits) in MODES {
+            let policy = BatchPolicy {
+                base_policy: BasePolicy {
+                    read_mode_sc: mode,
+                    ..BasePolicy::default()
+                },
+                ..BatchPolicy::default()
+            };
+            let row = BatchOperation::read(&BatchReadPolicy::default(), key(), Bins::All);
+            let mut buffer = Buffer::new(0);
+            buffer.set_batch_operate(&policy, &[(row, 0)]).unwrap();
+            let request = request_of(&buffer).unwrap();
+            assert_eq!(request.info3 & BOTH, 0, "the header with {mode:?}");
+
+            let (_, rows) = rows_of(&request).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].index, rows[0].digest), (0, key().digest()));
+            let header = rows[0].header.as_ref().unwrap();
+            assert_eq!(header.info3 & BOTH, bits, "the row with {mode:?}");
+            assert_eq!(header.flags & BATCH_MSG_INFO, BATCH_MSG_INFO);
+            assert_eq!(header.info1 & INFO1_READ, INFO1_READ);
+            assert_eq!((header.info2, header.info4, header.generation), (0, None, None));
+            assert!(header.ttl.is_some());
+            // The namespace and the set.
+            assert_eq!((header.fields.len(), header.ops.len()), (2, 0));
+        }
+    }
+
+    #[test]
+    fn a_read_carries_its_ap_read_mode_and_its_compression() {
+        for compress in [false, true] {
+            let policy = BasePolicy {
+                read_mode_ap: ReadModeAp::All,
+                use_compression: true,
+                ..BasePolicy::default()
+            };
+            for (name, buffer) in reads(&policy, compress) {
+                let request = request_of(&buffer).unwrap();
+                let both = INFO1_READ_MODE_AP_ALL | INFO1_COMPRESS_RESPONSE;
+                assert_eq!(request.info1 & both, both, "{name}, compress {compress}");
+            }
+        }
+    }
+}

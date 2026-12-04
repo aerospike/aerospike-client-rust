@@ -99,9 +99,15 @@ pub async fn run() {
     println!("read_mode_ap = All: visits = {:?}", rec.bins.get("visits"));
 
     // ---- SC read mode: how strict the ordering guarantee is ----
-    // These only take effect in a strong-consistency namespace; in an AP
-    // namespace the server ignores them.
-    for mode in [ReadModeSc::Session, ReadModeSc::Linearize, ReadModeSc::AllowReplica] {
+    // These are for a strong-consistency namespace. An AP namespace has no
+    // such order to promise, and the server refuses a `Linearize` read
+    // there with `UnsupportedFeature`.
+    let modes: &[ReadModeSc] = if sc {
+        &[ReadModeSc::Session, ReadModeSc::Linearize, ReadModeSc::AllowReplica]
+    } else {
+        &[ReadModeSc::Session]
+    };
+    for &mode in modes {
         let mut policy = ReadPolicy::default();
         policy.base_policy.read_mode_sc = mode;
         let rec = client.get(&policy, &key, Bins::from(["visits"])).await.unwrap();
