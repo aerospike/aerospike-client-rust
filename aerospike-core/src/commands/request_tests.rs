@@ -643,3 +643,41 @@ mod counts {
         assert_eq!(rows[0].header.as_ref().unwrap().ops.len(), 65535);
     }
 }
+
+/// The generation a batch row expects, and the 16 bits it is sent in.
+mod batch_generation {
+    use super::{built, rows_of};
+    use crate::batch::BatchOperation;
+    use crate::operations::scalar;
+    use crate::policy::{BatchPolicy, GenerationPolicy};
+    use crate::{BatchWritePolicy, Bin, Key, Value};
+
+    fn key() -> Key {
+        Key::new("test", "set", Value::from(1)).unwrap()
+    }
+
+    #[test]
+    fn a_batch_generation_that_does_not_fit_16_bits_is_refused() {
+        for (generation, fits) in [(1, true), (65535, true), (65536, false), (65537, false)] {
+            let policy = BatchWritePolicy {
+                generation_policy: GenerationPolicy::ExpectGenEqual,
+                generation,
+                ..BatchWritePolicy::default()
+            };
+            let ops = vec![scalar::put(&Bin::new("a", Value::from(1)))];
+            let row = BatchOperation::write(&policy, key(), ops);
+            let request = built("batch write", |b| {
+                b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+            });
+            match request {
+                Some(request) => {
+                    assert!(fits, "a batch write took the generation {generation}");
+                    let (_, rows) = rows_of(&request).unwrap();
+                    let header = rows[0].header.as_ref().unwrap();
+                    assert_eq!(u32::from(header.generation.unwrap()), generation);
+                }
+                None => assert!(!fits, "a batch write refused the generation {generation}"),
+            }
+        }
+    }
+}

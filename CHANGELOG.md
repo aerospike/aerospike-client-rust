@@ -274,6 +274,10 @@
   * [CLIENT-6129] A batch row with more than 65535 operations or bin names was sent with its
     count cut to 16 bits, and the server read the operations past the count as the next row. It is
     now refused with `InvalidArgument`, as a single-record command already was.
+  * [CLIENT-6130] `BatchWritePolicy::generation` and `BatchDeletePolicy::generation` above 65535
+    were sent cut to 16 bits, so a row that expected generation 65537 was applied to a record at
+    generation 1. A batch row carries its generation in 16 bits; a larger one is now refused with
+    `InvalidArgument`.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -436,6 +436,17 @@ impl Buffer {
         }
     }
 
+    /// The generation a batch row expects, which the row carries in 16
+    /// bits.
+    fn batch_generation(generation: u32) -> Result<u16> {
+        u16::try_from(generation).map_err(|_| {
+            Error::invalid_argument(format!(
+                "A batch row carries a generation of at most {}: {generation}",
+                u16::MAX
+            ))
+        })
+    }
+
     pub(crate) fn resize_buffer(&mut self, size: usize) -> Result<()> {
         // Corrupted data streams can result in a huge length.
         // Do a sanity check here.
@@ -975,7 +986,7 @@ impl Buffer {
             self.write_u8(attr.write_attr);
             self.write_u8(attr.info_attr);
             self.write_u8(attr.txn_attr);
-            self.write_u16(attr.generation as u16);
+            self.write_u16(Self::batch_generation(attr.generation)?);
             self.write_u32(attr.expiration);
             if txn.is_some() {
                 self.write_batch_fields_txn(key, txn, ver, attr, filter, field_count, op_count)
@@ -987,7 +998,7 @@ impl Buffer {
             self.write_u8(attr.read_attr);
             self.write_u8(attr.write_attr);
             self.write_u8(attr.info_attr);
-            self.write_u16(attr.generation as u16);
+            self.write_u16(Self::batch_generation(attr.generation)?);
             self.write_u32(attr.expiration);
             self.write_batch_fields_reg(key, attr, filter, field_count, op_count)
         }
