@@ -300,9 +300,7 @@ impl StreamCommand {
 
             let data = conn.take(data_size).await?;
             match field_type {
-                x if x == FieldType::DigestRipe as u8 && data_size == 20 => {
-                    digest.copy_from_slice(data);
-                }
+                x if x == FieldType::DigestRipe as u8 => digest = digest_of(data)?,
                 x if x == FieldType::Namespace as u8 => top_k.namespace.extend_from_slice(data),
                 x if x == FieldType::Table as u8 => top_k.set_name.extend_from_slice(data),
                 x if x == FieldType::Lut as u8 && data_size == 8 => {
@@ -551,7 +549,7 @@ impl StreamCommand {
 
             match field_type {
                 x if x == FieldType::DigestRipe as u8 => {
-                    digest.copy_from_slice(conn.buffer().read_slice(data_size)?);
+                    digest = digest_of(conn.buffer().read_slice(data_size)?)?;
                 }
                 x if x == FieldType::Namespace as u8 => {
                     namespace = conn.buffer().read_str(data_size)?;
@@ -610,6 +608,18 @@ impl StreamCommand {
             error_detail,
         })
     }
+}
+
+/// The digest a row's digest field holds. A digest is 20 bytes: a field of
+/// another length is a corrupt reply, not a digest to cut or to pad, and the
+/// row it came with cannot be told from another.
+fn digest_of(data: &[u8]) -> Result<[u8; 20]> {
+    data.try_into().map_err(|_| {
+        Error::bad_response(format!(
+            "digest field of {} bytes, a digest is 20",
+            data.len()
+        ))
+    })
 }
 
 /// The fields of one batch or stream response row.
@@ -791,6 +801,65 @@ impl StreamCommand {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod row_field_tests {
+    //! The fields of a row are bytes the server sent: whatever they are, the
+    //! parser gives the fields or an error.
+    use super::{RowFields, StreamCommand};
+    use crate::commands::field_type::FieldType;
+    use crate::errors::Result;
+    use crate::net::{BufferedConn, Connection};
+    use crate::ErrorKind;
+
+    /// One field as it is on the wire: its length, its type, its data.
+    fn field(field_type: FieldType, data: &[u8]) -> Vec<u8> {
+        let mut bytes = u32::try_from(data.len() + 1).unwrap().to_be_bytes().to_vec();
+        bytes.push(field_type as u8);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    async fn parse(reply: &[u8], field_count: usize) -> Result<RowFields> {
+        let mut conn = Connection::new(
+            &crate::Host::new("127.0.0.1", 0),
+            &crate::ClientPolicy::default(),
+            None,
+        )
+        .await?;
+        let mut reader = BufferedConn::over(&mut conn, reply);
+        StreamCommand::parse_key_fields(&mut reader, field_count).await
+    }
+
+    fn is_bad_response(parsed: &Result<RowFields>) -> bool {
+        matches!(parsed, Err(e) if matches!(e.kind(), ErrorKind::BadResponse))
+    }
+
+    #[aerospike_macro::test]
+    async fn the_fields_of_a_row_are_read() {
+        let mut reply = field(FieldType::Namespace, b"test");
+        reply.extend(field(FieldType::Table, b"users"));
+        reply.extend(field(FieldType::DigestRipe, &[7; 20]));
+        reply.extend(field(FieldType::BValArray, &5u64.to_le_bytes()));
+
+        let fields = parse(&reply, 4).await.expect("a well-formed row");
+        assert_eq!(fields.key.namespace, "test");
+        assert_eq!(fields.key.set_name, "users");
+        assert_eq!(fields.key.digest, [7; 20]);
+        assert_eq!(fields.bval, Some(5));
+    }
+
+    #[aerospike_macro::test]
+    async fn a_digest_of_another_length_is_an_error() {
+        for len in [0, 1, 19, 21, 40] {
+            let reply = field(FieldType::DigestRipe, &vec![7; len]);
+            assert!(is_bad_response(&parse(&reply, 1).await), "a digest of {len} bytes");
+            // The same rule for a Top-K row, which reads its fields itself.
+            assert!(super::digest_of(&vec![7; len]).is_err(), "a digest of {len} bytes");
+        }
+        assert_eq!(super::digest_of(&[7; 20]).unwrap(), [7; 20]);
     }
 }
 

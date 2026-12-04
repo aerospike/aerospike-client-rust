@@ -242,6 +242,9 @@
     the server's error detail call themselves once a level. Nesting deeper than 128
     (`MAX_DEPTH`; the server allows 64) is now a `BadResponse`, and an error detail nested deeper
     is read up to that point.
+  * [CLIENT-6121] A row of a query, a scan or a batch whose digest field was not 20 bytes made
+    the client panic. It is now a `BadResponse`. A Top-K row with such a field was ranked under an
+    all-zero digest; it is refused the same way.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

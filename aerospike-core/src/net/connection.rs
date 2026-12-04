@@ -1499,6 +1499,23 @@ impl<'a> BufferedConn<'a> {
     }
 }
 
+#[cfg(test)]
+impl<'a> BufferedConn<'a> {
+    /// A reader over `reply`, as if a node had sent it compressed. The
+    /// parsers of a stream then run on a reply the test wrote, with no
+    /// socket: in this mode every byte comes from the decoder.
+    pub(crate) fn over(conn: &'a mut Connection, reply: &[u8]) -> Self {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(reply).expect("compress the reply");
+        let compressed = encoder.finish().expect("compress the reply");
+        let decoder = ZlibDecoder::new(std::io::Cursor::new(compressed));
+        Self::new_with_decoder(conn, decoder, reply.len())
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.close();
