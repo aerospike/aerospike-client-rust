@@ -21,7 +21,7 @@ fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
 on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`aerospike-core/src/msgpack/`, `commands/buffer.rs` or this directory. It is not a required check, and the pull-request gate does
+`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
@@ -198,6 +198,38 @@ modules still to do, transactions and query.
 The builders of operations that panic say so in their documentation (`lists::append_items` on an
 empty list, and three more): they are not counted here.
 
+### Partition and replica routing (`aerospike-core/src/cluster/partition.rs`, `key.rs`)
+
+A command is sent to a node chosen from the partition map: the key's digest gives a partition,
+the policy and the kind of the namespace give a way to choose among its replicas, and a retry
+moves on. The choices are small functions over places, with no node and no map in them
+(`first_usable`, `start_of`, `rack_choice`, `read_route`, `partition_of`), so that they can be
+proved for every input; the code that reads the map calls them.
+
+| Property | Harness |
+| --- | --- |
+| A digest has one partition, under 4096: the low 12 bits of its first two bytes, the low byte first | `a_digest_has_one_partition_under_4096`, test `a_digest_has_the_partition_of_its_first_two_bytes` (all 65536 values) |
+| A walk of the replicas takes the first usable one in its order, asks each once, and gives none only when none is usable, for any start | `a_walk_takes_the_first_usable_place_and_gives_none_only_when_there_is_none`, `a_walk_of_no_places_gives_none` |
+| Any value of a counter that callers share starts a walk at one of its places, and values in a row start at places in a row | `any_draw_starts_a_walk_at_one_of_its_places`, `draws_in_a_row_start_at_places_in_a_row`, tests `the_replica_counter_at_its_last_value_still_gives_a_node`, `the_node_counter_at_its_last_value_still_gives_a_node` |
+| The rack-aware choice is the first active replica on the most preferred rack that has one, the node of the last try left out; else the first active replica that is not that node; else that node if it is active: for every map of up to three replicas and two racks, against a statement that shares no walk with the code | `the_rack_choice_is_the_stated_order`, test `a_rack_read_prefers_its_racks_in_order_and_avoids_the_node_that_failed` |
+| A master-proles read, and a call for any node, is served by an active one while another caller draws from the same counter | tests `master_proles_finds_the_active_replica_while_others_read`, `a_random_node_is_found_while_others_ask`, `master_proles_goes_round_the_active_replicas` |
+| The replica a read goes by and whether it is linearized, for every replica, every read mode and both kinds of namespace; the kind is the one the map has for the key's namespace | tests `a_read_goes_by_what_its_policy_and_its_namespace_say` (all 40 cases), `a_read_takes_the_kind_of_its_namespace_from_the_map` |
+| A write goes to the master by `Master`, `MasterProles` and `Random` and walks the replicas by `Sequence` and `PreferRack`; the master is the first replica and no other | tests `a_write_goes_to_the_master_or_walks_the_replicas`, `the_master_is_the_first_replica_and_no_other` |
+| A sequence read starts where its sequence stands, at any value, and leaves it on the replica taken; a retry moves on, except after a client timeout for a write and for a linearized read | tests `a_sequence_walks_the_replicas_from_where_it_stands`, `a_retry_moves_on_unless_the_client_timed_out_on_a_write_or_a_linearized_read` (all 8 cases) |
+| A node that is given is in the column of its partition in the table of its namespace and is active: a partition past the last has no node, nor has a row past the replicas a table declares; a namespace the map lacks is an error that names it | tests `a_partition_past_the_last_has_no_node`, `a_table_with_rows_missing_gives_what_it_has`, `a_node_from_the_map_is_the_node_from_its_table`, `a_random_read_gets_an_active_node_of_the_cluster`, `a_rack_read_needs_a_rack_set_on_the_client` |
+
+The proofs and the tests were checked against 43 mutants and none survived. Four are the faults
+that were fixed, put back: a draw of the shared counter for each try, in the master-proles choice
+and in the choice of any node, and the draw that added to the counter's last value. The others
+break a property: a step of a walk, an order of the rack choice, a row of the read modes, a
+replica mode sent the wrong way, a retry rule, a bit of the partition. Thirteen are of the
+properties that Kani states and each fails its harness; four of those passed the unit tests at
+first and have a unit case each now.
+
+A partition past the last cannot be asked for today: a key's partition is masked and a query's
+range is checked before it is routed. The lookup refuses it all the same, since the id plus a
+replica's row would land in the row of another replica.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -294,6 +326,11 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   every input; its order is checked on every small pool, not proved.
 - Connections returned while a sweep runs. The sweep then still ends, by the limit on looks
   (`max_looks`), which no proof covers beyond the loom test of one return during one sweep.
+- The node choice against a map that changes under it. A choice reads one snapshot of the map;
+  whether a node is active is read as the walk goes, and a node closed after it was asked is
+  still given. The command then fails on it and the retry moves on.
+- The rack-aware choice for more than three replicas and two racks. It is proved on every map of
+  that size; the code does not depend on the counts.
 - The tend for every cluster. The rules are proved for every input. The whole tend is tested on
   the sequences named above and on every sequence of two events (three, on purpose) from a whole
   cluster of three fake nodes. Longer sequences, more nodes, a `seed_only_cluster` and anything
