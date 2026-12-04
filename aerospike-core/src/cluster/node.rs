@@ -448,33 +448,33 @@ impl Node {
             Ok(map) => map,
             Err(e) => {
                 // On failure, force re-discovery on the next tend cycle.
-                peers.set_gen_changed(true);
+                peers.raise_gen_changed();
                 self.refresh_failed();
                 return Err(e.chain_error("Info command failed"));
             }
         };
 
         if let Err(e) = self.validate_node(&info_map) {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.refresh_failed();
             return Err(e.chain_error("Failed to validate node"));
         }
 
         if let Err(e) = self.verify_peers_generation(&info_map, peers) {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.refresh_failed();
             return Err(e.chain_error("Failed to verify peers generation"));
         }
 
         if let Err(e) = self.verify_partition_generation(&info_map) {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.refresh_failed();
             return Err(e.chain_error("Failed to verify partition generation"));
         }
 
         if rack_aware {
             if let Err(e) = self.verify_rebalance_generation(&info_map) {
-                peers.set_gen_changed(true);
+                peers.raise_gen_changed();
                 self.refresh_failed();
                 return Err(e.chain_error("Failed to verify rebalance generation"));
             }
@@ -485,7 +485,7 @@ impl Node {
         // Reload peers, partitions and racks if there were failures on the
         // previous tend (mirror Java's behavior).
         if self.failures() > 0 {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.partition_changed.store(true, Ordering::Relaxed);
             if rack_aware {
                 self.rebalance_changed.store(true, Ordering::Relaxed);
@@ -684,9 +684,9 @@ impl Node {
         let stored = self.peers_generation.load(Ordering::Relaxed);
         match tend_rules::peers_generation(stored, gen) {
             PeersGeneration::Same => {}
-            PeersGeneration::Changed => peers.set_gen_changed(true),
+            PeersGeneration::Changed => peers.raise_gen_changed(),
             PeersGeneration::Restarted => {
-                peers.set_gen_changed(true);
+                peers.raise_gen_changed();
                 info!("Quick node restart detected: node={self} oldgen={stored} newgen={gen}");
                 // Drop accumulated failure count so the freshly-restarted
                 // node is treated like a healthy peer until proven

@@ -181,6 +181,11 @@
     `ClientPolicy::opening_connection_threshold` for good. With a threshold set, enough of them
     stopped every node of the cluster from opening connections in the background. The place is now
     given back however the open ends.
+  * [CLIENT-6100] Every tend read the peers list of every node, whether or not a peers generation
+    had changed: the flag that says "a generation changed" started raised and nothing lowered it. A
+    tend now reads the peers lists only when a node reports a new peers generation, a node's refresh
+    failed, or a listed peer has not joined yet. On a cluster that is not changing this is one info
+    request less for each node on each tend, and nodes are weighed for removal only on those tends.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

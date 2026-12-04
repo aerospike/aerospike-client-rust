@@ -535,10 +535,9 @@ impl Cluster {
         let seed_only = self.client_policy().seed_only_cluster;
         let metrics_enabled = self.metrics_enabled();
 
-        // Per-tend peer state. `gen_changed` is initialized to false (Java's
-        // default) and set to true if any node's peers-generation differs.
+        // Per-tend peer state. `gen_changed` starts false (Java's default)
+        // and is raised by any node whose peers generation differs.
         let peers = Peers::new(16, 16);
-        peers.set_gen_changed(false);
 
         let nodes = self.nodes();
         let names_before = Self::sorted_names(&nodes);
@@ -582,7 +581,7 @@ impl Cluster {
             // commands only) — mirrors the Go client's `ParDo` so tend
             // latency is bounded by the slowest node, not the sum of all
             // nodes. Safe to share `&peers` across the tasks: the phase-1
-            // `Peers` methods (`set_gen_changed`, `increment_refresh_count`)
+            // `Peers` methods (`raise_gen_changed`, `increment_refresh_count`)
             // are atomic, and each task touches only its own node.
             let refresh_tasks = nodes.iter().map(|node| {
                 let peers = &peers;
@@ -1747,7 +1746,6 @@ impl Cluster {
             // `Peers` so any pending generation produced here doesn't bleed
             // into the next tend cycle's accounting.
             let harvest = Peers::new(16, 16);
-            harvest.set_gen_changed(false);
             harvest.reset_refresh_count();
             if let Err(err) = seed_node.refresh_peers(self, &harvest).await {
                 self.record_seed_error(seed.clone(), &err);

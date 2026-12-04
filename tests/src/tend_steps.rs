@@ -281,9 +281,51 @@ async fn tend(cluster: &Client) {
     check(cluster);
 }
 
+/// Long enough for a background attempt at a peer to be due again.
+async fn next_interval() {
+    tokio::time::sleep(Duration::from_millis(260)).await;
+}
+
 // ---------------------------------------------------------------------------
 // Convergence
 // ---------------------------------------------------------------------------
+
+/// Three nodes that list each other and own a third of the partitions each:
+/// one tend from a single seed finds them all, reads every map, and leaves
+/// a view that needs no second tend.
+#[aerospike_macro::test]
+async fn a_healthy_cluster_is_whole_after_one_tend() {
+    let (a, b, c) = (Fake::start("A").await, Fake::start("B").await, Fake::start("C").await);
+    a.lists(5, &[&b, &c]).owns(1, 0..1400);
+    b.lists(5, &[&a, &c]).owns(1, 1400..2800);
+    c.lists(5, &[&a, &b]).owns(1, 2800..4096);
+    let cluster = cluster(&[&a]);
+
+    tend(&cluster).await;
+
+    assert_eq!(names(&cluster), ["A", "B", "C"]);
+    assert!(cluster.partition_map_ready());
+    assert!(cluster.partition_map_complete());
+    for (fake, slot) in [(&a, 0), (&b, 1400), (&c, 4095)] {
+        assert!(Arc::ptr_eq(&owner(&cluster, slot), &node_of(&cluster, fake)), "slot {slot}");
+    }
+
+    // The second tend reads the lists of the nodes the seed brought in,
+    // which were not asked for theirs yet. After it nothing has changed on
+    // the servers: a tend asks for no list and no map, and changes nothing.
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "B", "C"]);
+    for fake in [&a, &b, &c] {
+        fake.forget();
+    }
+    let before = masters(&cluster);
+    tend(&cluster).await;
+    assert!(same_owners(&before, &masters(&cluster)));
+    for fake in [&a, &b, &c] {
+        assert_eq!(fake.asked("peers-clear-std"), 0, "{}", fake.name);
+        assert_eq!(fake.asked("replicas"), 0, "{}", fake.name);
+    }
+}
 
 /// A node reached only through a peer of a peer joins in the tend that
 /// finds the first of them, and has its map read in that tend.
@@ -343,6 +385,41 @@ async fn construction_ends_for_a_cluster_that_never_becomes_whole() {
 // ---------------------------------------------------------------------------
 // The node list
 // ---------------------------------------------------------------------------
+
+/// Two nodes that answer and list each other stay, and stay the same two
+/// nodes, on tends that weigh removal and on tends that do not. A node is
+/// counted once for each node that lists it in the tend, starting from
+/// zero every tend.
+#[aerospike_macro::test]
+async fn nodes_that_answer_and_list_each_other_are_never_removed() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.lists(5, &[&b]).owns(1, 0..2048);
+    b.lists(5, &[&a]).owns(1, 2048..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let (node_a, node_b) = (node_of(&cluster, &a), node_of(&cluster, &b));
+
+    for generation in 6..14 {
+        // A new peers generation makes the tend read the lists and weigh
+        // every node for removal.
+        a.lists(generation, &[&b]);
+        b.lists(generation, &[&a]);
+        tend(&cluster).await;
+        assert!(Arc::ptr_eq(&node_a, &node_of(&cluster, &a)));
+        assert!(Arc::ptr_eq(&node_b, &node_of(&cluster, &b)));
+        assert_eq!(cluster.nodes().len(), 2);
+        assert_eq!(node_a.reference_count(), 1, "generation {generation}");
+        assert_eq!(node_b.reference_count(), 1, "generation {generation}");
+        assert_eq!(node_a.peers_generation(), generation as isize);
+    }
+
+    // No list is read: nobody is counted, and nobody is removed for it.
+    tend(&cluster).await;
+    assert_eq!(node_a.reference_count(), 0);
+    assert_eq!(node_b.reference_count(), 0);
+    assert_eq!(names(&cluster), ["A", "B"]);
+    assert!(cluster.partition_map_complete());
+}
 
 /// A peer that is listed but is no node is counted for nobody.
 #[aerospike_macro::test]
@@ -431,6 +508,49 @@ async fn an_unlisted_node_that_answers_stays_while_it_owns_a_partition() {
 // ---------------------------------------------------------------------------
 // Generations and failures
 // ---------------------------------------------------------------------------
+
+/// A peers generation is taken only in a tend in which every peer of the
+/// list is a node. Until then the list is read again on every tend.
+#[aerospike_macro::test]
+async fn a_peers_generation_is_taken_only_when_every_listed_peer_is_a_node() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    b.lists(5, &[&a]).owns(1, 0..0);
+    b.down();
+    a.lists(7, &[&b]);
+    let cluster = cluster(&[&a]);
+
+    for _ in 0..4 {
+        a.forget();
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A"]);
+        assert_ne!(node_of(&cluster, &a).peers_generation(), 7);
+        assert_eq!(a.asked("peers-clear-std"), 1, "the list is read again");
+        next_interval().await;
+    }
+
+    b.up();
+    let mut joined = false;
+    for _ in 0..20 {
+        tend(&cluster).await;
+        joined = names(&cluster) == ["A", "B"];
+        assert!(
+            joined || node_of(&cluster, &a).peers_generation() != 7,
+            "the generation was taken before B joined"
+        );
+        if joined {
+            break;
+        }
+        next_interval().await;
+    }
+    assert!(joined, "B answers and never joined");
+
+    // Every peer is a node: the generation is taken and the list is left alone.
+    tend(&cluster).await;
+    assert_eq!(node_of(&cluster, &a).peers_generation(), 7);
+    a.forget();
+    tend(&cluster).await;
+    assert_eq!(a.asked("peers-clear-std"), 0);
+}
 
 /// Each way a refresh can fail counts one failure and one failed tend,
 /// forgets the node's generations, and has the peers and the map read
