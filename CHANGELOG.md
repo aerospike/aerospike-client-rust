@@ -250,6 +250,10 @@
     the command that adds keys to a transaction. A field of no length, or longer than the reply, is
     now a `BadResponse`. A field of a user or a role is also held to the length the reply declares
     for it, so a value that is read wrong cannot shift the fields after it.
+  * [CLIENT-6123] A reply to a single-record command (read, write, delete, touch, exists, the
+    transaction commands) whose declared size was smaller than its header made a debug build
+    panic; a release build failed the command with an invalid-argument error about a buffer size.
+    It is now a `BadResponse`.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

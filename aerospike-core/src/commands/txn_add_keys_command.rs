@@ -109,9 +109,7 @@ impl Command for TxnAddKeysCommand<'_> {
         }
 
         // Parse the deadline from the response fields.
-        let sz = conn.buffer.read_i64(None)?;
-        let header_length = i64::from(conn.buffer.read_u8(None)?);
-        let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - header_length) as usize;
+        let receive_size = conn.buffer.body_size()?;
 
         conn.buffer.reset_offset();
         let field_count = conn.buffer.read_u16(Some(26))? as usize;

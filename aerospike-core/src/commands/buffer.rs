@@ -276,6 +276,15 @@ fn field_at(data: &[u8], at: usize) -> Option<(u8, usize)> {
     (end <= data.len()).then_some((field_type, data_size))
 }
 
+/// How many bytes of a reply follow its header, from the two numbers the
+/// header gives: the size of the message after its first eight bytes (the
+/// low 48 bits of `proto`) and the length of the header in that size. A
+/// reply that says it is shorter than its own header is not a reply.
+fn body_size_of(proto: u64, header_length: u8) -> Option<usize> {
+    let size = (proto & 0xFFFF_FFFF_FFFF).checked_sub(u64::from(header_length))?;
+    usize::try_from(size).ok()
+}
+
 // Holds data buffer for the command
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
@@ -2422,6 +2431,26 @@ impl Buffer {
         Ok(())
     }
 
+    /// How many bytes of the reply follow the header this buffer holds.
+    pub(crate) fn body_size(&self) -> Result<usize> {
+        let (Some(proto), Some([header_length])) = (
+            bytes_at::<8>(&self.data_buffer, 0),
+            bytes_at::<1>(&self.data_buffer, 8),
+        ) else {
+            return Err(Error::bad_response(format!(
+                "a reply header of {} bytes",
+                self.data_buffer.len()
+            )));
+        };
+        let proto = u64::from_be_bytes(proto);
+        body_size_of(proto, header_length).ok_or_else(|| {
+            Error::bad_response(format!(
+                "a reply of {} bytes with a header of {header_length}",
+                proto & 0xFFFF_FFFF_FFFF
+            ))
+        })
+    }
+
     /// The header of the field at the cursor: its type and how many bytes
     /// of data follow, all of them in the buffer. The cursor is left at the
     /// data.
@@ -3094,6 +3123,19 @@ mod proofs {
                 }
             }
             None => assert!(at > len || N > len - at),
+        }
+    }
+
+    /// The body of a reply is what its size leaves after its header, and a
+    /// reply smaller than its header has none: no header underflows.
+    #[kani::proof]
+    fn the_body_of_a_reply_is_its_size_less_its_header() {
+        let proto: u64 = kani::any();
+        let header_length: u8 = kani::any();
+        let size = proto & 0xFFFF_FFFF_FFFF;
+        match body_size_of(proto, header_length) {
+            Some(body) => assert!(body as u64 + header_length as u64 == size),
+            None => assert!(size < header_length as u64),
         }
     }
 
@@ -4058,6 +4100,28 @@ mod tests {
         assert!(buf.read_str(4).is_err());
         assert_eq!(buf.read_blob(3).unwrap(), vec![2, 3, 4]);
         assert_eq!(buf.remaining(), 0);
+    }
+
+    #[test]
+    fn a_reply_smaller_than_its_header_has_no_body() {
+        // The first nine bytes of a reply: version 2, type 3, the size of
+        // what follows the first eight bytes, then the header's length.
+        let header = |size: u64, header_length: u8| {
+            let mut buf = Buffer::new(0);
+            buf.data_buffer = ((2 << 56) | (3 << 48) | size).to_be_bytes().to_vec();
+            buf.data_buffer.push(header_length);
+            buf
+        };
+        assert_eq!(header(22, 22).body_size().unwrap(), 0);
+        assert_eq!(header(100, 22).body_size().unwrap(), 78);
+        for size in [0, 21] {
+            let err = header(size, 22).body_size().expect_err("smaller than its header");
+            assert!(matches!(err.kind(), crate::ErrorKind::BadResponse), "{err}");
+        }
+        // A header that is not all there.
+        let mut cut = header(100, 22);
+        cut.data_buffer.truncate(8);
+        assert!(cut.body_size().is_err());
     }
 
     #[test]
