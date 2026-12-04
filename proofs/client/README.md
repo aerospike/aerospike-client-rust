@@ -144,6 +144,7 @@ its aliases, and the partition map names no node outside the list. No server is 
 | Each way a refresh fails counts one failure and one failed tend and forgets the generations; the next good refresh reads peers and map again and clears both counts | `a_failed_refresh_forgets_the_generations_and_the_next_good_one_reads_all_again` |
 | A map that cannot be read leaves the published map alone, takes no generation and is asked for again, while another node's claim of the same tend lands | `a_map_that_cannot_be_read_is_asked_for_again` |
 | A tend that panics part-way publishes nothing, and the next one runs; the tend task outlives it | `a_tend_that_panics_publishes_nothing_and_the_next_one_runs`, `the_tend_task_outlives_a_tend_that_panics` |
+| Every sequence of two events from a whole cluster of three nodes, a tend after each (225 histories; 3375 with three events, run on purpose). The events: a node stops or starts answering, starts or stops listing another, claims every partition, answers under another name. After every tend: the checks above; a node that answers and that an answering node lists is neither removed nor replaced; no listed node is inactive or known by a name its address does not answer to | `every_sequence_of_two_events_leaves_a_sound_view`, `every_sequence_of_three_events_leaves_a_sound_view` (ignored: three minutes) |
 | A tend after `close` does nothing; `close` does not wait out the tend interval and leaves an empty view | `a_tend_after_close_does_nothing`, `close_ends_the_tend_task_at_once_and_nothing_tends_after_it` |
 
 In `cluster/mod.rs` (`tend_tests`), on the list and the map alone:
@@ -184,7 +185,9 @@ Checked by tests that were there before this work, against fake nodes or a scrip
 - Connections returned while a sweep runs. The sweep then still ends, by the limit on looks
   (`max_looks`), which no proof covers beyond the loom test of one return during one sweep.
 - The tend for every cluster. The rules are proved for every input. The whole tend is tested on
-  the sequences named above, over two or three fake nodes; other sequences are not explored.
+  the sequences named above and on every sequence of two events (three, on purpose) from a whole
+  cluster of three fake nodes. Longer sequences, more nodes, a `seed_only_cluster` and anything
+  that depends on time between two tends (a peer retried in the background) are not enumerated.
 - That only a tend writes the node list, the aliases and the partition map, in a release build.
   Debug builds check it at every write (`Cluster::begin_turn`, `in_turn`), and so every test
   suite does; a release build takes the turn and checks nothing.

@@ -59,6 +59,16 @@ struct Fake {
     table: Arc<Mutex<HashMap<String, String>>>,
     up: Arc<AtomicBool>,
     asked: Arc<Mutex<Vec<String>>>,
+    /// The task that accepts connections; it ends with the fake.
+    accepting: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        if let Some(accepting) = self.accepting.take() {
+            accepting.abort();
+        }
+    }
 }
 
 fn bitmap(owned: Range<usize>) -> String {
@@ -88,7 +98,8 @@ impl Fake {
         ] {
             table.insert(command.to_string(), value);
         }
-        let fake = Fake {
+        let mut fake = Fake {
+            accepting: None,
             name: name.to_string(),
             addr,
             table: Arc::new(Mutex::new(table)),
@@ -96,7 +107,7 @@ impl Fake {
             asked: Arc::new(Mutex::new(Vec::new())),
         };
         let (table, up, asked) = (fake.table.clone(), fake.up.clone(), fake.asked.clone());
-        tokio::spawn(async move {
+        fake.accepting = Some(tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
@@ -139,7 +150,7 @@ impl Fake {
                     }
                 });
             }
-        });
+        }));
         fake
     }
 
@@ -1125,4 +1136,235 @@ async fn construction_fails_only_when_no_node_produced_a_map() {
     assert!(client.partition_map_complete());
     assert_eq!(node_of(&client, &b).partition_generation(), -1);
     client.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Every short sequence of events
+// ---------------------------------------------------------------------------
+
+/// Something that happens to a cluster of three nodes between two tends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Event {
+    /// The node stops answering, or answers again.
+    Flip(usize),
+    /// The first node starts or stops listing the second as a peer.
+    List(usize, usize),
+    /// The node claims every partition.
+    Claim(usize),
+    /// The node answers under another name, or under its own again: a
+    /// server replaced behind the address.
+    Rename(usize),
+}
+
+fn every_event() -> Vec<Event> {
+    let mut all = Vec::new();
+    for node in 0..3 {
+        all.push(Event::Flip(node));
+        all.push(Event::Claim(node));
+        all.push(Event::Rename(node));
+        for peer in (0..3).filter(|peer| *peer != node) {
+            all.push(Event::List(node, peer));
+        }
+    }
+    all
+}
+
+/// Three fake nodes and what the test made of them.
+struct World {
+    fakes: Vec<Fake>,
+    up: [bool; 3],
+    renamed: [bool; 3],
+    lists: [[bool; 3]; 3],
+    generation: u32,
+}
+
+impl World {
+    /// A whole cluster: every node lists the other two and owns a third.
+    async fn whole() -> World {
+        let mut fakes = Vec::new();
+        for name in ["A", "B", "C"] {
+            fakes.push(Fake::start(name).await);
+        }
+        let world = World {
+            fakes,
+            up: [true; 3],
+            renamed: [false; 3],
+            lists: [[false, true, true], [true, false, true], [true, true, false]],
+            generation: 5,
+        };
+        for node in 0..3 {
+            world.publish_list(node);
+            world.fakes[node].owns(1, node * 1400..((node + 1) * 1400).min(PARTITIONS));
+        }
+        world.fakes[2].owns(1, 2800..PARTITIONS);
+        world
+    }
+
+    fn publish_list(&self, node: usize) {
+        let peers: Vec<&Fake> = (0..3)
+            .filter(|peer| self.lists[node][*peer])
+            .map(|peer| &self.fakes[peer])
+            .collect();
+        self.fakes[node].lists(self.generation, &peers);
+    }
+
+    /// The name the node answers under now.
+    fn answers_as(&self, node: usize) -> String {
+        let name = &self.fakes[node].name;
+        if self.renamed[node] {
+            format!("{name}2")
+        } else {
+            name.clone()
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        self.generation += 1;
+        match event {
+            Event::Flip(node) => {
+                self.up[node] = !self.up[node];
+                if self.up[node] {
+                    self.fakes[node].up();
+                } else {
+                    self.fakes[node].down();
+                }
+            }
+            Event::List(node, peer) => {
+                self.lists[node][peer] = !self.lists[node][peer];
+                self.publish_list(node);
+            }
+            Event::Claim(node) => {
+                self.fakes[node].owns(self.generation, 0..PARTITIONS);
+            }
+            Event::Rename(node) => {
+                self.renamed[node] = !self.renamed[node];
+                self.fakes[node].set("node", &self.answers_as(node));
+            }
+        }
+    }
+
+    /// The fake a node of the client stands for, by its address.
+    fn fake_of(&self, node: &Node) -> usize {
+        let host = node.host();
+        (0..3)
+            .find(|fake| self.fakes[*fake].host() == host)
+            .expect("every node is at the address of a fake")
+    }
+
+    /// The node answers, and under the name the client knows it by.
+    fn answers(&self, node: &Node) -> bool {
+        let fake = self.fake_of(node);
+        self.up[fake] && self.answers_as(fake) == node.name()
+    }
+}
+
+/// One tend of `cluster` in `world`, and what must hold after any tend.
+async fn tend_in(world: &World, cluster: &Client) {
+    let before = cluster.nodes();
+    tend(cluster).await;
+    let after = cluster.nodes();
+    let listed = |node: &Arc<Node>| after.iter().any(|n| Arc::ptr_eq(n, node));
+
+    // A node that answers, and that another node that answers lists under
+    // its name, is not removed and not replaced.
+    for node in &before {
+        let fake = world.fake_of(node);
+        let vouched = world.fakes[fake].name == node.name()
+            && before.iter().any(|other| {
+                !Arc::ptr_eq(other, node)
+                    && world.answers(other)
+                    && world.lists[world.fake_of(other)][fake]
+            });
+        if world.answers(node) && vouched {
+            assert!(listed(node), "{node} answers and is listed, and was removed");
+        }
+    }
+    // No node is inactive, and none is known by a name its address does
+    // not answer to.
+    for node in &after {
+        assert!(node.is_active(), "{node} is in the list and inactive");
+        let fake = world.fake_of(node);
+        assert!(
+            !world.up[fake] || world.answers_as(fake) == node.name(),
+            "{node} is in the list, and its address answers as {}",
+            world.answers_as(fake)
+        );
+    }
+}
+
+/// A whole cluster of three nodes, then `events` with a tend after each.
+async fn history(events: Vec<Event>) {
+    let mut world = World::whole().await;
+    let cluster = cluster(&[&world.fakes[0]]);
+    tend_in(&world, &cluster).await;
+    assert_eq!(names(&cluster), ["A", "B", "C"]);
+    assert!(cluster.partition_map_complete());
+    for event in events {
+        world.apply(event);
+        tend_in(&world, &cluster).await;
+    }
+}
+
+/// Runs every sequence of `length` events, `per_second` of them a second
+/// at most: each history opens some twenty connections, and a machine has
+/// only so many local ports to give in half a minute.
+async fn every_history(length: usize, per_second: usize) {
+    let all = every_event();
+    let mut histories: Vec<Vec<Event>> = vec![Vec::new()];
+    for _ in 0..length {
+        histories = histories
+            .iter()
+            .flat_map(|history| {
+                all.iter().map(move |event| {
+                    let mut longer = history.clone();
+                    longer.push(*event);
+                    longer
+                })
+            })
+            .collect();
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for batch in histories.chunks(8) {
+        let started = tokio::time::Instant::now();
+        let running: Vec<_> = batch
+            .iter()
+            .map(|events| (events, tokio::spawn(history(events.clone()))))
+            .collect();
+        for (events, run) in running {
+            if let Err(err) = run.await {
+                let why = err
+                    .try_into_panic()
+                    .ok()
+                    .and_then(|panic| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "the history did not finish".to_string());
+                failed.push(format!("{events:?}: {why}"));
+            }
+        }
+        tokio::time::sleep_until(started + Duration::from_millis(8000 / per_second as u64)).await;
+    }
+    assert!(
+        failed.is_empty(),
+        "{} of {} histories failed, the first of them:\n{}",
+        failed.len(),
+        histories.len(),
+        failed.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
+/// Every sequence of two events on a whole cluster of three nodes, a tend
+/// after each event: 225 histories. After every tend the checks of
+/// [`check`] and of [`tend_in`] hold, and no tend fails or panics. Debug
+/// builds also stop on any write of the view outside a tend.
+#[aerospike_macro::test]
+async fn every_sequence_of_two_events_leaves_a_sound_view() {
+    every_history(2, 200).await;
+}
+
+/// The same for every sequence of three events: 3375 histories, some three
+/// minutes. Run on purpose:
+/// `cargo test ... --test lib -- --ignored src::tend_steps::every_sequence_of_three`.
+#[aerospike_macro::test]
+#[ignore = "three minutes: run on purpose"]
+async fn every_sequence_of_three_events_leaves_a_sound_view() {
+    every_history(3, 20).await;
 }
