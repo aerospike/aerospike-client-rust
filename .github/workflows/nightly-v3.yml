@@ -12,3 +12,10 @@ jobs:
     with:
       branch: v3
     secrets: inherit
+
+  # The Kani and loom proofs of the client (proofs/client/README.md).
+  proofs:
+    name: proofs (v3)
+    uses: ./.github/workflows/proofs.yml
+    with:
+      branch: v3

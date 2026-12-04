@@ -1,0 +1,133 @@
+name: Client proofs (Kani, loom)
+
+# The machine-checked properties of the client: proofs/client/README.md.
+#
+# They take minutes and a normal build never compiles them (`cfg(kani)`,
+# `cfg(aerospike_loom)`), so they are not part of the pull-request gate. They
+# run every night through the nightly workflow, and on a pull request only
+# when it touches the code a proof is about, the proofs themselves or this
+# file. Not a required check.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - v3
+    paths:
+      - 'aerospike-core/src/net/**'
+      - 'aerospike-core/src/cluster/**'
+      - 'aerospike-core/src/commands/buffer.rs'
+      - 'aerospike-core/Cargo.toml'
+      - 'proofs/client/**'
+      - '.github/workflows/proofs.yml'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      branch:
+        description: 'Branch to check (e.g. v3)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proofs-${{ inputs.branch || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # The harnesses were written against this version. A newer Kani can make a
+  # harness that fits stop fitting: raise it on purpose, with a full run.
+  KANI_VERSION: "0.68.0"
+
+# Every `uses:` is pinned to a commit; the comment names the tag it was taken
+# from.
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────
+  # Kani: each property for every input of a function.
+  # ────────────────────────────────────────────────────────────────────────
+  kani:
+    name: kani
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      # kani.sh stops a solver past this much memory, or this many seconds.
+      # Kani has no limit of its own, and a solver out of memory takes the
+      # runner with it.
+      KANI_MEM_GB: 6
+      KANI_TIMEOUT: 900
+      KANI_OUT: ${{ github.workspace }}/target/kani-out
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch, 2026-10
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: proofs-kani
+
+      - name: Install Kani ${{ env.KANI_VERSION }}
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+
+      - name: Every Kani harness
+        run: proofs/client/kani.sh
+
+      - name: Upload the output of the harnesses
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kani-output
+          path: ${{ env.KANI_OUT }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ────────────────────────────────────────────────────────────────────────
+  # loom: each property under every interleaving of a few threads.
+  # ────────────────────────────────────────────────────────────────────────
+  loom:
+    name: loom
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.branch }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch, 2026-10
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: proofs-loom
+          # loom.sh builds into a target directory of its own.
+          workspaces: ". -> target/loom"
+
+      - name: Every loom test
+        run: proofs/client/loom.sh

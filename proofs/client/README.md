@@ -19,6 +19,12 @@ written against Kani 0.68. `kani.sh` stops a solver that passes `KANI_MEM_GB` (d
 `KANI_TIMEOUT` seconds (default 600): Kani itself has no memory limit, and a harness that does not
 fit takes the machine with it.
 
+CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
+on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
+`commands/buffer.rs` or this directory. It is not a required check, and the pull-request gate does
+not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
+The Kani version is pinned there.
+
 The cfg is `aerospike_loom` and not `loom`, because `--cfg loom` also switches tokio to its own loom
 build, which does not compile here.
 
