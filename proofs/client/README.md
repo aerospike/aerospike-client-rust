@@ -165,9 +165,10 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   boundary by the test `pooled_and_plain_resize_agree_at_every_boundary`.
 - The pool with more than two classes and two slots. The proofs are by induction from any state
   within the invariant, on a pool of that shape; the code does not depend on the counts.
-- That every caller of the queue keeps the two rules of a slot. The code that opens connections
-  does so by construction (`Slot`). `PooledConnection`, the recovery task and the tests still call
-  `put_back` and `reduce_capacity` themselves; they are covered by tests, not proofs.
+- That every caller of the queue keeps the two rules of a slot. The code that opens connections,
+  the return of a connection (`PooledConnection`) and the recovery task do so by construction
+  (`Slot`). `Node::put_connection` and the tests still call `put_back` and `reduce_capacity`
+  themselves; they are covered by tests, not proofs.
 - The order of the idle queue by deadline. The sweep looks only at the oldest connection. A
   deadline is set at a connection's last read and the order at its return, so a connection can
   expire behind a fresher one; it is then retired late, or taken by a command first.

@@ -209,6 +209,11 @@
   * [CLIENT-6106] `Cluster::aliases` could lose the address of a node that is in the cluster.
     Removing a node deleted its addresses from the alias map even when a newer node had taken one
     over, as when a server restarts under a new node id on the same address.
+  * [CLIENT-6109] A connection that timed out in the middle of a reply is handed to a background
+    task that reads the rest of the reply (`timeout_delay`). When that task never finished, because
+    it panicked or was dropped with the runtime, the connection's place in the pool was never given
+    back, and the node could open one connection less for the life of the client. The place is now
+    given back however the task ends.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

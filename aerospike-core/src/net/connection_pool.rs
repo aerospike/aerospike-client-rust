@@ -826,22 +826,22 @@ impl ConnectionPool {
     /// this method will try to recover the connection by parsing the rest of the data
     /// and returning the connection to a valid state.
     ///
-    /// `guard` holds the queue's `recovering` gauge slot for as long as this
-    /// task lives; it is released when the task finishes or is dropped.
-    async fn recover_connection(queue: Queue, mut conn: Connection, guard: RecoveringGuard) {
+    /// `guard` holds the queue's `recovering` gauge for as long as this task
+    /// lives, and `slot` the connection's slot: both are given back when the
+    /// task finishes, and also when it is dropped before it does or panics.
+    async fn recover_connection(slot: Slot, mut conn: Connection, guard: RecoveringGuard) {
         let mut r = crate::net::connection::ConnectionRecovery::new(&mut conn);
         r.recover().await;
         drop(guard);
         if conn.state == ConnectionState::Ready {
-            queue.put_back(conn);
+            slot.park(conn);
             return;
         }
 
         // Recovery gave up: the socket is closed and its slot released.
-        if let Some(metrics) = queue.metrics() {
+        if let Some(metrics) = slot.queue().metrics() {
             metrics.incr_connections_closed(CloseReason::Error);
         }
-        queue.reduce_capacity();
     }
 }
 
@@ -881,25 +881,22 @@ impl PooledConnection {
 impl Drop for PooledConnection {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
+            // The connection's slot is settled here, once, whichever way the
+            // connection goes: dropping the slot gives it back.
+            let slot = self.queue.adopt_slot();
             match conn.state {
+                ConnectionState::Ready => slot.park(conn),
                 ConnectionState::Closed => {
-                    self.queue.reduce_capacity();
                     if let Some(metrics) = self.queue.metrics() {
                         metrics.incr_connections_closed(CloseReason::Error);
                     }
                 }
-                ConnectionState::Ready => self.queue.put_back(conn),
                 _ if conn.should_attempt_recovery() => {
                     // need to spawn a new green thread to avoid blocking the current one
                     let guard = RecoveringGuard::new(&self.queue);
-                    aerospike_rt::spawn(ConnectionPool::recover_connection(
-                        Queue(self.queue.0.clone()),
-                        conn,
-                        guard,
-                    ));
+                    aerospike_rt::spawn(ConnectionPool::recover_connection(slot, conn, guard));
                 }
                 _ => {
-                    self.queue.reduce_capacity();
                     if let Some(metrics) = self.queue.metrics() {
                         metrics.incr_connections_closed(CloseReason::Error);
                     }
@@ -1525,6 +1522,38 @@ mod tests {
         drop(abandoned);
         assert_eq!(p.total_reserved(), 0);
         let _c = p.make_conn(0).await.expect("the slot is free again");
+    }
+
+    /// A connection that timed out in the middle of a reply goes to a
+    /// background task that reads the rest of it. A task that never gets to
+    /// run (it is dropped with the runtime, or it panics) used to keep the
+    /// connection's slot for good.
+    #[cfg(feature = "rt-tokio")]
+    #[test]
+    fn a_recovery_that_never_runs_gives_its_slot_back() {
+        let policy = ClientPolicy {
+            max_conns_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        let p = ConnectionPool::new(Host::new("some-url", 30000), policy, None, None, None);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The recovery is spawned and not run: nothing awaits on this
+        // runtime after the connection is dropped.
+        runtime.block_on(async {
+            let mut conn = p.make_conn(0).await.expect("make_conn failed");
+            conn.set_timeout_delay(true, 1000);
+            conn.set_state(ConnectionState::ReadingHeader(8));
+            drop(conn);
+        });
+        assert_eq!((p.total_reserved(), p.recovering_conns()), (1, 1));
+
+        drop(runtime);
+        assert_eq!(p.recovering_conns(), 0);
+        assert_eq!(p.total_reserved(), 0, "the slot");
     }
 
     /// The queues' shares add up to the limit and are within one of each
