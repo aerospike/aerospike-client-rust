@@ -700,6 +700,68 @@ async fn a_seed_only_cluster_does_not_validate_a_seed_it_holds() {
     assert_eq!(a.asked("build"), 0);
 }
 
+/// A translator that records the view changes it is told of.
+struct Views(Mutex<Vec<u32>>);
+
+impl AddressTranslator for Views {
+    fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        Some(advertised.to_host())
+    }
+
+    fn on_cluster_view_changed(&self, view_change: u32) {
+        self.0.lock().unwrap().push(view_change);
+    }
+}
+
+/// A node that a seeding pass adds after construction is a change of the
+/// view, and the translator is told once: a seed of a seed-only cluster
+/// that comes up late.
+#[aerospike_macro::test]
+async fn a_seed_that_joins_late_is_a_view_change() {
+    let (a, s) = (Fake::start("A").await, Fake::start("S").await);
+    s.down();
+    let views = Arc::new(Views(Mutex::new(Vec::new())));
+    let policy = ClientPolicy {
+        seed_only_cluster: true,
+        address_translator: Some(views.clone()),
+        ..policy()
+    };
+    let client = Client::new(&policy, &vec![a.host(), s.host()]).await.unwrap();
+    assert_eq!(names(&client), ["A"]);
+    assert!(views.0.lock().unwrap().is_empty(), "the first view is no change");
+
+    s.up();
+    wait_for("S to join", || names(&client) == ["A", "S"]).await;
+    wait_for("the view change", || !views.0.lock().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(*views.0.lock().unwrap(), [1]);
+    client.close().await.unwrap();
+}
+
+/// The same for a cluster that lost every node and is seeded again: the
+/// nodes going is one change, the nodes coming back another.
+#[aerospike_macro::test]
+async fn a_cluster_seeded_again_is_a_view_change() {
+    let a = Fake::start("A").await;
+    let views = Arc::new(Views(Mutex::new(Vec::new())));
+    let policy = ClientPolicy {
+        address_translator: Some(views.clone()),
+        ..policy()
+    };
+    let client = Client::new(&policy, &vec![a.host()]).await.unwrap();
+    assert_eq!(names(&client), ["A"]);
+
+    a.down();
+    wait_for("A to go", || names(&client).is_empty()).await;
+    wait_for("the first change", || !views.0.lock().unwrap().is_empty()).await;
+    a.up();
+    wait_for("A to come back", || names(&client) == ["A"]).await;
+    wait_for("the second change", || views.0.lock().unwrap().len() >= 2).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(*views.0.lock().unwrap(), [1, 2]);
+    client.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Generations and failures
 // ---------------------------------------------------------------------------

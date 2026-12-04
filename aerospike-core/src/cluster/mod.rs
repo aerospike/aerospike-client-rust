@@ -574,6 +574,8 @@ impl Cluster {
         // Nodes this tend adds from the peers lists, exempt from the
         // split-cluster guard below.
         let mut added: Vec<Arc<Node>> = Vec::new();
+        // A node was tried on another address of its hostname.
+        let mut moved = false;
         if nodes.is_empty() {
             // Fall through to the non-refresh suffix (partition update).
         } else {
@@ -608,10 +610,7 @@ impl Cluster {
 
             // A node that has failed three tends running is tried on another
             // address of its hostname.
-            let moved = self.refresh_addresses(&nodes).await;
-            if moved && seed_only && self.initialized.load(Ordering::Relaxed) {
-                self.cluster_view_changed();
-            }
+            moved = self.refresh_addresses(&nodes).await;
 
             if seed_only {
                 // A seed that fails is kept. A node that is not active any
@@ -627,9 +626,6 @@ impl Cluster {
                     .collect();
                 if !gone.is_empty() {
                     self.remove_nodes_and_aliases(gone);
-                    if self.initialized.load(Ordering::Relaxed) {
-                        self.cluster_view_changed();
-                    }
                 }
             }
 
@@ -699,19 +695,6 @@ impl Cluster {
                     self.peer_retries.prune();
                 }
 
-                // A node added or removed, or a node advertising new
-                // addresses, is a cluster view change the translator may
-                // want to know about. The view established by the
-                // constructor's tends is the starting view and is not
-                // notified.
-                if self.initialized.load(Ordering::Relaxed)
-                    && (moved
-                        || peers.address_changed()
-                        || Self::sorted_names(&self.nodes()) != names_before)
-                {
-                    self.cluster_view_changed();
-                }
-
                 // Commit pending peers-generations: each parsing node's
                 // generation only advances if every peer it reported was
                 // materialized into the cluster. Otherwise we re-parse next
@@ -733,6 +716,20 @@ impl Cluster {
                     peers.invalid_hosts()
                 );
             }
+        }
+
+        // A node added or removed, or a node advertising new addresses, is a
+        // cluster view change the translator may want to know about. The
+        // view established by the constructor's tends is the starting view
+        // and is not notified. Told once a tend, here, where every way the
+        // list changes has run: the seeding above (of an empty list, and of
+        // a `seed_only_cluster` short of a seed) as much as the peers lists.
+        if self.initialized.load(Ordering::Relaxed)
+            && (moved
+                || peers.address_changed()
+                || Self::sorted_names(&self.nodes()) != names_before)
+        {
+            self.cluster_view_changed();
         }
 
         // Phase 4: refresh partition map / rack info for any node whose

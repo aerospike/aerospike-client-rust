@@ -228,6 +228,10 @@
     every tend: it opened a connection to each seed it already held, built a node for it and threw
     the node away. Only the seeds it is short of are validated now. A seed given by hostname is
     still validated each time.
+  * [CLIENT-6113] `AddressTranslator::on_cluster_view_changed` was not called for a node that
+    joined from the seeds after construction: a seed of a `seed_only_cluster` that came up late,
+    and the nodes of a cluster that had lost every node and was seeded again. It is now called for
+    every tend that changes the node list, once per tend.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

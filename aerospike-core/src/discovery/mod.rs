@@ -343,9 +343,10 @@ pub trait AddressTranslator: Send + Sync {
 
     /// Notifies the translator that the cluster view changed, so it can drop
     /// cached state. The client keeps one counter per client instance,
-    /// starting at 0, and adds one each time a peers refresh adds or removes
-    /// a node or changes the address a node advertises; the view established
-    /// at initialization is the starting view and is not notified. Runs on
+    /// starting at 0, and adds one for each tend that adds or removes a node
+    /// or changes the address a node advertises, whether the node came from
+    /// a peers list or from the seeds; the view established at
+    /// initialization is the starting view and is not notified. Runs on
     /// the tend task, in memory only. The default does nothing.
     fn on_cluster_view_changed(&self, view_change: u32) {
         let _ = view_change;
