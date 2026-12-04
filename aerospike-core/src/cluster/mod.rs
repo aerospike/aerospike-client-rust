@@ -123,6 +123,11 @@ pub struct Cluster {
     // refresher and the view-change notifications start after that.
     initialized: AtomicBool,
 
+    // Up while a tend runs, and while the tend task clears the view as it
+    // ends: the only times the node list, the aliases and the partition map
+    // are written. See `begin_turn`.
+    tending: AtomicBool,
+
     // All aliases for all nodes in cluster.
     aliases: AtomicArc<HashMap<Host, Arc<Node>>>,
 
@@ -266,7 +271,38 @@ struct ConvergenceState {
     namespaces: usize,
 }
 
+/// One turn at writing the cluster's view: a tend, or the cleanup of the
+/// tend task. Ends when dropped, so a tend that fails, panics or is dropped
+/// part-way gives the turn up.
+struct TendTurn<'a>(&'a AtomicBool);
+
+impl Drop for TendTurn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Cluster {
+    /// Takes the turn at writing the node list, the aliases and the
+    /// partition map. They have one writer at a time and no lock: a write is
+    /// a read of the published value, a change to the copy and a store, and
+    /// two of them interleaved lose one of the changes. Debug builds, the
+    /// test suites among them, stop on a second turn taken while one is
+    /// held, and on a write with no turn held (`in_turn`).
+    fn begin_turn(&self) -> TendTurn<'_> {
+        let held = self.tending.swap(true, Ordering::AcqRel);
+        debug_assert!(!held, "two tends run at once");
+        TendTurn(&self.tending)
+    }
+
+    /// Stops a debug build that writes the view outside a turn.
+    fn in_turn(&self, what: &str) {
+        debug_assert!(
+            self.tending.load(Ordering::Acquire),
+            "{what} written outside a tend"
+        );
+    }
+
     pub async fn new(policy: ClientPolicy, hosts: &[Host]) -> Result<Arc<Self>> {
         let (tx, rx) = mpsc::channel(100);
 
@@ -401,6 +437,7 @@ impl Cluster {
             translation_on_miss: policy.translation_on_miss,
             view_change: AtomicU32::new(0),
             initialized: AtomicBool::new(false),
+            tending: AtomicBool::new(false),
             client_policy: AtomicArc::from(policy),
             buffer_pool,
 
@@ -509,6 +546,7 @@ impl Cluster {
         // rather than in `close()`, so the "all node additions/deletions are
         // performed in tend thread" invariant (see `tend()`) is preserved.
         // This makes the cleanup race-free without any cross-thread sync.
+        let _turn = cluster.begin_turn();
         cluster.partition_map.store(Arc::new(HashMap::default()));
         *cluster.full_range_plans.write() = None;
         cluster.hashed_pass.store(Arc::new(None));
@@ -523,6 +561,7 @@ impl Cluster {
         if self.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let _turn = self.begin_turn();
 
         // Age this cluster's buffer pool. This plays the role the garbage
         // collector plays for Go's sync.Pool: idle oversized buffers are
@@ -829,6 +868,7 @@ impl Cluster {
             let partition_map = shared_map
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.in_turn("the partition map");
             self.partition_map.store(Arc::new(partition_map));
         }
 
@@ -1715,6 +1755,7 @@ impl Cluster {
         // their aliases stay, since the list refuses the node validated
         // for a seed it already holds and nothing would write them back.
         if self.nodes().is_empty() {
+            self.in_turn("the aliases");
             self.aliases.store(Arc::new(HashMap::new()));
         }
 
@@ -2718,6 +2759,7 @@ impl Cluster {
                 }
             }
         }
+        self.in_turn("the partition map");
         self.partition_map.store(Arc::new(scrubbed));
     }
 
@@ -2728,6 +2770,7 @@ impl Cluster {
         let mut aliases = self.aliases();
         if aliases.get(host).is_some_and(|owner| Arc::ptr_eq(owner, node)) {
             aliases.remove(host);
+            self.in_turn("the aliases");
             self.aliases.store(Arc::new(aliases));
         }
     }
@@ -2737,6 +2780,7 @@ impl Cluster {
         for alias in node.aliases() {
             aliases.insert(alias, node.clone());
         }
+        self.in_turn("the aliases");
         self.aliases.store(Arc::new(aliases));
     }
 
@@ -2984,6 +3028,7 @@ impl Cluster {
         let all_nodes_support_vector = new_nodes
             .iter()
             .all(|node| node.version().supports_vector());
+        self.in_turn("the node list");
         self.nodes.store(Arc::new(NodeSnapshot {
             nodes: new_nodes,
             all_nodes_support_vector,
@@ -3158,9 +3203,41 @@ mod tend_tests {
     /// A removed node owns nothing: its partitions are unowned until another
     /// node claims them, the map says so, and nothing in the map keeps the
     /// node alive.
+    /// The view has one writer at a time: a debug build stops on a write
+    /// with no turn held.
+    #[cfg(debug_assertions)]
+    #[aerospike_macro::test]
+    #[should_panic(expected = "the node list written outside a tend")]
+    async fn a_write_of_the_view_outside_a_tend_is_caught() {
+        let cluster = cluster();
+        cluster.add_nodes_and_aliases(&[node("A", 3000)]);
+    }
+
+    /// And on a second turn taken while one is held.
+    #[cfg(debug_assertions)]
+    #[aerospike_macro::test]
+    #[should_panic(expected = "two tends run at once")]
+    async fn two_tends_at_once_are_caught() {
+        let cluster = cluster();
+        let _turn = cluster.begin_turn();
+        let _second = cluster.begin_turn();
+    }
+
+    /// A turn ends when it is dropped, and the next one is taken.
+    #[aerospike_macro::test]
+    async fn a_turn_ends_when_it_is_dropped() {
+        let cluster = cluster();
+        drop(cluster.begin_turn());
+        assert!(!cluster.tending.load(Ordering::Acquire));
+        let _turn = cluster.begin_turn();
+        cluster.add_nodes_and_aliases(&[node("A", 3000)]);
+        assert_eq!(cluster.nodes().len(), 1);
+    }
+
     #[aerospike_macro::test]
     async fn a_removed_node_is_scrubbed_from_the_partition_map() {
         let cluster = cluster();
+        let _turn = cluster.begin_turn();
         let (a, b) = (node("A", 3000), node("B", 3001));
         cluster.add_nodes_and_aliases(&[a.clone(), b.clone()]);
         install(&cluster, &a, &replicas_reply(0, 1, &[0..2048]));
@@ -3303,6 +3380,7 @@ mod tend_tests {
     #[aerospike_macro::test]
     async fn removing_a_node_keeps_an_alias_another_node_took_over() {
         let cluster = cluster();
+        let _turn = cluster.begin_turn();
         let host = Host::new("10.0.0.1", 3000);
         let old = Arc::new(Node::test_node_on("OLD", &host));
         let new = Arc::new(Node::test_node_on("NEW", &host));
@@ -3319,6 +3397,7 @@ mod tend_tests {
     #[aerospike_macro::test]
     async fn a_node_that_is_not_added_gets_no_alias() {
         let cluster = cluster();
+        let _turn = cluster.begin_turn();
         let first = node("A", 3000);
         let second = node("A", 3001);
         cluster.add_nodes_and_aliases(&[first]);
@@ -3340,6 +3419,7 @@ mod tend_tests {
             order.rotate_left(rotation);
             for split in 0..=order.len() {
                 let cluster = cluster();
+                let _turn = cluster.begin_turn();
                 let mut taken = cluster.add_nodes(&order[..split]);
                 taken.extend(cluster.add_nodes(&order[split..]));
                 assert_eq!(
@@ -3363,6 +3443,7 @@ mod tend_tests {
             ..ClientPolicy::default()
         };
         let cluster = Cluster::new_unconnected(policy);
+        let _turn = cluster.begin_turn();
         cluster.set_seeds(vec![Host::new("10.0.0.1", 1), Host::new("10.0.0.1", 2)]);
 
         assert_eq!(cluster.add_nodes(&[node("A", 1)]).len(), 1);
@@ -3377,6 +3458,7 @@ mod tend_tests {
     #[aerospike_macro::test]
     async fn only_the_master_row_decides_whether_a_partition_is_owned() {
         let cluster = cluster();
+        let _turn = cluster.begin_turn();
         let owner = node("A", 1);
         cluster.add_nodes_and_aliases(&[owner.clone()]);
         let publish = |rows: Vec<(u32, Option<Arc<Node>>)>, replicas: usize| {

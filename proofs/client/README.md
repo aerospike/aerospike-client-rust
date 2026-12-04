@@ -153,6 +153,7 @@ In `cluster/mod.rs` (`tend_tests`), on the list and the map alone:
 | The list takes one node of a name, in any order of offers | `the_list_takes_one_node_of_a_name` |
 | The list of a `seed_only_cluster` never passes its seed count | `a_seed_only_cluster_takes_no_more_nodes_than_it_has_seeds` |
 | Only the master row decides whether a partition is owned; a short row is unowned throughout | `only_the_master_row_decides_whether_a_partition_is_owned` |
+| The node list, the aliases and the partition map have one writer at a time: a write outside a tend, and a second tend while one runs, stop a debug build. A tend that ends, fails or is dropped part-way gives its turn up | `a_write_of_the_view_outside_a_tend_is_caught`, `two_tends_at_once_are_caught`, `a_turn_ends_when_it_is_dropped`; `tests/src/tend_steps.rs`: `a_tend_that_is_dropped_leaves_the_next_one_free`; every test that tends runs under the check |
 
 Checked by tests that were there before this work, against fake nodes or a scripted connect:
 
@@ -184,9 +185,9 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   (`max_looks`), which no proof covers beyond the loom test of one return during one sweep.
 - The tend for every cluster. The rules are proved for every input. The whole tend is tested on
   the sequences named above, over two or three fake nodes; other sequences are not explored.
-- That only the tend task writes the node list, the aliases and the partition map. It holds by
-  reading: every write is in the tend, in the seeding it calls, or in the cleanup the tend task
-  runs last. Nothing checks it.
+- That only a tend writes the node list, the aliases and the partition map, in a release build.
+  Debug builds check it at every write (`Cluster::begin_turn`, `in_turn`), and so every test
+  suite does; a release build takes the turn and checks nothing.
 - Peer validation, collisions, address moves, staggered connects, peer retries and the seed
   refresher: the tests listed above, no proof and no mutants.
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.

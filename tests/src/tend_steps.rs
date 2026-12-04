@@ -968,6 +968,26 @@ async fn a_tend_that_panics_publishes_nothing_and_the_next_one_runs() {
     assert!(Arc::ptr_eq(&owner(&cluster, 3000), &node_of(&cluster, &b)));
 }
 
+/// A tend that is dropped part-way, while it waits for a seed that accepts
+/// the connection and never answers, leaves nothing held: the next tend
+/// runs, and takes the node that answers.
+#[aerospike_macro::test]
+async fn a_tend_that_is_dropped_leaves_the_next_one_free() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = Fake::start("A").await;
+    let hosts = vec![Host::new("127.0.0.1", silent.local_addr().unwrap().port()), a.host()];
+    let cluster = Client::new_untended(&policy(), &hosts).unwrap();
+    {
+        let tend = cluster.tend_once();
+        futures::pin_mut!(tend);
+        assert!(futures::poll!(tend).is_pending());
+    }
+    assert!(names(&cluster).is_empty());
+
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+}
+
 /// A tend that starts after `close` asks no node anything and adds none.
 #[aerospike_macro::test]
 async fn a_tend_after_close_does_nothing() {
