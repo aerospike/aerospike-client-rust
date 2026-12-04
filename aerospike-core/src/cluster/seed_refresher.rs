@@ -1096,6 +1096,15 @@ mod tests {
 
     /// A refresher that was never started closes the provider itself.
     #[aerospike_macro::test]
+    async fn a_refresher_closed_twice_closes_the_provider_once() {
+        let provider = scripted(vec![]);
+        let r = SeedRefresher::new(provider.clone(), &policy(1000, 100), vec![]);
+        r.close().await;
+        r.close().await;
+        assert_eq!(closed(&provider), 1);
+    }
+
+    #[aerospike_macro::test]
     async fn close_without_a_first_refresh_closes_the_provider() {
         let provider = scripted(vec![]);
         let r = SeedRefresher::new(provider.clone(), &threaded(60_000, 10_000), vec![]);

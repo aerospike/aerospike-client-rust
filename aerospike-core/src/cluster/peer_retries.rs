@@ -202,6 +202,23 @@ mod tests {
         assert_eq!(attempts.len(), 1, "the second pass is inside the interval");
     }
 
+    /// The interval runs from the start of the last attempt, not from the
+    /// first failure: once it has passed, one attempt starts, and the passes
+    /// right after it start none.
+    #[aerospike_macro::test]
+    async fn the_interval_runs_from_the_last_attempt() {
+        let retries = PeerRetries::default();
+        retries.failed("BB9A");
+        let interval = Duration::from_millis(200);
+        aerospike_rt::sleep(interval + Duration::from_millis(50)).await;
+        let mut attempts = Vec::new();
+        retries.next("BB9A", interval, |a| attempts.push(a));
+        assert_eq!(attempts.len(), 1, "the interval since the failure has passed");
+        retries.next("BB9A", interval, |a| attempts.push(a));
+        retries.next("BB9A", interval, |a| attempts.push(a));
+        assert_eq!(attempts.len(), 1, "an attempt has just started");
+    }
+
     #[aerospike_macro::test]
     async fn attempts_in_flight_are_bounded() {
         let retries = PeerRetries::default();

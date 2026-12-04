@@ -773,6 +773,52 @@ async fn a_cluster_seeded_again_is_a_view_change() {
     client.close().await.unwrap();
 }
 
+/// A peer that failed is validated again off the tend, and what that finds
+/// is used on a later tend. Not when the peer is listed at another address
+/// by then: the node found at the old address is not taken.
+#[aerospike_macro::test]
+async fn a_peer_found_at_an_address_it_is_no_longer_listed_at_is_not_taken() {
+    let (a, old, new) = (Fake::start("A").await, Fake::start("B").await, Fake::start("B").await);
+    old.down();
+    new.down();
+    a.lists(5, &[&old]);
+    let cluster = cluster(&[&a]);
+    // The seeding tend tries B itself; the tend after it is the one that
+    // fails at B and hands it to the background.
+    tend(&cluster).await;
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+
+    // The old address answers again: the next tend starts an attempt in
+    // the background, and the attempt finds the node.
+    old.up();
+    old.forget();
+    next_interval().await;
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"], "the attempt runs off the tend");
+    wait_for("the old address to be validated", || old.asked("node") > 0).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // B is listed at another address now, one that does not answer.
+    a.lists(6, &[&new]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"], "B was taken at an address no node lists");
+
+    // It joins where it is listed, once that address answers.
+    new.up();
+    let mut joined = false;
+    for _ in 0..20 {
+        next_interval().await;
+        tend(&cluster).await;
+        if names(&cluster) == ["A", "B"] {
+            joined = true;
+            break;
+        }
+    }
+    assert!(joined, "B never joined at its new address");
+    assert_eq!(node_of(&cluster, &new).host(), new.host());
+}
+
 // ---------------------------------------------------------------------------
 // Generations and failures
 // ---------------------------------------------------------------------------
@@ -1305,10 +1351,12 @@ async fn history(events: Vec<Event>) {
     }
 }
 
-/// Runs every sequence of `length` events, `per_second` of them a second
-/// at most: each history opens some twenty connections, and a machine has
-/// only so many local ports to give in half a minute.
-async fn every_history(length: usize, per_second: usize) {
+/// Runs every sequence of `length` events, `at_once` at a time and
+/// `per_second` of them a second at most: each history opens some twenty
+/// connections, and a machine has only so many local ports to give in half
+/// a minute. The tests beside this one have deadlines, so the run in the
+/// suite keeps `at_once` low.
+async fn every_history(length: usize, at_once: usize, per_second: usize) {
     let all = every_event();
     let mut histories: Vec<Vec<Event>> = vec![Vec::new()];
     for _ in 0..length {
@@ -1324,7 +1372,7 @@ async fn every_history(length: usize, per_second: usize) {
             .collect();
     }
     let mut failed: Vec<String> = Vec::new();
-    for batch in histories.chunks(8) {
+    for batch in histories.chunks(at_once) {
         let started = tokio::time::Instant::now();
         let running: Vec<_> = batch
             .iter()
@@ -1340,7 +1388,8 @@ async fn every_history(length: usize, per_second: usize) {
                 failed.push(format!("{events:?}: {why}"));
             }
         }
-        tokio::time::sleep_until(started + Duration::from_millis(8000 / per_second as u64)).await;
+        let pause = Duration::from_millis((1000 * at_once / per_second) as u64);
+        tokio::time::sleep_until(started + pause).await;
     }
     assert!(
         failed.is_empty(),
@@ -1357,7 +1406,7 @@ async fn every_history(length: usize, per_second: usize) {
 /// builds also stop on any write of the view outside a tend.
 #[aerospike_macro::test]
 async fn every_sequence_of_two_events_leaves_a_sound_view() {
-    every_history(2, 200).await;
+    every_history(2, 2, 100).await;
 }
 
 /// The same for every sequence of three events: 3375 histories, some three
@@ -1366,5 +1415,5 @@ async fn every_sequence_of_two_events_leaves_a_sound_view() {
 #[aerospike_macro::test]
 #[ignore = "three minutes: run on purpose"]
 async fn every_sequence_of_three_events_leaves_a_sound_view() {
-    every_history(3, 20).await;
+    every_history(3, 8, 20).await;
 }

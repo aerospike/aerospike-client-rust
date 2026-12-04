@@ -165,7 +165,7 @@ Checked by tests that were there before this work, against fake nodes or a scrip
 | The translator is told of view changes after construction | `translator_is_told_about_node_additions_and_address_changes` |
 | Address moves: after three failed tends, one node per name, never onto an address that answers as another node | `a_failing_node_moves_to_another_address_of_its_name`, `a_move_waits_three_tends_and_leaves_one_node_per_name`, `a_lone_node_moves_*`, `a_node_does_not_move_to_an_address_that_answers_as_another_node` |
 | Staggered connect and the order of aliases | `cluster/node_validator.rs` tests |
-| Peer retries: one attempt per interval, a bound on attempts in flight, a result taken once, a pruned peer stops | `cluster/peer_retries.rs` tests |
+| Peer retries: one attempt per interval, counted from the last attempt, a bound on attempts in flight, a result taken once and only at an address the peer is still listed at, a pruned peer stops | `cluster/peer_retries.rs` tests, `tests/src/tend_steps.rs`: `a_peer_found_at_an_address_it_is_no_longer_listed_at_is_not_taken` |
 | A node with no map yet does not fail construction; a node owns its partitions on the tend that adds it | `a_node_without_a_partition_map_yet_does_not_fail_construction`, `a_node_owns_its_partitions_on_the_tend_that_adds_it` |
 | A node that answers a tend clears its stored open failure | `a_command_to_a_node_refusing_connections_fails_without_waiting_out_its_timeout` |
 | The seed refresher: urgent refresh pacing, empty against failed refresh, overruns, the provider closed once | `cluster/seed_refresher.rs` tests, `tests/src/discovery.rs` |
@@ -191,8 +191,15 @@ Checked by tests that were there before this work, against fake nodes or a scrip
 - That only a tend writes the node list, the aliases and the partition map, in a release build.
   Debug builds check it at every write (`Cluster::begin_turn`, `in_turn`), and so every test
   suite does; a release build takes the turn and checks nothing.
-- Peer validation, collisions, address moves, staggered connects, peer retries and the seed
-  refresher: the tests listed above, no proof and no mutants.
+- Peer validation, collisions, address moves, peer retries and the seed refresher have tests and
+  no proof. The tests were checked against 27 mutants; those that survived got a test
+  (`the_interval_runs_from_the_last_attempt`, `a_refresher_closed_twice_closes_the_provider_once`,
+  `a_peer_found_at_an_address_it_is_no_longer_listed_at_is_not_taken`, and a stronger
+  `a_node_does_not_move_to_an_address_that_answers_as_another_node`). Three guards have no test,
+  because fake nodes on the loopback cannot reach them: a failing node replaced by a peer listed
+  at another address (a node on the loopback is never replaced), and the two checks that keep a
+  moving node off an address another live node is on (they need one address to answer as two
+  nodes).
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
 - The mutex and the clock. Under Kani they are replaced by `net/sync.rs`: a single-thread cell and
   an arbitrary clock value. Locking is checked by loom, not Kani.

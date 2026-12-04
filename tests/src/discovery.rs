@@ -1265,6 +1265,12 @@ async fn a_node_does_not_move_to_an_address_that_answers_as_another_node() {
         client.nodes().iter().all(|n| n.host().name != "::1"),
         "no node sits on the address that answered as another node"
     );
+    // The node was not given up for the stranger either: a stranger that
+    // took its place would be gone again by now, and the node with it.
+    assert!(
+        client.nodes().iter().any(|n| Arc::ptr_eq(n, &node_b)),
+        "the failing node is still the node of its name: {names:?}"
+    );
     client.close().await.unwrap();
 }
 
