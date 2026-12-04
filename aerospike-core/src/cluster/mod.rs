@@ -3272,6 +3272,17 @@ mod tend_tests {
         }
     }
 
+    /// A reply that declares two replica rows and carries one bitmap would
+    /// leave the second row as it was, with owners no node vouches for.
+    #[aerospike_macro::test]
+    async fn a_reply_with_fewer_bitmaps_than_it_declares_is_refused() {
+        let a = node("A", 3000);
+        let mut map = PartitionTable::default();
+        assert!(replicas_reply(0, 2, &[0..4096]).update_partition(&mut map, &a).is_err());
+        assert!(replicas_reply(0, 2, &[0..4096, 0..0]).update_partition(&mut map, &a).is_ok());
+        assert!(replicas_reply(0, 1, &[0..4096, 0..0]).update_partition(&mut map, &a).is_err());
+    }
+
     /// A node the list refuses, as a second node of a name it has, gets no
     /// alias either: an alias would keep it alive beside the list.
     #[aerospike_macro::test]
