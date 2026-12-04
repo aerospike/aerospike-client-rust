@@ -2704,18 +2704,21 @@ impl Cluster {
         // `seed_only_cluster` cap: once all seeds have been validated
         // and added, refuse to grow the cluster view further. Mirrors
         // Go's `addNodes` short-circuit `SeedOnlyCluster && GetSeedCount() == len(nodes)`.
-        if self.client_policy().seed_only_cluster {
-            let seed_count = self.seeds.load().len();
-            if nodes.len() >= seed_count {
-                return added;
-            }
-        }
+        // Checked for each node, not once for the call: a call that offers
+        // more nodes than there is room for takes only the first of them.
+        let cap = self
+            .client_policy()
+            .seed_only_cluster
+            .then(|| self.seeds.load().len());
 
         // Dedup by name — `add_nodes` runs twice in normal flow (init
         // seed pass and tend's add-nodes-and-aliases) so a same-name
         // append must be a no-op. Mirrors Go's `findNodeName` guard
         // inside `Cluster.addNodes`.
         for node in friend_list {
+            if cap.is_some_and(|cap| nodes.len() >= cap) {
+                break;
+            }
             if !nodes.iter().any(|n| n.name() == node.name()) {
                 nodes.push(node.clone());
                 added.push(node.clone());
@@ -3227,6 +3230,22 @@ mod tend_tests {
                 }
             }
         }
+    }
+
+    /// The list of a seed-only cluster never grows past its seeds.
+    #[aerospike_macro::test]
+    async fn a_seed_only_cluster_takes_no_more_nodes_than_it_has_seeds() {
+        let policy = ClientPolicy {
+            seed_only_cluster: true,
+            ..ClientPolicy::default()
+        };
+        let cluster = Cluster::new_unconnected(policy);
+        cluster.set_seeds(vec![Host::new("10.0.0.1", 1), Host::new("10.0.0.1", 2)]);
+
+        assert_eq!(cluster.add_nodes(&[node("A", 1)]).len(), 1);
+        assert_eq!(cluster.add_nodes(&[node("B", 2), node("C", 3)]).len(), 1);
+        assert!(cluster.add_nodes(&[node("D", 4)]).is_empty());
+        assert_eq!(Cluster::sorted_names(&cluster.nodes()), ["A", "B"]);
     }
 
     /// A partition counts as unowned when its master row has no node. A

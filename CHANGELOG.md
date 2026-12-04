@@ -196,6 +196,8 @@
     for the life of the client, and the node now behind the address was never connected. The
     inactive node is now removed and its seed address is validated again on the next tend. A seed
     that only fails is still kept.
+  * [CLIENT-6103] A `seed_only_cluster` could hold more nodes than it has seeds when one seeding
+    pass found several new nodes at once.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
