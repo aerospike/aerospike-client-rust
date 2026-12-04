@@ -289,6 +289,12 @@
   * [CLIENT-6133] More than 255 roles or privileges in one admin command, and a role name, a
     privilege's namespace or a privilege's set name longer than 255 bytes, were sent with the count
     or the length cut to one byte. They are now refused with `InvalidArgument`.
+  * [CLIENT-6139] A read with `Replica::MasterProles` could fail with an invalid-node error while
+    an active replica of its partition was in the map. The read drew its replica from a counter
+    that all such reads share, once for each try, so with another read in between it could try the
+    same closed node every time and never the active one. It now draws once and walks the
+    replicas from there. In a test with two readers and one of two replicas closed, about one
+    read in eight failed.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
