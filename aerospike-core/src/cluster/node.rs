@@ -112,9 +112,13 @@ pub struct Node {
     error_rate_count: AtomicUsize,
     node_max_error_rate: AtomicUsize,
     /// Why the last background connection open failed, until an open or a
-    /// refresh succeeds. While it is set, a command that finds the pool
-    /// empty fails with it instead of waiting for a connection.
+    /// refresh succeeds. While it is set and the node holds no open
+    /// connection, a command that finds the pool empty fails with it instead
+    /// of waiting for a connection.
     conn_fill_error: Arc<std::sync::Mutex<Option<Error>>>,
+    /// Background opens in flight for this node. Each holds a pool slot
+    /// without being a connection yet.
+    fills_in_flight: Arc<AtomicUsize>,
     /// Cached hostname that resolves to this node's IP. Populated by
     /// `Cluster::peer_exists` on the first successful DNS-aware match, so
     /// subsequent tends can short-circuit the lookup.
@@ -202,6 +206,7 @@ impl Node {
             error_rate_count: AtomicUsize::new(0),
             node_max_error_rate: AtomicUsize::new(client_policy.max_error_rate),
             conn_fill_error: Arc::new(std::sync::Mutex::new(None)),
+            fills_in_flight: Arc::new(AtomicUsize::new(0)),
             partition_generation: AtomicIsize::new(-1),
             peers_generation: AtomicIsize::new(-1),
             peers_count: AtomicUsize::new(0),
@@ -828,11 +833,17 @@ impl Node {
         // command's latency. Mirrors the Go client's `makeConnectionForPool`.
         self.metrics.incr_connections_pool_empty();
         self.spawn_background_conn_fill(hint);
-        // The last open failed and none has succeeded since, so no
-        // connection is on its way: fail like a direct connect would. The
-        // open spawned above still runs, and clears this once it succeeds.
+        // The last open failed, none has succeeded since and the node holds
+        // no open connection, so no connection is on its way: fail like a
+        // direct connect would. The open spawned above still runs, and clears
+        // this once it succeeds. While the node does hold connections, one
+        // failed open says nothing about the node, and a connection in use
+        // will come back to the pool: wait for it.
         if let Some(err) = self.conn_fill_error() {
-            return Err(err);
+            let slots = self.connection_pool.total_reserved();
+            if slots <= self.fills_in_flight.load(Ordering::Relaxed) {
+                return Err(err);
+            }
         }
         Err(Error::pool_empty())
     }
@@ -873,10 +884,16 @@ impl Node {
         };
 
         let fill_error = self.conn_fill_error.clone();
+        let in_flight = self.fills_in_flight.clone();
+        in_flight.fetch_add(1, Ordering::Relaxed);
         aerospike_rt::spawn(async move {
             // The slot was reserved above; settle it either way. `make_conn`
             // records the attempt/success/failure connection metrics itself.
-            let outcome = match queue.make_conn().await {
+            let opened = queue.make_conn().await;
+            // Stop counting this open before its slot is settled, so the
+            // count never exceeds the slots that opens still hold.
+            in_flight.fetch_sub(1, Ordering::Relaxed);
+            let outcome = match opened {
                 Ok(conn) => {
                     queue.put_back(conn);
                     None
@@ -1589,6 +1606,35 @@ mod node_tests {
             err.is_pool_empty(),
             "expected ConnectionPoolEmpty, got {err:?}"
         );
+    }
+
+    /// A failed background open does not fail a pool miss while the node
+    /// still holds an open connection: the command waits for that connection
+    /// to come back.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pool_miss_after_a_failed_open_waits_while_the_node_holds_a_connection() {
+        let node = test_node();
+        assert!(node.get_connection(0).unwrap_err().is_pool_empty());
+        let mut held = None;
+        for _ in 0..20 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if let Ok(conn) = node.get_connection(0) {
+                held = Some(conn);
+                break;
+            }
+        }
+        let held = held.expect("the opened connection is in the pool");
+
+        node.set_conn_fill_error(Some(crate::errors::Error::connection(
+            "Could not open network connection".to_string(),
+        )));
+        let err = node.get_connection(0).unwrap_err();
+        assert!(
+            err.is_pool_empty(),
+            "expected ConnectionPoolEmpty, got {err:?}"
+        );
+        drop(held);
     }
 
     /// A pool miss spawns a background fill; a subsequent `get_connection`
