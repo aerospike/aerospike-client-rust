@@ -419,7 +419,7 @@ impl Buffer {
 
     /// A wire count field is 16 bits wide; refuse a larger count rather than
     /// truncate it into a request the server would misparse.
-    fn count_u16(count: usize, what: &str) -> Result<u16> {
+    pub(crate) fn count_u16(count: usize, what: &str) -> Result<u16> {
         u16::try_from(count).map_err(|_| {
             Error::invalid_argument(format!("too many {what}: {count} (at most {})", u16::MAX))
         })

@@ -574,3 +574,72 @@ mod bin_names {
         }
     }
 }
+
+/// The operations and the bins of a batch row, and the 16 bits their count
+/// is sent in.
+mod counts {
+    use super::{built, rows_of};
+    use crate::batch::BatchOperation;
+    use crate::operations::{scalar, OperationType};
+    use crate::policy::{BatchPolicy, WritePolicy};
+    use crate::{BatchReadPolicy, BatchWritePolicy, Bin, Bins, Key, Value};
+
+    fn key() -> Key {
+        Key::new("test", "set", Value::from(1)).unwrap()
+    }
+
+    #[test]
+    fn more_rows_operations_or_bins_than_a_count_holds_are_refused() {
+        let policy = WritePolicy::default();
+        let many = 65536;
+        let ops: Vec<_> = (0..many).map(|_| scalar::get_bin("a")).collect();
+        assert!(built("operate", |b| b.set_operate(&policy, &key(), &ops)).is_none());
+
+        let bins: Vec<Bin> = (0..many).map(|_| Bin::new("a", Value::from(1))).collect();
+        let request = built("put", |b| {
+            b.set_write(&policy, OperationType::Write, &key(), &bins)
+        });
+        assert!(request.is_none());
+
+        let names = Bins::Some((0..many).map(|_| "a".to_string()).collect());
+        let request = built("get", |b| b.set_read(&policy.base_policy, &key(), &names));
+        assert!(request.is_none());
+
+        let row = BatchOperation::read_ops(&BatchReadPolicy::default(), key(), ops);
+        let request = built("batch read", |b| {
+            b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+        });
+        assert!(request.is_none(), "a batch row took {many} operations");
+
+        let row = BatchOperation::read(&BatchReadPolicy::default(), key(), names);
+        let request = built("batch get", |b| {
+            b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+        });
+        assert!(request.is_none(), "a batch row took {many} bin names");
+
+        let writes: Vec<_> = (0..many)
+            .map(|_| scalar::put(&Bin::new("a", Value::from(1))))
+            .collect();
+        let row = BatchOperation::write(&BatchWritePolicy::default(), key(), writes);
+        let request = built("batch write", |b| {
+            b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+        });
+        assert!(request.is_none(), "a batch row took {many} writes");
+    }
+
+    #[test]
+    fn the_most_operations_a_count_holds_are_sent() {
+        let policy = WritePolicy::default();
+        let ops: Vec<_> = (0..65535).map(|_| scalar::get_bin("a")).collect();
+        let request = built("operate", |b| b.set_operate(&policy, &key(), &ops)).unwrap();
+        assert_eq!(request.ops.len(), 65535);
+
+        let row = BatchOperation::read_ops(&BatchReadPolicy::default(), key(), ops);
+        let request = built("batch read", |b| {
+            b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+        })
+        .unwrap();
+        let (_, rows) = rows_of(&request).unwrap();
+        assert_eq!(rows[0].header.as_ref().unwrap().ops.len(), 65535);
+    }
+}

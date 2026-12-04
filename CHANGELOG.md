@@ -271,6 +271,9 @@
     a query filter it was sent: the server refused one of 16 to 255 bytes, and one past 255 bytes
     went out with its length cut to one byte, so the server read the rest of the name as the
     operation's value. All of them are now refused with `InvalidArgument` before a byte is sent.
+  * [CLIENT-6129] A batch row with more than 65535 operations or bin names was sent with its
+    count cut to 16 bits, and the server read the operations past the count as the next row. It is
+    now refused with `InvalidArgument`, as a single-record command already was.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

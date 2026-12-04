@@ -510,6 +510,7 @@ impl BatchOperation {
                 }
 
                 if let Bins::Some(bin_names) = bins {
+                    Buffer::count_u16(bin_names.len(), "bins")?;
                     for bin in bin_names {
                         size += usize::from(Buffer::bin_name_len(bin)?)
                             + OPERATION_HEADER_SIZE as usize;
@@ -517,6 +518,7 @@ impl BatchOperation {
                 }
 
                 if let Some(ops) = ops {
+                    Buffer::count_u16(ops.len(), "operations")?;
                     for op in ops.iter() {
                         if op.is_write() {
                             return Err(Error::client_error(
@@ -551,6 +553,7 @@ impl BatchOperation {
 
                 let mut has_write = false;
 
+                Buffer::count_u16(ops.len(), "operations")?;
                 for op in ops.iter() {
                     if op.is_write() {
                         has_write = true;
