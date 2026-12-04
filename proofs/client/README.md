@@ -101,6 +101,8 @@ error: no panic, no read outside the reply. Every fixed-width read goes through 
 | A value ends where the reply says it does: the cursor is moved by the declared length whatever the value took, and a value that took more is refused | test `a_particle_ends_where_its_length_says` |
 | Lists and maps nest to 128 and no deeper, in a value and in the server's error detail: one level more is an error, and four million levels do not touch the stack | tests `nesting_deeper_than_the_limit_is_an_error`, `a_value_nested_deeper_than_the_limit_ends_the_walk` |
 | A row's digest is 20 bytes: a digest field of another length is an error, for a plain row and for a Top-K row | test `a_digest_of_another_length_is_an_error` |
+| A field that is read is all in the reply and is the field the bytes say: no length, 0 and `u32::MAX` included, reads outside the reply or overflows | `a_field_that_is_read_is_all_in_the_reply` |
+| A field of no length, or longer than the reply, is an error in every parser that walks fields; a field of a user or a role ends where its length says | tests `a_field_of_no_length_is_refused`, `a_field_is_held_to_its_length`, `a_field_that_is_not_all_there_is_an_error`, `a_field_shorter_than_its_header_is_an_error` |
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 

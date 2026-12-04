@@ -545,7 +545,9 @@ impl StreamCommand {
             let field_len = conn.buffer().read_u32(None)? as usize;
             conn.read_buffer(field_len).await?;
             let field_type = conn.buffer().read_u8(None)?;
-            let data_size = field_len - 1;
+            let data_size = field_len
+                .checked_sub(1)
+                .ok_or_else(|| Error::bad_response("field shorter than its header"))?;
 
             match field_type {
                 x if x == FieldType::DigestRipe as u8 => {
@@ -559,7 +561,9 @@ impl StreamCommand {
                 }
                 x if x == FieldType::Key as u8 => {
                     let particle_type = conn.buffer().read_u8(None)?;
-                    let particle_bytes_size = data_size - 1;
+                    let particle_bytes_size = data_size
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::bad_response("key field with no type"))?;
                     orig_key = Some(bytes_to_particle(
                         particle_type,
                         conn.buffer(),
@@ -849,6 +853,16 @@ mod row_field_tests {
         assert_eq!(fields.key.set_name, "users");
         assert_eq!(fields.key.digest, [7; 20]);
         assert_eq!(fields.bval, Some(5));
+    }
+
+    #[aerospike_macro::test]
+    async fn a_field_shorter_than_its_header_is_an_error() {
+        // A field of no length: the length counts the type byte.
+        assert!(is_bad_response(&parse(&[0, 0, 0, 0, FieldType::Namespace as u8], 1).await));
+        // A key field with no particle type.
+        assert!(is_bad_response(&parse(&field(FieldType::Key, &[]), 1).await));
+        // More fields declared than the reply holds.
+        assert!(is_bad_response(&parse(&field(FieldType::Namespace, b"test"), 2).await));
     }
 
     #[aerospike_macro::test]

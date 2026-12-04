@@ -264,6 +264,18 @@ fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
     data.get(at..end)?.try_into().ok()
 }
 
+/// The field of `data` that starts at `at`: its type and how many bytes of
+/// data it has, when the whole field is there. A field is its length (four
+/// bytes), its type and its data, and the length counts the type: a field
+/// of length 0 is not a field.
+fn field_at(data: &[u8], at: usize) -> Option<(u8, usize)> {
+    let len = u32::from_be_bytes(bytes_at(data, at)?) as usize;
+    let [field_type] = bytes_at(data, at.checked_add(4)?)?;
+    let data_size = len.checked_sub(1)?;
+    let end = at.checked_add(5)?.checked_add(data_size)?;
+    (end <= data.len()).then_some((field_type, data_size))
+}
+
 // Holds data buffer for the command
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
@@ -2410,6 +2422,39 @@ impl Buffer {
         Ok(())
     }
 
+    /// The header of the field at the cursor: its type and how many bytes
+    /// of data follow, all of them in the buffer. The cursor is left at the
+    /// data.
+    pub(crate) fn read_field_header(&mut self) -> Result<(u8, usize)> {
+        let Some(field) = field_at(&self.data_buffer, self.data_offset) else {
+            return Err(Error::bad_response(format!(
+                "a field at {} has no length, or is longer than the reply of {} bytes",
+                self.data_offset,
+                self.data_buffer.len()
+            )));
+        };
+        self.data_offset += 5;
+        Ok(field)
+    }
+
+    /// Ends the read of a field of `len` bytes of data that began at
+    /// `start`: what was read from it may not have taken more, and the
+    /// cursor moves to its end whatever was read. One field that is read
+    /// wrong then cannot shift the fields after it.
+    pub(crate) fn end_field(&mut self, start: usize, len: usize) -> Result<()> {
+        let end = start
+            .checked_add(len)
+            .filter(|end| *end <= self.data_buffer.len() && self.data_offset <= *end)
+            .ok_or_else(|| {
+                Error::bad_response(format!(
+                    "a field of {len} bytes at {start} was read to {}",
+                    self.data_offset
+                ))
+            })?;
+        self.data_offset = end;
+        Ok(())
+    }
+
     /// Bytes between the read cursor and the end of the buffer.
     pub(crate) const fn remaining(&self) -> usize {
         self.data_buffer.len().saturating_sub(self.data_offset)
@@ -3049,6 +3094,29 @@ mod proofs {
                 }
             }
             None => assert!(at > len || N > len - at),
+        }
+    }
+
+    /// A field that is read is in the reply, all of it, and it is the field
+    /// the bytes say: no length, at no place, reads outside the reply or
+    /// overflows.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_field_that_is_read_is_all_in_the_reply() {
+        let reply: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= reply.len());
+        let at: usize = kani::any();
+        if let Some((field_type, data_size)) = field_at(&reply[..len], at) {
+            assert!(at <= len && 5 <= len - at && data_size <= len - at - 5);
+            assert_eq!(field_type, reply[at + 4]);
+            let declared = u32::from_be_bytes([
+                reply[at],
+                reply[at + 1],
+                reply[at + 2],
+                reply[at + 3],
+            ]);
+            assert_eq!(declared as usize, data_size + 1);
         }
     }
 

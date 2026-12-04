@@ -207,16 +207,17 @@ impl AdminCommand {
             let field_count = conn.buffer.read_u8(None)?;
             conn.buffer.skip(HEADER_REMAINING - 4)?;
             for _ in 0..field_count {
-                let len = conn.buffer.read_u32(None)? as usize - 1;
-                let id = conn.buffer.read_u8(None)?;
+                let (id, len) = conn.buffer.read_field_header()?;
+                let start = conn.buffer.data_offset;
                 match id {
                     USER => user_name = conn.buffer.read_str(len)?,
                     ROLES => roles = AdminCommand::parse_roles(conn)?,
                     READ_INFO => read_info = AdminCommand::parse_info(conn)?,
                     WRITE_INFO => write_info = AdminCommand::parse_info(conn)?,
                     CONNECTIONS => conns_in_use = conn.buffer.read_u32(None)?,
-                    _ => conn.buffer.data_offset += len,
+                    _ => {}
                 }
+                conn.buffer.end_field(start, len)?;
             }
 
             if user_name.is_empty() && roles.is_empty() {
@@ -311,16 +312,17 @@ impl AdminCommand {
             let field_count = conn.buffer.read_u8(None)?;
             conn.buffer.skip(HEADER_REMAINING - 4)?;
             for _ in 0..field_count {
-                let len = conn.buffer.read_u32(None)? as usize - 1;
-                let id = conn.buffer.read_u8(None)?;
+                let (id, len) = conn.buffer.read_field_header()?;
+                let start = conn.buffer.data_offset;
                 match id {
                     ROLE => name = conn.buffer.read_str(len)?,
                     PRIVILEGES => privileges = AdminCommand::parse_privileges(conn, len)?,
                     WHITELIST => allowlist = AdminCommand::parse_allowlist(conn, len)?,
                     READ_QUOTA => read_quota = conn.buffer.read_u32(None)?,
                     WRITE_QUOTA => write_quota = conn.buffer.read_u32(None)?,
-                    _ => conn.buffer.data_offset += len,
+                    _ => {}
                 }
+                conn.buffer.end_field(start, len)?;
             }
 
             if name.is_empty() && privileges.is_empty() {
@@ -538,12 +540,10 @@ impl AdminCommand {
                     }
                     // Skip any remaining bytes from this field.
                     if len > 4 {
-                        conn.buffer.data_offset += len - 4;
+                        conn.buffer.skip(len - 4)?;
                     }
                 }
-                _ => {
-                    conn.buffer.data_offset += len;
-                }
+                _ => conn.buffer.skip(len)?,
             }
         }
 
@@ -1205,6 +1205,89 @@ mod tests {
                 (PrivilegeCode::Read, Some("bar".into())),
             ]
         );
+    }
+
+    /// One reply record of `fields`, each written with the length given,
+    /// right or wrong: a field is its length, its id and its data.
+    fn record(fields: &[(u32, u8, &[u8])]) -> Vec<u8> {
+        let mut record = vec![0, 0, 0, u8::try_from(fields.len()).unwrap()];
+        record.extend_from_slice(&[0; super::HEADER_REMAINING - 4]);
+        for (len, id, data) in fields {
+            record.extend_from_slice(&len.to_be_bytes());
+            record.push(*id);
+            record.extend_from_slice(data);
+        }
+        record
+    }
+
+    async fn parse_users(reply: Vec<u8>) -> crate::errors::Result<Vec<crate::User>> {
+        let mut conn = crate::net::Connection::new(
+            &crate::Host::new("127.0.0.1", 0),
+            &crate::ClientPolicy::default(),
+            None,
+        )
+        .await?;
+        let size = reply.len() as u64;
+        conn.buffer.data_buffer = reply;
+        conn.buffer.data_offset = 0;
+        AdminCommand::parse_users(&mut conn, size).map(|(_, users)| users)
+    }
+
+    fn is_bad_response<T>(parsed: &crate::errors::Result<T>) -> bool {
+        matches!(parsed, Err(e) if matches!(e.kind(), crate::ErrorKind::BadResponse))
+    }
+
+    #[aerospike_macro::test]
+    async fn a_user_record_is_read() {
+        let reply = record(&[
+            (4, super::USER, b"ann"),
+            (10, super::ROLES, &[2, 3, b'o', b'p', b's', 3, b'd', b'e', b'v']),
+            (10, super::READ_INFO, &[2, 0, 0, 0, 7, 0, 0, 0, 8]),
+            (5, super::CONNECTIONS, &[0, 0, 0, 9]),
+        ]);
+        let users = parse_users(reply).await.expect("a well-formed record");
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].user, "ann");
+        assert_eq!(users[0].roles, ["ops", "dev"]);
+        assert_eq!(users[0].read_info, [7, 8]);
+        assert_eq!(users[0].conns_in_use, 9);
+    }
+
+    /// A field's length counts its id, so a field of length 0 is not a
+    /// field: the length of its data would be one less than nothing.
+    #[aerospike_macro::test]
+    async fn a_field_of_no_length_is_refused() {
+        assert!(is_bad_response(&parse_users(record(&[(0, super::USER, b"ann")])).await));
+        assert!(is_bad_response(&parse(record(&[(0, super::ROLE, b"ops")])).await));
+    }
+
+    /// A field ends where its length says: what is read from it may not
+    /// take more, and a field of an id the client does not know is skipped
+    /// only when all of it is in the reply.
+    #[aerospike_macro::test]
+    async fn a_field_is_held_to_its_length() {
+        // A roles field of one byte that says it holds a role of three.
+        let roles = record(&[
+            (4, super::USER, b"ann"),
+            (2, super::ROLES, &[1]),
+            (4, super::USER, &[3, b'b', b'o']),
+        ]);
+        assert!(is_bad_response(&parse_users(roles).await));
+        // A counter field of two bytes, read as four.
+        let counter = record(&[(4, super::USER, b"ann"), (3, super::CONNECTIONS, &[0, 9])]);
+        assert!(is_bad_response(&parse_users(counter).await));
+        // A field of an unknown id, longer than the reply.
+        assert!(is_bad_response(&parse_users(record(&[(100, 99, b"")])).await));
+        assert!(is_bad_response(&parse(record(&[(100, 99, b"")])).await));
+
+        // A field longer than what the client reads from it is skipped to
+        // its end, and the field after it is read from the right place.
+        let longer = record(&[
+            (7, super::CONNECTIONS, &[0, 0, 0, 9, 1, 1]),
+            (4, super::USER, b"ann"),
+        ]);
+        let users = parse_users(longer).await.expect("a longer field is skipped");
+        assert_eq!((users[0].user.as_str(), users[0].conns_in_use), ("ann", 9));
     }
 
     /// A privileges field whose privileges do not fill it exactly is a bad

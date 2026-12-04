@@ -245,6 +245,11 @@
   * [CLIENT-6121] A row of a query, a scan or a batch whose digest field was not 20 bytes made
     the client panic. It is now a `BadResponse`. A Top-K row with such a field was ranked under an
     all-zero digest; it is refused the same way.
+  * [CLIENT-6122] A reply field of length 0 made a debug build panic and a release build read the
+    rest of the reply from the wrong place, in the replies to `query_users`, `query_roles` and to
+    the command that adds keys to a transaction. A field of no length, or longer than the reply, is
+    now a `BadResponse`. A field of a user or a role is also held to the length the reply declares
+    for it, so a value that is read wrong cannot shift the fields after it.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
