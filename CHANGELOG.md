@@ -214,6 +214,11 @@
     it panicked or was dropped with the runtime, the connection's place in the pool was never given
     back, and the node could open one connection less for the life of the client. The place is now
     given back however the task ends.
+  * [CLIENT-6110] The idle sweep looks only at the pooled connection that was returned first and
+    takes every other for fresher. A connection's idle deadline was set at its last read, not at
+    its return, so a connection could expire behind a fresher one and stay in the pool past
+    `ClientPolicy::idle_timeout` until the one in front of it expired too. The deadline is now set
+    as the connection is returned to the pool, so the pool is in the order of its deadlines.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -119,9 +119,19 @@ impl<C> Slots<C> {
 
     /// Parks an item on the slot its caller holds. Gives the item back when
     /// the queue is full, which the rules of a slot rule out.
+    #[cfg(any(kani, aerospike_loom))]
     fn park(&self, item: C) -> std::result::Result<(), C> {
+        self.park_stamped(item, |_| {})
+    }
+
+    /// Parks an item as [`park`](Self::park) does, and lets `stamp` mark it
+    /// with the time of its return on the way in. The mark is made with the
+    /// queue held, so the marks of the idle items follow their order: the
+    /// item parked first carries the earliest.
+    fn park_stamped(&self, mut item: C, stamp: impl FnOnce(&mut C)) -> std::result::Result<(), C> {
         let mut idle = sync::lock(&self.idle);
         if idle.len() < self.capacity {
+            stamp(&mut item);
             idle.push_back(item);
             Ok(())
         } else {
@@ -487,7 +497,10 @@ impl Queue {
             self.reduce_capacity();
             return;
         }
-        if let Err(conn) = self.0.slots.park(conn) {
+        // The idle deadline counts from the return, taken with the queue
+        // held, so that the queue is in the order of its deadlines and the
+        // idle sweep can stop at the first connection that has time left.
+        if let Err(conn) = self.0.slots.park_stamped(conn, Connection::refresh) {
             if let Some(metrics) = self.metrics() {
                 metrics.incr_connections_closed(CloseReason::PoolOverflow);
             }
@@ -535,12 +548,10 @@ impl Queue {
     /// this tend.
     ///
     /// The pool is LIFO (`get` and `put_back` both work the back), so the
-    /// front is the connection that has been idle longest. Its deadline is
-    /// the earliest in the queue to within the time a command spends between
-    /// its last read and the return of its connection (the deadline is set
-    /// at the read, the order at the return). A connection that expires
-    /// behind a fresher front is retired once the front has gone, or is
-    /// taken by a command first.
+    /// front is the connection that has been idle longest, and its deadline
+    /// is the earliest in the queue: a connection's idle deadline is set as
+    /// it is put back, with the queue held. A front with time left means
+    /// every connection behind it has time left too.
     pub(crate) fn inspect_tail(
         &self,
         may_retire: bool,
@@ -1556,6 +1567,50 @@ mod tests {
         assert_eq!(p.total_reserved(), 0, "the slot");
     }
 
+    /// The idle sweep looks only at the connection returned first and takes
+    /// everything behind it for fresher. That holds when the idle deadlines
+    /// follow the order of return: a connection used first and returned last
+    /// used to sit behind a fresher one, and to expire there unseen.
+    #[aerospike_macro::test]
+    async fn the_connection_returned_first_has_the_earliest_deadline() {
+        use super::{IdleStatus, Instant};
+        use std::time::Duration;
+
+        const IDLE_MS: u64 = 60_000;
+        let host = Host::new("some-url", 30000);
+        let policy = ClientPolicy {
+            idle_timeout: IDLE_MS as u32,
+            max_conns_per_node: 2,
+            ..ClientPolicy::default()
+        };
+        let q = Queue::with_capacity(2, host.clone(), policy.clone(), None, None, None);
+        let conn = || async { Connection::new(&host, &policy, None).await.unwrap() };
+
+        let start = Instant::now();
+        let used_first = q.reserve().expect("free").lend(conn().await);
+        aerospike_rt::sleep(Duration::from_millis(40)).await;
+        let used_last = q.reserve().expect("free").lend(conn().await);
+        drop(used_last);
+        aerospike_rt::sleep(Duration::from_millis(5)).await;
+        drop(used_first);
+        assert_eq!(q.num_conns(), 2);
+
+        // At every moment around the deadlines: once a connection has not
+        // expired, none behind it has.
+        let idle = super::sync::lock(&q.0.slots.idle);
+        for ms in 0..200 {
+            let now = start + Duration::from_millis(IDLE_MS + ms);
+            let expired: Vec<bool> = idle
+                .iter()
+                .map(|c| c.idle_status(now, Duration::ZERO) == IdleStatus::Expired)
+                .collect();
+            assert!(
+                expired.windows(2).all(|pair| pair[0] || !pair[1]),
+                "{ms} ms after the first deadline, front to back: {expired:?}"
+            );
+        }
+    }
+
     /// The queues' shares add up to the limit and are within one of each
     /// other, for every number of queues and a range of limits that includes
     /// the largest.
@@ -1597,7 +1652,7 @@ mod tests {
 /// `proofs/client/README.md` at the workspace root.
 #[cfg(all(test, aerospike_loom))]
 mod loom_tests {
-    use super::{ClientPolicy, Host, Oldest, Queue, Slots};
+    use super::{sync, ClientPolicy, Host, Oldest, Ordering, Queue, Slots};
     use loom::sync::Arc;
     use loom::thread;
 
@@ -1710,6 +1765,31 @@ mod loom_tests {
             returning.join().unwrap();
             sweep.join().unwrap();
             assert_eq!(slots.reserved(), slots.len());
+        });
+    }
+
+    /// Two connections come back at once: the one parked first carries the
+    /// earlier mark, whichever thread read the clock first.
+    #[test]
+    fn loom_the_marks_follow_the_order_of_parking() {
+        loom::model(|| {
+            let slots = Arc::new(Slots::<u64>::new(2));
+            let clock = Arc::new(sync::AtomicU64::new(1));
+            assert!(slots.try_reserve() && slots.try_reserve());
+            let returning: Vec<_> = (0..2)
+                .map(|_| {
+                    let (slots, clock) = (slots.clone(), clock.clone());
+                    thread::spawn(move || {
+                        let stamp = |mark: &mut u64| *mark = clock.fetch_add(1, Ordering::SeqCst);
+                        assert!(slots.park_stamped(0, stamp).is_ok(), "a held slot has room");
+                    })
+                })
+                .collect();
+            for thread in returning {
+                thread.join().unwrap();
+            }
+            let marks = slots.drain();
+            assert!(marks[0] < marks[1], "{marks:?}");
         });
     }
 
@@ -1841,6 +1921,64 @@ mod proofs {
     #[kani::proof]
     fn an_item_parked_on_a_held_slot_beside_another_is_kept() {
         check_park_on_a_held_slot(1);
+    }
+
+    /// An item is marked with the time of its return as it is parked. While
+    /// the clock does not go back, the marks follow the order of the queue,
+    /// and so do the deadlines, which are a mark and one timeout for all:
+    /// at any time, when the item parked first has time left, each has. That
+    /// is what lets the idle sweep stop at the first one it leaves.
+    fn check_the_marks_follow_the_order(len: usize) {
+        let slots = Slots::<u64>::new(CAPACITY);
+        let mut latest = 0u64;
+        for _ in 0..len {
+            let mark: u64 = kani::any();
+            kani::assume(mark >= latest);
+            sync::lock(&slots.idle).push_back(mark);
+            latest = mark;
+        }
+        slots.reserved.store(CAPACITY, Ordering::Relaxed);
+        let now: u64 = kani::any();
+        kani::assume(now >= latest);
+
+        assert!(slots.park_stamped(0, |mark| *mark = now).is_ok());
+
+        let timeout: u64 = kani::any();
+        let at: u64 = kani::any();
+        let has_time_left = |mark: u64| at < mark.saturating_add(timeout);
+        let idle = sync::lock(&slots.idle);
+        let mut earlier = 0u64;
+        let mut index = 0;
+        while index < idle.len() {
+            assert!(idle[index] >= earlier);
+            if has_time_left(idle[0]) {
+                assert!(has_time_left(idle[index]));
+            }
+            earlier = idle[index];
+            index += 1;
+        }
+        assert_eq!(idle[len], now, "the item parked last carries the time of its return");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_item_parked_first_expires_first_in_a_queue_of_one() {
+        check_the_marks_follow_the_order(0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_item_parked_first_expires_first_in_a_queue_of_two() {
+        check_the_marks_follow_the_order(1);
+    }
+
+    /// A queue that has no room marks nothing: the item is given back as it
+    /// came.
+    #[kani::proof]
+    fn an_item_given_back_is_not_marked() {
+        let slots = Slots::<u64>::new(0);
+        let item: u64 = kani::any();
+        assert_eq!(slots.park_stamped(item, |mark| *mark = !*mark), Err(item));
     }
 
     #[kani::proof]

@@ -72,6 +72,7 @@ dropping it releases the slot, putting a connection on it hands the slot on.
 | A connection parked on a held slot is always kept, and is the next one taken | `an_item_parked_on_a_held_slot_*` |
 | A connection parked on a full queue is given back, not dropped silently | `an_item_parked_on_a_full_queue_is_given_back` |
 | Taking a connection leaves its slot reserved | `taking_an_item_leaves_its_slot_reserved` |
+| A connection is marked with the time of its return as it is parked, with the queue held: the idle items are in the order of their deadlines, so when the oldest has time left each has | `the_item_parked_first_expires_first_in_a_queue_of_*`, `an_item_given_back_is_not_marked`, `loom_the_marks_follow_the_order_of_parking`; on real connections, test `the_connection_returned_first_has_the_earliest_deadline` |
 | Commands take the newest connection, the idle sweep the oldest | `the_newest_is_taken_first_and_the_oldest_is_the_tail` |
 | The sweep takes the oldest only when it is wanted, and skips a queue in use instead of waiting | `the_oldest_is_taken_only_when_wanted`, `a_queue_in_use_is_skipped` |
 | Clearing takes every idle connection, and releasing each slot keeps the invariant | `clearing_takes_every_idle_item` |
@@ -169,9 +170,6 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   the return of a connection (`PooledConnection`) and the recovery task do so by construction
   (`Slot`). `Node::put_connection` and the tests still call `put_back` and `reduce_capacity`
   themselves; they are covered by tests, not proofs.
-- The order of the idle queue by deadline. The sweep looks only at the oldest connection. A
-  deadline is set at a connection's last read and the order at its return, so a connection can
-  expire behind a fresher one; it is then retired late, or taken by a command first.
 - The cluster-wide count of background opens (`OpeningPlace` in `cluster/node.rs`): a test, no
   proof.
 - The tend for every cluster. The rules are proved for every input. The whole tend is tested on

@@ -1067,7 +1067,7 @@ impl Connection {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         self.idle_deadline = None;
         self.deadline = None;
         if let Some(idle_to) = self.idle_timeout {
