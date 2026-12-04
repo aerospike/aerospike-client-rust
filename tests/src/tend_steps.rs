@@ -547,6 +547,30 @@ async fn a_seed_only_cluster_keeps_to_its_seeds() {
     assert!(node_a.failures() > REMOVE_AFTER_FAILURES);
 }
 
+/// A seed address that starts answering as another node, a server replaced
+/// behind it: the old node is no node any more, and the node that answers
+/// there now takes the seed's place.
+#[aerospike_macro::test]
+async fn a_seed_only_cluster_takes_the_node_that_replaced_a_seed() {
+    let (a, s) = (Fake::start("A").await, Fake::start("S").await);
+    let policy = ClientPolicy {
+        seed_only_cluster: true,
+        ..policy()
+    };
+    let cluster = cluster_with(&policy, &[&a, &s]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "S"]);
+    let old = node_of(&cluster, &a);
+
+    a.set("node", "Z");
+    for _ in 0..3 {
+        tend(&cluster).await;
+    }
+    assert!(!old.is_active());
+    assert_eq!(names(&cluster), ["S", "Z"]);
+    assert!(cluster.nodes().iter().all(|n| n.is_active()));
+}
+
 // ---------------------------------------------------------------------------
 // Generations and failures
 // ---------------------------------------------------------------------------

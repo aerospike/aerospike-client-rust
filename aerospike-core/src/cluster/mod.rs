@@ -613,6 +613,26 @@ impl Cluster {
                 self.cluster_view_changed();
             }
 
+            if seed_only {
+                // A seed that fails is kept. A node that is not active any
+                // more is not a seed that fails: its address answers as
+                // another node, or as a node of another cluster, and it
+                // will never answer as this one again. It leaves the list,
+                // so that the list is short of a seed and the next tend
+                // validates the seed's address again.
+                let gone: Vec<Arc<Node>> = self
+                    .nodes()
+                    .into_iter()
+                    .filter(|node| !node.is_active())
+                    .collect();
+                if !gone.is_empty() {
+                    self.remove_nodes_and_aliases(gone);
+                    if self.initialized.load(Ordering::Relaxed) {
+                        self.cluster_view_changed();
+                    }
+                }
+            }
+
             // Phases 2 + 3 + commit are skipped under `seed_only_cluster`:
             // peer discovery is the very thing the option disables. We
             // also skip removal so a transient seed failure doesn't

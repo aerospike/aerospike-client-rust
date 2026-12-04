@@ -191,6 +191,11 @@
     on any cluster: a node the cluster did not take (a second node of a name it has, or a seed past
     the count of a `seed_only_cluster`) was given aliases all the same, which kept the node and its
     tend connection alive. Aliases now go only to the nodes the cluster takes.
+  * [CLIENT-6102] Under `ClientPolicy::seed_only_cluster`, a seed whose address started answering
+    as another node (a server replaced behind the address) stayed in the cluster as an inactive node
+    for the life of the client, and the node now behind the address was never connected. The
+    inactive node is now removed and its seed address is validated again on the next tend. A seed
+    that only fails is still kept.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
