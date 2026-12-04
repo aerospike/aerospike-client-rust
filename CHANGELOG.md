@@ -206,6 +206,9 @@
   * [CLIENT-6105] A `replicas` reply that declared more replicas than it carried bitmaps for was
     accepted, and the rows without a bitmap kept their earlier owners. A reply whose bitmaps do not
     match the replica count it declares is now refused and read again on the next tend.
+  * [CLIENT-6106] `Cluster::aliases` could lose the address of a node that is in the cluster.
+    Removing a node deleted its addresses from the alias map even when a newer node had taken one
+    over, as when a server restarts under a new node id on the same address.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

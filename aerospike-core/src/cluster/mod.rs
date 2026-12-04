@@ -2645,7 +2645,7 @@ impl Cluster {
         for node in &nodes_to_remove {
             debug!("Removing alias for node {node}");
             for alias in node.aliases() {
-                self.remove_alias(&alias);
+                self.remove_alias(&alias, node);
             }
         }
         // Close the node and its idle connections first (each counted as a
@@ -2712,10 +2712,15 @@ impl Cluster {
         self.partition_map.store(Arc::new(scrubbed));
     }
 
-    fn remove_alias(&self, host: &Host) {
+    /// Removes `host` as an alias of `node`. An alias that another node has
+    /// taken over since (a server restarted under a new node id on the same
+    /// address) is that node's and stays.
+    fn remove_alias(&self, host: &Host, node: &Arc<Node>) {
         let mut aliases = self.aliases();
-        aliases.remove(host);
-        self.aliases.store(Arc::new(aliases));
+        if aliases.get(host).is_some_and(|owner| Arc::ptr_eq(owner, node)) {
+            aliases.remove(host);
+            self.aliases.store(Arc::new(aliases));
+        }
     }
 
     fn add_aliases(&self, node: Arc<Node>) {
@@ -3281,6 +3286,23 @@ mod tend_tests {
         assert!(replicas_reply(0, 2, &[0..4096]).update_partition(&mut map, &a).is_err());
         assert!(replicas_reply(0, 2, &[0..4096, 0..0]).update_partition(&mut map, &a).is_ok());
         assert!(replicas_reply(0, 1, &[0..4096, 0..0]).update_partition(&mut map, &a).is_err());
+    }
+
+    /// A server restarted with a new node id on the address of the old one:
+    /// the new node joins while the old one is failing, and the old one is
+    /// removed a tend later. The address is then the new node's.
+    #[aerospike_macro::test]
+    async fn removing_a_node_keeps_an_alias_another_node_took_over() {
+        let cluster = cluster();
+        let host = Host::new("10.0.0.1", 3000);
+        let old = Arc::new(Node::test_node_on("OLD", &host));
+        let new = Arc::new(Node::test_node_on("NEW", &host));
+        cluster.add_nodes_and_aliases(&[old.clone()]);
+        cluster.add_nodes_and_aliases(&[new.clone()]);
+        cluster.remove_nodes_and_aliases(vec![old]);
+
+        assert!(cluster.aliases().get(&host).is_some_and(|n| Arc::ptr_eq(n, &new)));
+        check_aliases(&cluster);
     }
 
     /// A node the list refuses, as a second node of a name it has, gets no
