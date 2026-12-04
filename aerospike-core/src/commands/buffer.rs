@@ -2931,6 +2931,36 @@ impl Buffer {
         field_count
     }
 
+    /// The header of a command of the transaction machinery, which no
+    /// policy shapes. Like every header it starts after the room kept for
+    /// compression.
+    #[allow(clippy::too_many_arguments)]
+    fn write_header_txn(
+        &mut self,
+        read_attr: u8,
+        write_attr: u8,
+        info_attr: u8,
+        txn_attr: u8,
+        expiration: u32,
+        field_count: u16,
+        operation_count: u16,
+    ) {
+        let b = self.compress_offset;
+        self.data_offset = b + 8;
+        self.write_u8(MSG_REMAINING_HEADER_SIZE);
+        self.write_u8(read_attr);
+        self.write_u8(write_attr);
+        self.write_u8(info_attr);
+        self.write_u8(txn_attr);
+        self.write_u8(0); // result code
+        self.write_u32(0); // generation
+        self.write_u32(expiration);
+        self.write_u32(0); // timeout, written when the command is sent
+        self.write_u16(field_count);
+        self.write_u16(operation_count);
+        self.data_offset = b + MSG_TOTAL_HEADER_SIZE as usize;
+    }
+
     /// Write the txn monitor record header (simple header without policy-driven flags).
     fn write_txn_monitor(
         &mut self,
@@ -2941,19 +2971,7 @@ impl Buffer {
         op_count: u16,
     ) -> Result<()> {
         self.size_buffer()?;
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(read_attr);
-        self.write_u8(write_attr);
-        self.write_u8(0); // info3
-        self.write_u8(0); // info4
-        self.write_u8(0); // unused
-        self.write_u32(0); // generation
-        self.write_u32(0); // expiration
-        self.write_u32(0); // timeout
-        self.write_u16(field_count);
-        self.write_u16(op_count);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(read_attr, write_attr, 0, 0, 0, field_count, op_count);
         self.write_key(key, false)?;
         Ok(())
     }
@@ -2974,19 +2992,15 @@ impl Buffer {
 
         self.size_buffer()?;
 
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(INFO1_READ | INFO1_NOBINDATA);
-        self.write_u8(0);
-        self.write_u8(INFO3_SC_READ_TYPE);
-        self.write_u8(INFO4_MRT_VERIFY_READ);
-        self.write_u8(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u16(field_count);
-        self.write_u16(0);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(
+            INFO1_READ | INFO1_NOBINDATA,
+            0,
+            INFO3_SC_READ_TYPE,
+            INFO4_MRT_VERIFY_READ,
+            0,
+            field_count,
+            0,
+        );
 
         self.write_key(key, false)?;
         self.write_field_version(ver);
@@ -3004,19 +3018,15 @@ impl Buffer {
 
         self.size_buffer()?;
 
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(0);
-        self.write_u8(INFO2_WRITE | INFO2_DURABLE_DELETE);
-        self.write_u8(0);
-        self.write_u8(txn_attr);
-        self.write_u8(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u16(field_count);
-        self.write_u16(0);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(
+            0,
+            INFO2_WRITE | INFO2_DURABLE_DELETE,
+            0,
+            txn_attr,
+            0,
+            field_count,
+            0,
+        );
 
         self.write_key(key, false)?;
         self.write_txn(Some(txn), version, false);
@@ -3068,19 +3078,15 @@ impl Buffer {
 
         self.size_buffer()?;
 
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(0); // read_attr from args
-        self.write_u8(INFO2_WRITE | INFO2_RESPOND_ALL_OPS); // write_attr from args
-        self.write_u8(0);
-        self.write_u8(0);
-        self.write_u8(0);
-        self.write_u32(0);
-        self.write_u32(policy.expiration.into());
-        self.write_u32(0);
-        self.write_u16(field_count);
-        self.write_u16(Self::count_u16(operations.len(), "operations")?);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(
+            0,
+            INFO2_WRITE | INFO2_RESPOND_ALL_OPS,
+            0,
+            0,
+            policy.expiration.into(),
+            field_count,
+            Self::count_u16(operations.len(), "operations")?,
+        );
 
         self.write_key(key, false)?;
 

@@ -278,6 +278,10 @@
     were sent cut to 16 bits, so a row that expected generation 65537 was applied to a record at
     generation 1. A batch row carries its generation in 16 bits; a larger one is now refused with
     `InvalidArgument`.
+  * [CLIENT-6131] With `use_compression` set on the policy a transaction command ran with, the
+    commands that verify, roll forward, roll back and close a transaction and that add keys to its
+    monitor were malformed: their header was written at a fixed place and not after the room kept
+    for compression. They are now written like every other command.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

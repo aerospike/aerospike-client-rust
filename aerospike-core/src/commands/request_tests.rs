@@ -681,3 +681,46 @@ mod batch_generation {
         }
     }
 }
+
+/// The commands of the transaction machinery: verify, roll, mark for roll
+/// forward, close, add keys.
+mod txn {
+    use std::sync::Arc;
+
+    use super::checked;
+    use crate::operations::scalar;
+    use crate::policy::WritePolicy;
+    use crate::txn::Txn;
+    use crate::{Bin, Key, Value};
+
+    #[test]
+    fn every_transaction_command_adds_up() {
+        let policy = WritePolicy::default();
+        let ops = [scalar::put(&Bin::new("keys", Value::Blob(vec![1; 20])))];
+        for (namespace, set) in [("test", "set"), ("test", ""), ("a-longer-namespace", "s")] {
+            let key = Key::new(namespace, set, Value::from(7)).unwrap();
+            let txn = Arc::new(Txn::new());
+            for versioned in [false, true] {
+                if versioned {
+                    txn.on_read(&key, Some(0x00AB_CDEF_0123_4567));
+                }
+                for compress in [false, true] {
+                    let all = [
+                        checked("txn verify", 0, compress, |b| {
+                            b.set_txn_verify(&policy.base_policy, &key, 9)
+                        }),
+                        checked("txn roll", 0, compress, |b| b.set_txn_roll(&key, &txn, 2)),
+                        checked("txn mark roll forward", 0, compress, |b| {
+                            b.set_txn_mark_roll_forward(&key)
+                        }),
+                        checked("txn close", 0, compress, |b| b.set_txn_close(&key)),
+                        checked("txn add keys", 0, compress, |b| {
+                            b.set_txn_add_keys(&policy, &key, &ops)
+                        }),
+                    ];
+                    assert!(all.iter().all(Option::is_some), "compress {compress}");
+                }
+            }
+        }
+    }
+}

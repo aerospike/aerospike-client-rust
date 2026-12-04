@@ -111,6 +111,58 @@ async fn txn_write_and_commit() {
 }
 
 // =============================================================================
+// A transaction whose commands ask for compression
+// =============================================================================
+
+// The commands a transaction sends for itself (add keys to the monitor,
+// verify, roll forward, close) take `use_compression` from the policy of
+// the command that needs them, so each is written after the room a
+// compressed request keeps at its start. One written at a fixed place
+// instead is malformed, and the write fails.
+#[aerospike_macro::test]
+async fn txn_write_read_and_commit_with_compression() {
+    let client = common::client().await;
+    skip_if_no_mrt!(&client);
+
+    let ns = common::namespace();
+    let set = &common::rand_str(10);
+    let written = as_key!(ns, set, &common::rand_str(50));
+    let read = as_key!(ns, set, &common::rand_str(50));
+    client
+        .put(&WritePolicy::default(), &read, &[as_bin!("bin", "before")])
+        .await
+        .unwrap();
+
+    // With a threshold of 0 every request is compressed; with a large one
+    // the room is kept and then given back. Both must be well-formed.
+    for threshold in [0, 1 << 20] {
+        let txn = Arc::new(Txn::new());
+        let mut wp = WritePolicy::default();
+        wp.base_policy.txn = Some(txn.clone());
+        wp.base_policy.use_compression = true;
+        wp.base_policy.compression_threshold = threshold;
+        let rp = ReadPolicy {
+            base_policy: wp.base_policy.clone(),
+        };
+
+        // The read gives the commit a version to verify.
+        client.get(&rp, &read, Bins::All).await.unwrap();
+        let value = format!("threshold {threshold}");
+        client
+            .put(&wp, &written, &[as_bin!("bin", value.as_str())])
+            .await
+            .unwrap();
+        assert_eq!(client.commit(&txn).await.unwrap(), CommitStatus::Ok);
+
+        let record = client
+            .get(&ReadPolicy::default(), &written, Bins::All)
+            .await
+            .unwrap();
+        assert_eq!(record.bins.get("bin"), Some(&Value::from(value)));
+    }
+}
+
+// =============================================================================
 // A UDF call is a write in the transaction
 // =============================================================================
 
