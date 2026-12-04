@@ -295,6 +295,9 @@
     same closed node every time and never the active one. It now draws once and walks the
     replicas from there. In a test with two readers and one of two replicas closed, about one
     read in eight failed.
+  * [CLIENT-6140] A call that goes to any node (an info command, a UDF or index call, a read with
+    `Replica::Random`) could fail with "No active node" while the cluster had one, for the same
+    reason: a draw of a shared counter for each try. It now draws once and asks each node once.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

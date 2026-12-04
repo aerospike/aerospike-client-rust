@@ -589,4 +589,77 @@ mod tests {
             Err(err) if matches!(err.kind(), crate::ErrorKind::InvalidNode)
         )
     }
+
+    /// The same for the counter that the calls for any node share.
+    #[test]
+    fn the_node_counter_at_its_last_value_still_gives_a_node() {
+        let (a, b) = (node("a", 3000), node("b", 3001));
+        for value in [isize::MAX - 1, isize::MAX, isize::MIN, isize::MIN + 1, -1, 0] {
+            let cluster = cluster();
+            cluster.node_index.store(value, Ordering::Relaxed);
+            {
+                let _turn = cluster.begin_turn();
+                cluster.set_nodes(vec![a.clone(), b.clone()]);
+            }
+            let mut seen = [false; 2];
+            for _ in 0..2 {
+                let node = cluster.get_random_node().unwrap();
+                seen[usize::from(Arc::ptr_eq(&node, &b))] = true;
+            }
+            assert_eq!(seen, [true, true], "two calls in a row at {value}");
+        }
+    }
+    /// A read sent to any node gets an active node of the cluster, whatever
+    /// the map says of its partition, and none when no node is active.
+    #[test]
+    fn a_random_read_gets_an_active_node_of_the_cluster() {
+        let cluster = cluster();
+        let table = table_of(&[None], false);
+        assert!(read(Replica::Random).get_node_in(&cluster, &table).is_err());
+        assert!(read(Replica::Random).get_node(&cluster).is_err());
+
+        let (dead, live) = (closed("a", 3000), node("b", 3001));
+        {
+            let _turn = cluster.begin_turn();
+            cluster.set_nodes(vec![dead, live.clone()]);
+        }
+        for _ in 0..5 {
+            assert!(Arc::ptr_eq(&chosen(&mut read(Replica::Random), &cluster, &table), &live));
+            // From the cluster too, whose map has no such namespace.
+            let node = read(Replica::Random).get_node(&cluster).unwrap();
+            assert!(Arc::ptr_eq(&node, &live));
+        }
+        live.close();
+        let err = read(Replica::Random).get_node_in(&cluster, &table).err().unwrap();
+        assert!(matches!(err.kind(), crate::ErrorKind::Connection), "{err}");
+    }
+
+    /// The same for a read sent to any node: one node of two closed.
+    #[test]
+    fn a_random_node_is_found_while_others_ask() {
+        let cluster = cluster();
+        let (dead, live) = (closed("a", 3000), node("b", 3001));
+        {
+            let _turn = cluster.begin_turn();
+            cluster.set_nodes(vec![dead, live.clone()]);
+        }
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = cluster.get_random_node();
+                }
+            });
+            let _stop = Stop(&stop);
+            let mut refused = 0;
+            for _ in 0..200_000 {
+                match cluster.get_random_node() {
+                    Ok(chosen) => assert!(Arc::ptr_eq(&chosen, &live)),
+                    Err(_) => refused += 1,
+                }
+            }
+            assert_eq!(refused, 0, "no node given with an active node in the cluster");
+        });
+    }
 }

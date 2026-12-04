@@ -3040,18 +3040,17 @@ impl Cluster {
         // `Replica::Random` scan asks once per partition.
         let snapshot = self.nodes.load();
         let node_array = &snapshot.nodes;
-        let length = node_array.len() as isize;
+        let count = node_array.len();
 
-        for _ in 0..length {
-            let index = ((self.node_index.fetch_add(1, Ordering::Relaxed) + 1) % length).abs();
-            if let Some(node) = node_array.get(index as usize) {
-                if node.is_active() {
-                    return Ok(Arc::clone(node));
-                }
-            }
-        }
-
-        Err(Error::connection("No active node"))
+        // One draw of the shared counter says where to start, and the walk
+        // from there asks each node once. A draw for each try let another
+        // caller's draw in between land on the same closed node every time.
+        let draw = self.node_index.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        partition::first_usable(partition::start_of(draw, count), count, |place| {
+            node_array[place].is_active()
+        })
+        .map(|place| Arc::clone(&node_array[place]))
+        .ok_or_else(|| Error::connection("No active node"))
     }
 
     pub fn get_node_by_name(&self, node_name: &str) -> Result<Arc<Node>> {
