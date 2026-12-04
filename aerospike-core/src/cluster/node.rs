@@ -13,6 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+use super::tend_rules::{self, PeersGeneration};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fmt;
@@ -270,7 +271,8 @@ impl Node {
     }
 
     /// Consecutive tends in which this node's refresh failed.
-    pub(crate) fn failed_tends(&self) -> usize {
+    #[doc(hidden)] // test support, not a stable API
+    pub fn failed_tends(&self) -> usize {
         self.failed_tends.load(Ordering::Relaxed)
     }
 
@@ -680,10 +682,11 @@ impl Node {
         let gen = gen_str.parse::<isize>()?;
 
         let stored = self.peers_generation.load(Ordering::Relaxed);
-        if stored != gen {
-            peers.set_gen_changed(true);
-
-            if stored > gen && stored != -1 {
+        match tend_rules::peers_generation(stored, gen) {
+            PeersGeneration::Same => {}
+            PeersGeneration::Changed => peers.set_gen_changed(true),
+            PeersGeneration::Restarted => {
+                peers.set_gen_changed(true);
                 info!("Quick node restart detected: node={self} oldgen={stored} newgen={gen}");
                 // Drop accumulated failure count so the freshly-restarted
                 // node is treated like a healthy peer until proven
@@ -1386,11 +1389,16 @@ pub fn test_node_with_version(version: crate::Version) -> Node {
 
 #[cfg(test)]
 fn test_node_named(name: &str, version: crate::Version) -> Node {
+    test_node_at(name, &Host::new("127.0.0.1", 3000), version)
+}
+
+#[cfg(test)]
+fn test_node_at(name: &str, host: &Host, version: crate::Version) -> Node {
     let policy = ClientPolicy::default();
     let nv = Arc::new(NodeValidator {
         name: name.to_string(),
-        aliases: vec![Host::new("127.0.0.1", 3000)],
-        address: "127.0.0.1:3000".to_string(),
+        aliases: vec![host.clone()],
+        address: host.address(),
         client_policy: policy.clone(),
         version,
         cluster_name: None,
@@ -1414,6 +1422,11 @@ impl Node {
     /// compares or files nodes without talking to one.
     pub(crate) fn test_node(name: &str) -> Node {
         test_node_named(name, crate::Version::default())
+    }
+
+    /// As [`test_node`](Self::test_node), at an address of its own.
+    pub(crate) fn test_node_on(name: &str, host: &Host) -> Node {
+        test_node_at(name, host, crate::Version::default())
     }
 }
 

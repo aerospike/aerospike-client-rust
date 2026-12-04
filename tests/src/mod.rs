@@ -59,6 +59,9 @@ mod serialization;
 mod server_error;
 mod string;
 mod task;
+// The fake nodes these tests drive are tokio listeners and tasks.
+#[cfg(feature = "rt-tokio")]
+mod tend_steps;
 mod truncate;
 mod txn;
 mod udf;

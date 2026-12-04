@@ -23,7 +23,7 @@ use crate::cluster::node;
 use crate::cluster::Node;
 use crate::errors::{Error, Result};
 
-use super::PartitionTable;
+use super::{tend_rules, PartitionTable};
 
 /// Info commands required to populate a `PartitionTokenizer`. Exposed so
 /// callers can issue them over their own connection (e.g. the long-lived
@@ -126,18 +126,19 @@ impl PartitionTokenizer {
                         info_section.zip(entry.nodes.chunks_mut(node::PARTITIONS))
                     {
                         let restore_buffer = BASE64.decode(section)?;
-                        if restore_buffer.len() < node::PARTITIONS / 8 {
+                        if restore_buffer.len() < tend_rules::BITMAP_BYTES {
                             return Err(Error::bad_response(format!(
                                 "Partition bitmap for `{ns}` is {} bytes, expected {}",
                                 restore_buffer.len(),
-                                node::PARTITIONS / 8
+                                tend_rules::BITMAP_BYTES
                             )));
                         }
                         for (idx, (this_reigimes, item)) in replica.iter_mut().enumerate() {
-                            if restore_buffer[idx >> 3] & (0x80 >> (idx & 7) as u8) == 0 {
+                            let claims = tend_rules::bitmap_bit(&restore_buffer, idx) == Some(true);
+                            if !claims {
                                 continue;
                             }
-                            if reigime < *this_reigimes {
+                            if !tend_rules::takes_slot(claims, reigime, *this_reigimes) {
                                 // Stale regime: don't overwrite. Log once
                                 // per call to surface split-brain regimes
                                 // without flooding.

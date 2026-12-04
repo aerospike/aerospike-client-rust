@@ -9,7 +9,7 @@ modules compiled only for the tool that runs them, so a normal build never sees 
 | [loom](https://docs.rs/loom) | a property under every interleaving of a few threads | `#[cfg(all(test, aerospike_loom))] mod loom_tests` | `--cfg aerospike_loom` |
 
 ```bash
-proofs/client/kani.sh                 # every Kani harness, about four minutes
+proofs/client/kani.sh                 # every Kani harness, about five minutes
 proofs/client/kani.sh age_keeps_the_invariant
 proofs/client/loom.sh                 # every loom test, about one minute
 ```
@@ -80,6 +80,84 @@ dropping it releases the slot, putting a connection on it hands the slot on.
 | The sweep never closes the floor (`min_conns_per_node`), never touches a fresh connection, never keeps alive one it is waiting to retire | `the_idle_sweep_keeps_the_floor_and_leaves_the_fresh_alone` |
 | With threads racing: reservations never pass the capacity; a held slot always has room; opening, taking and clearing together lose no slot and release none twice; the same for a return during the sweep; a `Slot` dropped unused goes back once | `loom_*` in `connection_pool.rs` |
 
+### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
+
+The tend gathers facts over the network and acts on a decision. The decisions are functions of
+plain values in `tend_rules.rs`, each proved for every input. The tests named are in
+`cluster/mod.rs` (`tend_tests`) and `cluster/peers_parser.rs`; they run the tend's own steps on a
+cluster that never connects.
+
+| Property | Harness or test |
+| --- | --- |
+| An inactive node is removed | `an_inactive_node_is_removed` |
+| A node that answers is never removed outright; a node another node lists is kept | `a_node_that_answers_is_never_removed_outright`, `a_node_another_node_lists_is_kept` |
+| The only node is kept until it has failed five times with no answer, and the next tend then seeds | `the_only_node_is_kept_until_it_has_failed_five_times` |
+| Failing alone removes no node while another answers; with no node answering, only the fifth failure does | `a_failing_node_is_not_removed_outright_while_another_answers`, `a_tend_no_node_answered_removes_only_after_five_failures` |
+| A tend seeds with no node, and a `seed_only_cluster` below its seed count | `a_tend_seeds_with_no_node_and_a_seed_only_cluster_below_its_seeds` |
+| A node is moved to another address only after three failed tends, and only while active | `a_node_is_moved_only_after_three_failed_tends_and_while_active` |
+| A peers generation that differs is read again; only one that went backwards from a real value is a restart | `a_peers_generation_that_differs_is_read_again`, `only_a_generation_that_went_backwards_is_a_restart` |
+| The split-cluster guard holds back only a node with no peer among several refreshed, never one added in this tend | `the_split_guard_holds_back_only_a_lone_node_among_several` |
+| Every partition has a bit of its own in a bitmap; a short bitmap gives no answer and no panic | `every_partition_has_its_own_bit`, `a_bitmap_too_short_has_no_answer_and_no_panic` |
+| A slot is taken only by a claim of a regime not older | `a_slot_is_taken_only_by_a_claim_of_a_regime_not_older`; on a real map, test `a_slot_changes_hands_only_by_a_claim_of_a_regime_not_older` |
+| The error-rate window ends every `error_rate_window` tends, never for a window of 0 | `the_error_window_ends_every_window_tends_and_never_for_no_window` |
+| The view agrees only when every node that reported counts the same nodes, and one has reported | `the_view_agrees_only_when_*`, `a_view_no_node_reported_on_does_not_agree` |
+| The first stabilization ends by the sixtieth tend, at once on a converged view, and after three tends without progress | `the_wait_ends_by_the_tend_limit`, `a_converged_view_ends_the_wait_at_once`, `three_tends_without_progress_end_the_wait`, `an_unchanged_view_*`, `a_changed_view_*` |
+| A reply that fails to parse changes nothing in the map and commits no generation; merges cannot interleave (the merge is not `async` and holds the lock) | test `a_reply_that_fails_to_parse_changes_nothing` |
+| A node that loses a slot is asked for its map again | test `a_slot_changes_hands_only_by_a_claim_of_a_regime_not_older` |
+| A removed node is in no slot of the map, and the map then reports its partitions unowned | test `a_removed_node_is_scrubbed_from_the_partition_map` |
+| Every alias names a node of the node list | tests `removing_a_node_keeps_an_alias_another_node_took_over`, `a_node_that_is_not_added_gets_no_alias` |
+| A damaged `replicas` reply and any peers reply over the grammar's characters is an error or a result, never a panic | tests `a_damaged_replicas_reply_is_an_error_not_a_panic`, `a_reply_with_fewer_bitmaps_than_it_declares_is_refused`, `any_reply_is_parsed_or_refused` |
+
+#### Whole tends (`tests/src/tend_steps.rs`)
+
+The rules say what to decide; these tests check that a tend asks them the right question and does
+what they answer. A client is built with no tend task (`Client::new_untended`, hidden) and pointed
+at fake nodes on the loopback. The test runs each tend itself (`Client::tend_once`) and changes what
+a node answers between two tends, so nothing depends on timing. After every tend the same checks
+run: no two nodes share a name, every alias names a node of the list and every node is reached by
+its aliases, and the partition map names no node outside the list. No server is needed.
+
+| Property | Test |
+| --- | --- |
+| A healthy cluster is whole after one tend from one seed: every node, every map. Once nothing changes on the servers, a tend asks for no peers list and no map | `a_healthy_cluster_is_whole_after_one_tend` |
+| A node reached through a peer of a peer joins in the same tend, with its map | `a_peer_of_a_peer_joins_in_the_same_tend` |
+| Construction returns for a cluster that never becomes whole: no node, no readable map, a peer that never answers | `construction_ends_for_a_cluster_that_never_becomes_whole` |
+| Under `fail_if_not_connected` construction fails only when no node answered or none produced a map | `construction_fails_only_when_no_node_produced_a_map` |
+| Nodes that answer and list each other are never removed or replaced; a node is counted once per node that lists it, from zero every tend, and only for a peer that is a node | `nodes_that_answer_and_list_each_other_are_never_removed`, `a_listed_peer_that_is_no_node_is_not_counted` |
+| A node added by a tend is not removed by it | `a_node_added_by_a_tend_is_not_removed_by_it` |
+| The last node stays while it answers, goes at its fifth failed tend with its aliases and partitions, and the empty list is seeded again | `the_last_node_stays_while_it_answers_and_the_empty_list_is_seeded_again` |
+| A failing node stays while a node lists it, and goes when none does; its partitions are unowned until claimed | `a_failing_node_goes_when_no_node_lists_it_and_its_partitions_wait_for_a_claim` |
+| A node that answers and that no node lists stays while it owns a partition, and goes once it owns none | `an_unlisted_node_that_answers_stays_while_it_owns_a_partition` |
+| A node that answers under another name leaves the list in that tend | `a_node_that_answers_under_another_name_is_removed` |
+| A `seed_only_cluster` asks for no peers list and adds no peer, tries a missing seed on every tend, never removes a failing seed, and replaces a seed whose address answers as another node | `a_seed_only_cluster_keeps_to_its_seeds`, `a_seed_only_cluster_takes_the_node_that_replaced_a_seed` |
+| A peers generation is taken only in a tend in which every listed peer is a node; until then the list is read every tend | `a_peers_generation_is_taken_only_when_every_listed_peer_is_a_node` |
+| Each way a refresh fails counts one failure and one failed tend and forgets the generations; the next good refresh reads peers and map again and clears both counts | `a_failed_refresh_forgets_the_generations_and_the_next_good_one_reads_all_again` |
+| A map that cannot be read leaves the published map alone, takes no generation and is asked for again, while another node's claim of the same tend lands | `a_map_that_cannot_be_read_is_asked_for_again` |
+| A tend that panics part-way publishes nothing, and the next one runs; the tend task outlives it | `a_tend_that_panics_publishes_nothing_and_the_next_one_runs`, `the_tend_task_outlives_a_tend_that_panics` |
+| A tend after `close` does nothing; `close` does not wait out the tend interval and leaves an empty view | `a_tend_after_close_does_nothing`, `close_ends_the_tend_task_at_once_and_nothing_tends_after_it` |
+
+In `cluster/mod.rs` (`tend_tests`), on the list and the map alone:
+
+| Property | Test |
+| --- | --- |
+| The list takes one node of a name, in any order of offers | `the_list_takes_one_node_of_a_name` |
+| The list of a `seed_only_cluster` never passes its seed count | `a_seed_only_cluster_takes_no_more_nodes_than_it_has_seeds` |
+| Only the master row decides whether a partition is owned; a short row is unowned throughout | `only_the_master_row_decides_whether_a_partition_is_owned` |
+
+Checked by tests that were there before this work, against fake nodes or a scripted connect:
+
+| Property | Where |
+| --- | --- |
+| A peer several nodes list is validated once. Collisions create neither node. A peer that never answers holds back no other peer and no tend | `tests/src/discovery.rs`: `*_collision_*`, `pass_through_peers_reaching_one_node_create_neither`, `a_newcomer_colliding_with_a_live_node_is_refused_on_tend`, `a_peer_that_never_answers_does_not_hold_back_another_peer`, `a_pending_peer_joins_once_its_address_answers` |
+| Alternate addresses: a peer without one is never connected, a lone seed without one is admitted, a seed with peers is refused | `tests/src/discovery.rs`: `a_seed_without_an_alternate_address_*`, `a_lone_seed_*`, `a_peer_*_alternate_*` |
+| The translator is told of view changes after construction | `translator_is_told_about_node_additions_and_address_changes` |
+| Address moves: after three failed tends, one node per name, never onto an address that answers as another node | `a_failing_node_moves_to_another_address_of_its_name`, `a_move_waits_three_tends_and_leaves_one_node_per_name`, `a_lone_node_moves_*`, `a_node_does_not_move_to_an_address_that_answers_as_another_node` |
+| Staggered connect and the order of aliases | `cluster/node_validator.rs` tests |
+| Peer retries: one attempt per interval, a bound on attempts in flight, a result taken once, a pruned peer stops | `cluster/peer_retries.rs` tests |
+| A node with no map yet does not fail construction; a node owns its partitions on the tend that adds it | `a_node_without_a_partition_map_yet_does_not_fail_construction`, `a_node_owns_its_partitions_on_the_tend_that_adds_it` |
+| A node that answers a tend clears its stored open failure | `a_command_to_a_node_refusing_connections_fails_without_waiting_out_its_timeout` |
+| The seed refresher: urgent refresh pacing, empty against failed refresh, overruns, the provider closed once | `cluster/seed_refresher.rs` tests, `tests/src/discovery.rs` |
+
 ## What is not proved
 
 - The pooled resize against real bytes. The solver does not finish it for symbolic sizes. The
@@ -95,6 +173,13 @@ dropping it releases the slot, putting a connection on it hands the slot on.
   expire behind a fresher one; it is then retired late, or taken by a command first.
 - The cluster-wide count of background opens (`OpeningPlace` in `cluster/node.rs`): a test, no
   proof.
+- The tend for every cluster. The rules are proved for every input. The whole tend is tested on
+  the sequences named above, over two or three fake nodes; other sequences are not explored.
+- That only the tend task writes the node list, the aliases and the partition map. It holds by
+  reading: every write is in the tend, in the seeding it calls, or in the cleanup the tend task
+  runs last. Nothing checks it.
+- Peer validation, collisions, address moves, staggered connects, peer retries and the seed
+  refresher: the tests listed above, no proof and no mutants.
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
 - The mutex and the clock. Under Kani they are replaced by `net/sync.rs`: a single-thread cell and
   an arbitrary clock value. Locking is checked by loom, not Kani.

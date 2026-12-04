@@ -21,6 +21,7 @@ mod peer_retries;
 pub mod peers;
 pub mod peers_parser;
 pub mod seed_refresher;
+mod tend_rules;
 pub mod version_parser;
 
 use crate::locks::lock;
@@ -61,12 +62,7 @@ use std::borrow::Cow;
 
 static CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Consecutive failed tends after which a node reached through a hostname is
-/// tried on another address of that name. Three tends tell a node that is
-/// gone from one that missed a beat; what keeps a move from disturbing an
-/// ordinary cluster is its bounds, one address a tend within half the tend
-/// interval, not a longer wait.
-const MOVE_FAILED_TENDS: usize = 3;
+use self::tend_rules::{Removal, Stabilization, Stabilized, TendView};
 
 /// Per-namespace partition data.
 /// Contains replicated node arrays, SC mode flag, and regime tracking.
@@ -449,13 +445,20 @@ impl Cluster {
     /// against it without a server.
     #[cfg(test)]
     pub(crate) fn new_unconnected(policy: ClientPolicy) -> Arc<Self> {
+        Self::new_untended(policy, Vec::new()).expect("default test policy assembles")
+    }
+
+    /// A cluster with its seeds and no tend task: it has no node until
+    /// [`tend`](Self::tend) is called, and tends only when it is called. The
+    /// stepped tend tests drive one this way, a tend at a time.
+    pub(crate) fn new_untended(policy: ClientPolicy, seeds: Vec<Host>) -> Result<Arc<Self>> {
         let (tx, _rx) = mpsc::channel(1);
         let refresher = SeedRefresher::new(
-            Arc::new(StaticSeedCandidateProvider::new(Vec::new())),
+            Arc::new(StaticSeedCandidateProvider::new(seeds.clone())),
             &policy,
-            Vec::new(),
+            seeds.clone(),
         );
-        Self::assemble(policy, Vec::new(), refresher, tx).expect("default test policy assembles")
+        Self::assemble(policy, seeds, refresher, tx)
     }
 
     async fn tend_thread(cluster: Arc<Cluster>, mut rx: Receiver<()>) {
@@ -514,7 +517,7 @@ impl Cluster {
         cluster.seeds.store(Arc::new(vec![]));
     }
 
-    async fn tend(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn tend(self: &Arc<Self>) -> Result<()> {
         // If close() has been called, bail before any work — otherwise an
         // in-flight cycle would repopulate nodes after close() cleared them.
         if self.closed.load(Ordering::Relaxed) {
@@ -552,7 +555,7 @@ impl Cluster {
         // The latter is what gives `seed_only_cluster` its
         // "retain seeds despite connection failures" semantics.
         let seed_count = self.seeds.load().len();
-        let need_seed = nodes.is_empty() || (seed_only && nodes.len() < seed_count);
+        let need_seed = tend_rules::need_seed(nodes.len(), seed_only, seed_count);
 
         if need_seed {
             debug!(
@@ -742,10 +745,12 @@ impl Cluster {
             // hold its partitions unowned for a tend or more after the old
             // owners gave them up.
             if partitions
-                && !seed_only
-                && node.peers_count() == 0
-                && peers_refresh_count > 1
-                && !added.iter().any(|n| Arc::ptr_eq(n, node))
+                && tend_rules::hold_back_partitions(
+                    seed_only,
+                    node.peers_count(),
+                    peers_refresh_count,
+                    added.iter().any(|n| Arc::ptr_eq(n, node)),
+                )
             {
                 debug!(
                     "Skipping partition update for node {node}: reports 0 peers in {}-node cluster (likely split)",
@@ -780,13 +785,8 @@ impl Cluster {
                         Ok(tokens) => {
                             let shared = shared_map
                                 .expect("shared map initialized when any node refreshes partitions");
-                            // Merge into a scratch copy so a parse error part
-                            // way through cannot leave the shared map half
-                            // updated with this node's entries.
-                            let mut scratch = lock(shared).clone();
-                            match tokens.update_partition(&mut scratch, node) {
+                            match Self::merge_partitions(shared, &tokens, node) {
                                 Ok(()) => {
-                                    *lock(shared) = scratch;
                                     if metrics_enabled {
                                         node.metrics().incr_partition_map_update();
                                     }
@@ -831,7 +831,7 @@ impl Cluster {
             .wrapping_add(1);
         let policy = self.client_policy.load();
         let window = policy.error_rate_window;
-        if window > 0 && tend_count.is_multiple_of(window) {
+        if tend_rules::error_window_ends(tend_count, window) {
             for node in &active_nodes {
                 node.reset_error_rate();
             }
@@ -860,6 +860,30 @@ impl Cluster {
 
         debug!("Nodes {aliases:?}");
 
+        Ok(())
+    }
+
+    /// Merges one node's `replicas` reply into the map the tend is building.
+    ///
+    /// All of the reply or none of it: the merge is made on a scratch copy,
+    /// so a reply that fails to parse part-way leaves in the map none of this
+    /// node's entries, and what other nodes merged stays. The node's
+    /// partition generation is committed only with its entries.
+    ///
+    /// Not `async` on purpose. The nodes' replies are fetched concurrently
+    /// and merged here one at a time: with no await between the copy and the
+    /// store, and the lock held from one to the other, no merge can be lost
+    /// to another node's.
+    fn merge_partitions(
+        shared: &std::sync::Mutex<PartitionTable>,
+        tokens: &PartitionTokenizer,
+        node: &Arc<Node>,
+    ) -> Result<()> {
+        let mut shared = lock(shared);
+        let mut scratch = shared.clone();
+        tokens.update_partition(&mut scratch, node)?;
+        *shared = scratch;
+        drop(shared);
         Ok(())
     }
 
@@ -911,7 +935,7 @@ impl Cluster {
         lock(&self.valid_addresses).insert(key, address);
     }
 
-    /// Moves each node that has failed [`MOVE_FAILED_TENDS`] tends running
+    /// Moves each node that has failed [`tend_rules::MOVE_FAILED_TENDS`] tends running
     /// to another address of the hostname it was reached through, when one
     /// answers as the same node. Returns whether any node moved.
     ///
@@ -934,7 +958,7 @@ impl Cluster {
 
         let attempts = nodes
             .iter()
-            .filter(|node| node.is_active() && node.failed_tends() >= MOVE_FAILED_TENDS)
+            .filter(|node| tend_rules::should_move(node.is_active(), node.failed_tends()))
             .map(|node| self.move_node(node, limit));
         let moves: Vec<(Arc<Node>, Arc<Node>)> = futures::future::join_all(attempts)
             .await
@@ -1429,109 +1453,81 @@ impl Cluster {
     /// not reported its own map yet (one that joined the cluster moments
     /// ago) is picked up by later tends.
     async fn wait_till_stabilized(cluster: Arc<Cluster>) -> Result<()> {
-        /// Consecutive tends that may pass without the cluster view changing
-        /// while the partition table is still incomplete, before we conclude
-        /// it is never going to complete.
-        const STABILIZATION_NO_PROGRESS_LIMIT: u32 = 3;
-
-        /// Absolute ceiling on tends, so a cluster whose view *oscillates*
-        /// forever (a node that is repeatedly discovered and then dropped
-        /// keeps changing the view, so the no-progress counter never
-        /// accumulates) cannot hang construction. This is a tend count, not a
-        /// duration: convergence needs a small number of tends regardless of
-        /// cluster size — node count changes how long each tend takes, not how
-        /// many are needed — so this is orders of magnitude above any healthy
-        /// cluster while still guaranteeing termination.
-        const STABILIZATION_MAX_TENDS: u32 = 60;
-
         let sleep_between_tend = Duration::from_millis(1);
 
         let handle = aerospike_rt::spawn(async move {
             let started = Instant::now();
             let mut previous: Option<ConvergenceState> = None;
-            let mut tends: u32 = 0;
-            let mut no_progress: u32 = 0;
+            let mut wait = Stabilization::default();
 
             loop {
                 if let Err(err) = cluster.tend().await {
                     log_error_chain!(err, "Error during initial cluster tend");
                 }
-                tends += 1;
-
-                // Fast path: the cluster view is self-consistent, every known
-                // node has reported a partition map, and that map covers every
-                // partition. There is nothing left to converge toward, so we
-                // do not need a second tend to *infer* stability from an
-                // unchanged view — completeness demonstrates it directly. A
-                // healthy cluster takes this exit on the very first tend,
-                // because the tend that seeds the nodes also fetches their
-                // partition maps.
-                if cluster.node_set_agrees()
-                    && cluster.partition_map_ready()
-                    && cluster.partition_map_complete()
-                {
-                    let nodes = cluster.nodes().len();
-                    debug!(
-                        "Cluster converged after {tends} tend(s) in {:?}: {nodes} node(s), {} namespace(s) fully mapped",
-                        started.elapsed(),
-                        cluster.partition_map.load().len(),
-                    );
-                    return;
-                }
 
                 let state = cluster.convergence_state();
-                // Two identical views in a row: the node set has settled, so
-                // nothing more is going to arrive on its own.
-                if previous.as_ref() == Some(&state) {
-                    if state.node_names.is_empty() {
-                        // Nothing reachable — there is no cluster view to
-                        // converge toward, and retrying only delays the
-                        // per-seed error report. `fail_if_not_connected`
-                        // decides what happens next.
+                let view = TendView {
+                    // The cluster view is self-consistent, every known node
+                    // has reported a partition map, and that map covers
+                    // every partition. There is nothing left to converge
+                    // toward, so no second tend is needed to *infer*
+                    // stability from an unchanged view: completeness shows
+                    // it directly. A healthy cluster ends here on the very
+                    // first tend, because the tend that seeds the nodes also
+                    // fetches their partition maps.
+                    converged: cluster.node_set_agrees()
+                        && cluster.partition_map_ready()
+                        && cluster.partition_map_complete(),
+                    // Two identical views in a row: the node set has
+                    // settled, so nothing more is going to arrive on its own.
+                    unchanged: previous.as_ref() == Some(&state),
+                    no_nodes: state.node_names.is_empty(),
+                    map_ready: cluster.partition_map_ready(),
+                };
+                let outcome = wait.after_tend(view);
+                let tends = wait.tends;
+                match outcome {
+                    None => {}
+                    Some(Stabilized::Converged) => debug!(
+                        "Cluster converged after {tends} tend(s) in {:?}: {} node(s), {} namespace(s) fully mapped",
+                        started.elapsed(),
+                        state.node_names.len(),
+                        cluster.partition_map.load().len(),
+                    ),
+                    // Nothing reachable: there is no cluster view to
+                    // converge toward, and retrying only delays the per-seed
+                    // error report. `fail_if_not_connected` decides what
+                    // happens next.
+                    Some(Stabilized::NoNodes) => {
                         debug!("Initial stabilization: no reachable nodes after {tends} tend(s)");
-                        return;
                     }
-                    if cluster.partition_map_ready() {
-                        // The fast path above would already have returned if
-                        // the table were complete and the view self-consistent,
-                        // so getting here means one of those still does not
-                        // hold — yet the view has stopped changing, so waiting
-                        // longer will not change it. Routable, but worth
-                        // saying out loud: some keys may have no owner.
-                        let unowned = cluster.unowned_partitions();
-                        debug!(
-                            "Cluster stabilized after {tends} tend(s) in {:?}: {} node(s), {} namespace(s) mapped, {unowned} partition(s) without a master",
-                            started.elapsed(),
-                            state.node_names.len(),
-                            state.namespaces,
-                        );
-                        return;
-                    }
-                    no_progress += 1;
-                    if no_progress >= STABILIZATION_NO_PROGRESS_LIMIT {
-                        // `Cluster::new` reports what this leaves behind.
-                        debug!(
-                            "Cluster stopped converging after {tends} tend(s) in {:?}: {} of {} node(s) reported partition data, {} namespace(s) mapped (stalled)",
-                            started.elapsed(),
-                            state.nodes_with_map,
-                            state.node_names.len(),
-                            state.namespaces,
-                        );
-                        return;
-                    }
-                } else {
-                    // The view changed — still converging.
-                    no_progress = 0;
-                }
-                previous = Some(state);
-
-                if tends >= STABILIZATION_MAX_TENDS {
-                    warn!(
+                    // The view has stopped changing short of a complete
+                    // table, so waiting longer will not change it. Routable,
+                    // but worth saying out loud: some keys may have no owner.
+                    Some(Stabilized::Settled) => debug!(
+                        "Cluster stabilized after {tends} tend(s) in {:?}: {} node(s), {} namespace(s) mapped, {} partition(s) without a master",
+                        started.elapsed(),
+                        state.node_names.len(),
+                        state.namespaces,
+                        cluster.unowned_partitions(),
+                    ),
+                    // `Cluster::new` reports what this leaves behind.
+                    Some(Stabilized::Stalled) => debug!(
+                        "Cluster stopped converging after {tends} tend(s) in {:?}: {} of {} node(s) reported partition data, {} namespace(s) mapped (stalled)",
+                        started.elapsed(),
+                        state.nodes_with_map,
+                        state.node_names.len(),
+                        state.namespaces,
+                    ),
+                    Some(Stabilized::GaveUp) => warn!(
                         "Giving up on initial cluster stabilization after {tends} tend(s) in {:?}: the cluster view keeps changing without ever producing a complete partition table",
                         started.elapsed(),
-                    );
+                    ),
+                }
+                if outcome.is_some() {
                     return;
                 }
+                previous = Some(state);
 
                 aerospike_rt::sleep(sleep_between_tend).await;
             }
@@ -2588,40 +2584,24 @@ impl Cluster {
         let nodes = self.nodes();
 
         for node in &nodes {
-            // Inactive nodes must be removed.
-            if !node.is_active() {
-                if !peers.contains_node_to_remove(node) {
-                    peers.add_node_to_remove(node.clone());
-                }
-                continue;
-            }
-
-            // All node info requests failed and this node had 5 consecutive
-            // failures. Remove it. If no nodes are left, seeds will be tried
-            // in the next cluster tend iteration. Mirrors Java's
-            // `findNodesToRemove`.
-            if refresh_count == 0 && node.failures() >= 5 {
-                if !peers.contains_node_to_remove(node) {
-                    peers.add_node_to_remove(node.clone());
-                }
-                continue;
-            }
-
-            // Multi-node cluster: remove if not referenced by any other node.
-            if nodes.len() > 1 && refresh_count >= 1 && node.reference_count() == 0 {
-                if node.failures() == 0 {
-                    // Node is alive but not referenced. Drop only if it's
-                    // also not mapped to any partition.
-                    if !self.find_node_in_partition_map(node.clone())
-                        && !peers.contains_node_to_remove(node)
-                    {
-                        peers.add_node_to_remove(node.clone());
-                    }
-                } else if !peers.contains_node_to_remove(node) && !node.has_move_candidate().await {
-                    // Node not responding, and its hostname has no other
-                    // address left to move it to. Remove it.
-                    peers.add_node_to_remove(node.clone());
-                }
+            let remove = match tend_rules::removal(
+                node.is_active(),
+                node.failures(),
+                node.reference_count(),
+                nodes.len(),
+                refresh_count,
+            ) {
+                Removal::Keep => false,
+                Removal::Remove => true,
+                // Alive but not referenced: drop it only if it is also not
+                // mapped to any partition.
+                Removal::RemoveUnlessOwner => !self.find_node_in_partition_map(node.clone()),
+                // Not responding: drop it once its hostname has no other
+                // address left to move it to.
+                Removal::RemoveUnlessMovable => !node.has_move_candidate().await,
+            };
+            if remove && !peers.contains_node_to_remove(node) {
+                peers.add_node_to_remove(node.clone());
             }
         }
     }
@@ -2687,9 +2667,13 @@ impl Cluster {
             .any(|map| map.nodes.iter().any(|(_, node)| *node == filter))
     }
 
-    fn add_nodes(&self, friend_list: &[Arc<Node>]) {
+    /// Adds the nodes the list takes and returns them: not one whose name
+    /// the list already has, and none at all once a `seed_only_cluster` has
+    /// its seeds.
+    fn add_nodes(&self, friend_list: &[Arc<Node>]) -> Vec<Arc<Node>> {
+        let mut added = Vec::new();
         if friend_list.is_empty() {
-            return;
+            return added;
         }
 
         let mut nodes = self.nodes();
@@ -2700,7 +2684,7 @@ impl Cluster {
         if self.client_policy().seed_only_cluster {
             let seed_count = self.seeds.load().len();
             if nodes.len() >= seed_count {
-                return;
+                return added;
             }
         }
 
@@ -2711,9 +2695,11 @@ impl Cluster {
         for node in friend_list {
             if !nodes.iter().any(|n| n.name() == node.name()) {
                 nodes.push(node.clone());
+                added.push(node.clone());
             }
         }
         self.set_nodes(nodes);
+        added
     }
 
     fn remove_nodes(&self, nodes_to_remove: &[Arc<Node>]) {
@@ -2856,17 +2842,12 @@ impl Cluster {
     /// have reported, otherwise there is nothing to agree with.
     fn node_set_agrees(&self) -> bool {
         let nodes = self.nodes();
-        let mut informed = 0;
-        for node in &nodes {
-            if node.peers_generation() == -1 {
-                continue;
-            }
-            informed += 1;
-            if node.peers_count() + 1 != nodes.len() {
-                return false;
-            }
-        }
-        informed > 0
+        tend_rules::view_agrees(
+            nodes
+                .iter()
+                .map(|node| (node.peers_generation(), node.peers_count())),
+            nodes.len(),
+        )
     }
 
     /// Snapshot of the parts of the cluster view whose *stability* means
@@ -3021,5 +3002,233 @@ impl Cluster {
             handle.await;
         }
         Ok(())
+    }
+}
+
+/// The tend's bookkeeping of nodes, aliases and the partition map, on a
+/// cluster that never connects: the nodes are test nodes and the steps are
+/// called as the tend calls them.
+#[cfg(test)]
+// A reply's rows are given as a slice of ranges, often of one row.
+#[allow(clippy::single_range_in_vec_init)]
+mod tend_tests {
+    use super::*;
+    use crate::cluster::partition_tokenizer::PartitionTokenizer;
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use indexmap::IndexMap;
+
+    fn cluster() -> Arc<Cluster> {
+        Cluster::new_unconnected(ClientPolicy::default())
+    }
+
+    fn node(name: &str, port: u16) -> Arc<Node> {
+        Arc::new(Node::test_node_on(name, &Host::new("10.0.0.1", port)))
+    }
+
+    /// A `replicas` reply for one namespace: a regime, the number of replica
+    /// rows it declares, and a bitmap for each row given, every partition in
+    /// `owned` set.
+    fn replicas_reply(regime: u32, declared: usize, rows: &[std::ops::Range<usize>]) -> PartitionTokenizer {
+        let mut reply = format!("test:{regime},{declared}");
+        for owned in rows {
+            let mut bitmap = vec![0u8; node::PARTITIONS / 8];
+            for id in owned.clone() {
+                bitmap[id >> 3] |= 0x80 >> (id & 7);
+            }
+            reply.push(',');
+            reply.push_str(&BASE64.encode(&bitmap));
+        }
+        let mut info = IndexMap::new();
+        info.insert(node::PARTITION_GENERATION.to_string(), "1".to_string());
+        info.insert("replicas".to_string(), reply);
+        PartitionTokenizer::from_info_map(&info).unwrap()
+    }
+
+    fn owner(map: &PartitionTable, slot: usize) -> Option<&Arc<Node>> {
+        map["test"].nodes[slot].1.as_ref()
+    }
+
+    /// A slot goes to the node that claims it at a regime not older than the
+    /// one it was taken at, and to no other.
+    #[aerospike_macro::test]
+    async fn a_slot_changes_hands_only_by_a_claim_of_a_regime_not_older() {
+        let (a, b) = (node("A", 3000), node("B", 3001));
+        let mut map = PartitionTable::default();
+        replicas_reply(5, 1, &[0..4096]).update_partition(&mut map, &a).unwrap();
+        a.set_partition_generation(9);
+
+        // An older regime takes nothing, and the owner is not disturbed.
+        replicas_reply(4, 1, &[0..4096]).update_partition(&mut map, &b).unwrap();
+        assert!((0..4096).all(|slot| Arc::ptr_eq(owner(&map, slot).unwrap(), &a)));
+        assert_eq!(a.partition_generation(), 9);
+
+        // The same regime takes what it claims, and nothing else.
+        replicas_reply(5, 1, &[100..200]).update_partition(&mut map, &b).unwrap();
+        for slot in 0..4096 {
+            let expected = if (100..200).contains(&slot) { &b } else { &a };
+            assert!(Arc::ptr_eq(owner(&map, slot).unwrap(), expected), "slot {slot}");
+        }
+        // The node that lost slots is asked for its map again.
+        assert_eq!(a.partition_generation(), -1);
+        // The node that took them has the generation its reply carried.
+        assert_eq!(b.partition_generation(), 1);
+
+        // A node that no longer claims a slot does not empty it: the slot
+        // waits for the claim of its new owner.
+        replicas_reply(6, 1, &[0..50]).update_partition(&mut map, &a).unwrap();
+        assert!(Arc::ptr_eq(owner(&map, 3000).unwrap(), &a));
+        assert_eq!(map["test"].nodes[3000].0, 5);
+        assert_eq!(map["test"].nodes[10].0, 6);
+    }
+
+    /// A reply that fails part-way through leaves the map as it was, entries
+    /// of its first namespace included, and commits no generation.
+    #[aerospike_macro::test]
+    async fn a_reply_that_fails_to_parse_changes_nothing() {
+        let (a, b) = (node("A", 3000), node("B", 3001));
+        let shared = std::sync::Mutex::new(PartitionTable::default());
+        Cluster::merge_partitions(&shared, &replicas_reply(1, 1, &[0..4096]), &a).unwrap();
+        a.set_partition_generation(3);
+
+        // A good namespace, then one whose bitmap is cut short.
+        let mut bitmap = vec![0xffu8; node::PARTITIONS / 8];
+        let good = BASE64.encode(&bitmap);
+        bitmap.truncate(100);
+        let reply = format!("test:1,1,{good};other:1,1,{}", BASE64.encode(&bitmap));
+        let mut info = IndexMap::new();
+        info.insert(node::PARTITION_GENERATION.to_string(), "8".to_string());
+        info.insert("replicas".to_string(), reply);
+        let tokens = PartitionTokenizer::from_info_map(&info).unwrap();
+
+        assert!(Cluster::merge_partitions(&shared, &tokens, &b).is_err());
+        let map = shared.lock().unwrap();
+        assert_eq!(map.len(), 1, "the namespace of the failed reply is not there");
+        assert!((0..4096).all(|slot| Arc::ptr_eq(owner(&map, slot).unwrap(), &a)));
+        assert_eq!(b.partition_generation(), -1, "no generation without its map");
+    }
+
+    /// Every way of cutting a good reply short, and every byte of it
+    /// replaced by a separator or a digit: an error or a map, never a panic.
+    #[aerospike_macro::test]
+    async fn a_damaged_replicas_reply_is_an_error_not_a_panic() {
+        let a = node("A", 3000);
+        let bitmap = BASE64.encode(vec![0xa5u8; node::PARTITIONS / 8]);
+        let good = format!("test:3,2,{bitmap},{bitmap};bar:0,1,{bitmap}");
+        let parse = |reply: String| {
+            let mut info = IndexMap::new();
+            info.insert(node::PARTITION_GENERATION.to_string(), "1".to_string());
+            info.insert("replicas".to_string(), reply);
+            let tokens = PartitionTokenizer::from_info_map(&info).unwrap();
+            let _ = tokens.update_partition(&mut PartitionTable::default(), &a);
+        };
+        parse(good.clone());
+        for cut in 0..good.len() {
+            parse(good[..cut].to_string());
+        }
+        // The head of each namespace is where the structure is; the bitmaps
+        // are sampled.
+        let positions = (0..good.len()).filter(|at| *at < 16 || at % 97 == 0 || good.len() - at < 16);
+        for at in positions {
+            for with in [":", ",", ";", "0", "9", "=", " ", "\n", "-"] {
+                let mut damaged = good.clone();
+                damaged.replace_range(at..=at, with);
+                parse(damaged);
+            }
+        }
+        // Counts no cluster has.
+        for replicas in ["0", "257", "4294967296", "18446744073709551616", "-1", ""] {
+            parse(format!("test:1,{replicas},{bitmap}"));
+        }
+        for regime in ["4294967296", "-1", "", "x"] {
+            parse(format!("test:{regime},1,{bitmap}"));
+        }
+    }
+
+    /// The list takes one node of a name, whatever is offered and in whatever
+    /// order, and reports as added the nodes it took.
+    #[aerospike_macro::test]
+    async fn the_list_takes_one_node_of_a_name() {
+        let offers = [node("A", 1), node("B", 2), node("A", 3), node("B", 4), node("A", 5)];
+        // Every way of offering the five nodes in two calls, in every rotation.
+        for rotation in 0..offers.len() {
+            let mut order = offers.to_vec();
+            order.rotate_left(rotation);
+            for split in 0..=order.len() {
+                let cluster = cluster();
+                let mut taken = cluster.add_nodes(&order[..split]);
+                taken.extend(cluster.add_nodes(&order[split..]));
+                assert_eq!(
+                    Cluster::sorted_names(&cluster.nodes()),
+                    ["A", "B"],
+                    "rotation {rotation} split {split}"
+                );
+                assert_eq!(taken.len(), 2);
+                for node in &taken {
+                    assert!(cluster.nodes().iter().any(|n| Arc::ptr_eq(n, node)));
+                }
+            }
+        }
+    }
+
+    /// A partition counts as unowned when its master row has no node. A
+    /// replica row counts for nothing, and a master row shorter than the
+    /// partition count is unowned from end to end.
+    #[aerospike_macro::test]
+    async fn only_the_master_row_decides_whether_a_partition_is_owned() {
+        let cluster = cluster();
+        let owner = node("A", 1);
+        cluster.add_nodes_and_aliases(&[owner.clone()]);
+        let publish = |rows: Vec<(u32, Option<Arc<Node>>)>, replicas: usize| {
+            let mut map = PartitionTable::default();
+            map.insert(
+                "test".to_string(),
+                Partitions {
+                    nodes: rows,
+                    replicas,
+                    sc_mode: false,
+                },
+            );
+            cluster.partition_map.store(Arc::new(map));
+        };
+        assert!(!cluster.partition_map_complete(), "an empty map is not complete");
+
+        // Masters all owned, the replica row empty.
+        let mut rows = vec![(0, Some(owner.clone())); node::PARTITIONS];
+        rows.extend(vec![(0, None); node::PARTITIONS]);
+        publish(rows.clone(), 2);
+        assert_eq!(cluster.unowned_partitions(), 0);
+        assert!(cluster.partition_map_complete());
+
+        // One master missing, every replica owned.
+        for slot in [0, 1, 4095] {
+            let mut rows = rows.clone();
+            rows[slot].1 = None;
+            for replica in &mut rows[node::PARTITIONS..] {
+                replica.1 = Some(owner.clone());
+            }
+            publish(rows, 2);
+            assert_eq!(cluster.unowned_partitions(), 1, "slot {slot}");
+            assert!(!cluster.partition_map_complete());
+        }
+
+        // A master row that is short.
+        publish(vec![(0, Some(owner.clone())); node::PARTITIONS - 1], 1);
+        assert_eq!(cluster.unowned_partitions(), node::PARTITIONS);
+        assert!(!cluster.partition_map_complete());
+
+        // Two namespaces add up.
+        let mut map = (**cluster.partition_map.load()).clone();
+        let mut rows = vec![(0, Some(owner)); node::PARTITIONS];
+        rows[7].1 = None;
+        map.insert(
+            "other".to_string(),
+            Partitions {
+                nodes: rows,
+                replicas: 1,
+                sc_mode: false,
+            },
+        );
+        cluster.partition_map.store(Arc::new(map));
+        assert_eq!(cluster.unowned_partitions(), node::PARTITIONS + 1);
     }
 }

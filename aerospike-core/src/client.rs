@@ -533,6 +533,37 @@ impl Client {
         self.cluster.partition_map_complete()
     }
 
+    /// A client with its seeds and no tend task: it has no node until
+    /// [`tend_once`](Self::tend_once) is called, and its cluster view moves
+    /// only when it is called.
+    ///
+    /// # Errors
+    ///
+    /// The policy does not validate.
+    #[doc(hidden)] // test support (the stepped tend tests), not a stable API
+    pub fn new_untended(policy: &ClientPolicy, seeds: &[crate::net::Host]) -> Result<Self> {
+        policy.validate()?;
+        Ok(Self {
+            cluster: Cluster::new_untended(policy.clone(), seeds.to_vec())?,
+        })
+    }
+
+    /// Runs one tend on the caller's task. A panic in it is the caller's.
+    ///
+    /// # Errors
+    ///
+    /// The tend failed.
+    #[doc(hidden)] // test support (the stepped tend tests), not a stable API
+    pub async fn tend_once(&self) -> Result<()> {
+        self.cluster.tend().await
+    }
+
+    /// Every address a node of the cluster is known by, with its node.
+    #[doc(hidden)] // test support (the stepped tend tests), not a stable API
+    pub fn aliases(&self) -> std::collections::HashMap<crate::net::Host, Arc<Node>> {
+        self.cluster.aliases()
+    }
+
     /// The master of every partition of `namespace` in the client's
     /// partition map, `None` where no node claims the partition; `None` when
     /// the namespace is not mapped.

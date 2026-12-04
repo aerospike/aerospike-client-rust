@@ -1,0 +1,731 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! The tend, one step at a time.
+//!
+//! Each test builds a client that has no tend task, points it at fake nodes
+//! on the loopback, and runs each tend itself. What a node answers is
+//! changed between two tends, so every test says exactly which tend saw
+//! what, and the node list, the aliases, the partition map and the nodes'
+//! counters are checked after each one. No Aerospike server is needed.
+//!
+//! `aerospike-core/src/cluster/tend_rules.rs` proves the tend's decisions;
+//! these tests check that the tend asks them the right questions and does
+//! what they answer.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use futures::FutureExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use aerospike::discovery::{AddressTranslator, Endpoint};
+use aerospike::{Client, ClientPolicy, Host, Node};
+
+const PARTITIONS: usize = 4096;
+/// The tend's `MOVE_FAILED_TENDS`: the failed tends after which a node is
+/// tried at another address.
+const MOVE_FAILED_TENDS: usize = 3;
+
+// ---------------------------------------------------------------------------
+// A fake node
+// ---------------------------------------------------------------------------
+
+/// A server on the loopback that answers info requests from a table.
+struct Fake {
+    name: String,
+    addr: SocketAddr,
+    table: Arc<Mutex<HashMap<String, String>>>,
+    up: Arc<AtomicBool>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+fn bitmap(owned: Range<usize>) -> String {
+    let mut bitmap = vec![0u8; PARTITIONS / 8];
+    for id in owned {
+        bitmap[id >> 3] |= 0x80 >> (id & 7);
+    }
+    BASE64.encode(&bitmap)
+}
+
+impl Fake {
+    /// A node that lists no peer and owns every partition of `test`.
+    async fn start(name: &str) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut table = HashMap::new();
+        for (command, value) in [
+            ("node", name.to_string()),
+            ("build", "8.1.0.0".to_string()),
+            ("cluster-name", "null".to_string()),
+            ("partition-generation", "1".to_string()),
+            ("peers-generation", "5".to_string()),
+            ("rebalance-generation", "0".to_string()),
+            ("peers-clear-std", "5,3000,[]".to_string()),
+            ("service-clear-std", format!("127.0.0.1:{}", addr.port())),
+            ("replicas", format!("test:0,1,{}", bitmap(0..PARTITIONS))),
+        ] {
+            table.insert(command.to_string(), value);
+        }
+        let fake = Fake {
+            name: name.to_string(),
+            addr,
+            table: Arc::new(Mutex::new(table)),
+            up: Arc::new(AtomicBool::new(true)),
+            asked: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (table, up, asked) = (fake.table.clone(), fake.up.clone(), fake.asked.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (table, up, asked) = (table.clone(), up.clone(), asked.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let mut header = [0u8; 8];
+                        if sock.read_exact(&mut header).await.is_err() {
+                            return;
+                        }
+                        let mut len8 = [0u8; 8];
+                        len8[2..8].copy_from_slice(&header[2..8]);
+                        let mut payload = vec![0u8; u64::from_be_bytes(len8) as usize];
+                        if sock.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        // A node that is down closes the connection on the
+                        // request, so the client fails at once.
+                        if !up.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let text = String::from_utf8_lossy(&payload).into_owned();
+                        let mut body = String::new();
+                        for command in text.lines().filter(|l| !l.is_empty()) {
+                            asked.lock().unwrap().push(command.to_string());
+                            if let Some(value) = table.lock().unwrap().get(command) {
+                                body.push_str(command);
+                                body.push('\t');
+                                body.push_str(value);
+                                body.push('\n');
+                            }
+                        }
+                        let mut out = vec![2, 1];
+                        out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
+                        out.extend_from_slice(body.as_bytes());
+                        if sock.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        fake
+    }
+
+    fn host(&self) -> Host {
+        Host::new("127.0.0.1", self.addr.port())
+    }
+
+    fn set(&self, command: &str, value: &str) -> &Self {
+        self.table
+            .lock()
+            .unwrap()
+            .insert(command.to_string(), value.to_string());
+        self
+    }
+
+    fn unset(&self, command: &str) -> Option<String> {
+        self.table.lock().unwrap().remove(command)
+    }
+
+    /// Lists `peers` under a peers generation.
+    fn lists(&self, generation: u32, peers: &[&Fake]) -> &Self {
+        let list: Vec<String> = peers
+            .iter()
+            .map(|p| format!("[{},,[127.0.0.1:{}]]", p.name, p.addr.port()))
+            .collect();
+        self.set("peers-clear-std", &format!("{generation},3000,[{}]", list.join(",")));
+        self.set("peers-generation", &generation.to_string())
+    }
+
+    /// Owns `owned` and nothing else, under a partition generation.
+    fn owns(&self, generation: u32, owned: Range<usize>) -> &Self {
+        self.set("replicas", &format!("test:0,1,{}", bitmap(owned)));
+        self.set("partition-generation", &generation.to_string())
+    }
+
+    fn down(&self) {
+        self.up.store(false, Ordering::SeqCst);
+    }
+
+    fn up(&self) {
+        self.up.store(true, Ordering::SeqCst);
+    }
+
+    /// How many times `command` was asked since the last [`forget`](Self::forget).
+    fn asked(&self, command: &str) -> usize {
+        self.asked.lock().unwrap().iter().filter(|c| *c == command).count()
+    }
+
+    fn asked_anything(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    fn forget(&self) {
+        self.asked.lock().unwrap().clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn policy() -> ClientPolicy {
+    ClientPolicy {
+        fail_if_not_connected: false,
+        timeout: 1000,
+        tend_interval: 250,
+        ..ClientPolicy::default()
+    }
+}
+
+/// A client with `seeds` and no tend task: nothing tends but the test.
+fn cluster_with(policy: &ClientPolicy, seeds: &[&Fake]) -> Client {
+    let hosts: Vec<Host> = seeds.iter().map(|s| s.host()).collect();
+    Client::new_untended(policy, &hosts).expect("the policy validates")
+}
+
+fn cluster(seeds: &[&Fake]) -> Client {
+    cluster_with(&policy(), seeds)
+}
+
+fn names(cluster: &Client) -> Vec<String> {
+    let mut names: Vec<String> = cluster.nodes().iter().map(|n| n.name().to_string()).collect();
+    names.sort();
+    names
+}
+
+fn node_of(cluster: &Client, fake: &Fake) -> Arc<Node> {
+    cluster.get_node(&fake.name).expect("the node is in the list")
+}
+
+/// The master of every partition of `test`; empty when it is not mapped.
+fn masters(cluster: &Client) -> Vec<Option<Arc<Node>>> {
+    cluster.partition_masters("test").unwrap_or_default()
+}
+
+fn owner(cluster: &Client, slot: usize) -> Arc<Node> {
+    masters(cluster)[slot].clone().expect("the slot has an owner")
+}
+
+fn same_owners(a: &[Option<Arc<Node>>], b: &[Option<Arc<Node>>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        })
+}
+
+/// What holds after every tend, whatever the nodes answered: no two nodes
+/// of one name, every alias names a node of the list and every node is
+/// reached by its aliases, and the map names no node outside the list.
+fn check(cluster: &Client) {
+    let nodes = cluster.nodes();
+    let listed = |node: &Arc<Node>| nodes.iter().any(|n| Arc::ptr_eq(n, node));
+    let mut seen = names(cluster);
+    let all = seen.clone();
+    seen.dedup();
+    assert_eq!(seen, all, "two nodes share a name");
+
+    let aliases = cluster.aliases();
+    for (host, node) in &aliases {
+        assert!(listed(node), "alias {host} names {node}, which is not in the node list");
+    }
+    for node in &nodes {
+        for alias in node.aliases() {
+            assert!(
+                aliases.get(&alias).is_some_and(|n| Arc::ptr_eq(n, node)),
+                "node {node} is not reached by its alias {alias}"
+            );
+        }
+    }
+    for (slot, owner) in masters(cluster).iter().enumerate() {
+        if let Some(owner) = owner {
+            assert!(listed(owner), "slot {slot} is owned by {owner}, which is not in the node list");
+        }
+    }
+}
+
+/// One tend, then the checks every tend must leave true.
+async fn tend(cluster: &Client) {
+    cluster.tend_once().await.expect("the tend returns");
+    check(cluster);
+}
+
+// ---------------------------------------------------------------------------
+// Convergence
+// ---------------------------------------------------------------------------
+
+/// A node reached only through a peer of a peer joins in the tend that
+/// finds the first of them, and has its map read in that tend.
+#[aerospike_macro::test]
+async fn a_peer_of_a_peer_joins_in_the_same_tend() {
+    let (a, b, c) = (Fake::start("A").await, Fake::start("B").await, Fake::start("C").await);
+    a.owns(1, 0..1400);
+    b.lists(5, &[&a, &c]).owns(1, 1400..2800);
+    c.lists(5, &[&a, &b]).owns(1, 2800..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+
+    // A learns of B only. B lists C.
+    a.lists(6, &[&b]);
+    tend(&cluster).await;
+
+    assert_eq!(names(&cluster), ["A", "B", "C"]);
+    assert!(cluster.partition_map_complete(), "the maps of B and C were read as they joined");
+}
+
+/// Construction returns for clusters that never become whole: no node at
+/// all, a node whose map cannot be read, and a node listing a peer that
+/// never answers.
+#[aerospike_macro::test]
+async fn construction_ends_for_a_cluster_that_never_becomes_whole() {
+    async fn construct(seed: &Fake, what: &str) -> Client {
+        tokio::time::timeout(Duration::from_secs(20), Client::new(&policy(), &vec![seed.host()]))
+            .await
+            .unwrap_or_else(|_| panic!("construction does not end with {what}"))
+            .expect("fail_if_not_connected is off")
+    }
+
+    let nobody = Fake::start("A").await;
+    nobody.down();
+    let client = construct(&nobody, "no node").await;
+    assert!(client.nodes().is_empty());
+    client.close().await.unwrap();
+
+    let no_map = Fake::start("A").await;
+    no_map.set("replicas", "test:0,1,AAAA");
+    let client = construct(&no_map, "no map").await;
+    assert_eq!(names(&client), ["A"]);
+    assert!(masters(&client).is_empty());
+    client.close().await.unwrap();
+
+    let (a, ghost) = (Fake::start("A").await, Fake::start("G").await);
+    ghost.down();
+    a.lists(5, &[&ghost]).owns(1, 0..2048);
+    let client = construct(&a, "a peer that never answers").await;
+    assert_eq!(names(&client), ["A"]);
+    assert!(!client.partition_map_complete());
+    check(&client);
+    client.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The node list
+// ---------------------------------------------------------------------------
+
+/// A peer that is listed but is no node is counted for nobody.
+#[aerospike_macro::test]
+async fn a_listed_peer_that_is_no_node_is_not_counted() {
+    let (a, b, ghost) = (Fake::start("A").await, Fake::start("B").await, Fake::start("G").await);
+    ghost.down();
+    a.lists(5, &[&b, &ghost]).owns(1, 0..2048);
+    b.lists(5, &[&a, &ghost]).owns(1, 2048..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let (node_a, node_b) = (node_of(&cluster, &a), node_of(&cluster, &b));
+
+    // The ghost keeps both generations pending, so every tend reads both
+    // lists again.
+    for _ in 0..4 {
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A", "B"]);
+        assert_eq!(node_a.reference_count(), 1);
+        assert_eq!(node_b.reference_count(), 1);
+    }
+}
+
+/// A node a tend adds is in the list when that tend ends and on the tends
+/// after, before it has answered a refresh of its own, listed anyone or
+/// claimed a partition.
+#[aerospike_macro::test]
+async fn a_node_added_by_a_tend_is_not_removed_by_it() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    b.owns(1, 0..0);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+
+    a.lists(6, &[&b]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "B"]);
+    let node_b = node_of(&cluster, &b);
+
+    for generation in 7..10 {
+        a.lists(generation, &[&b]);
+        tend(&cluster).await;
+        assert!(Arc::ptr_eq(&node_b, &node_of(&cluster, &b)), "generation {generation}");
+    }
+}
+
+/// A node that answers and that no node lists stays for as long as it owns
+/// a partition, and goes once it owns none: a node taken out of the cluster
+/// in good order.
+#[aerospike_macro::test]
+async fn an_unlisted_node_that_answers_stays_while_it_owns_a_partition() {
+    let (a, b, c) = (Fake::start("A").await, Fake::start("B").await, Fake::start("C").await);
+    a.lists(5, &[&b, &c]).owns(1, 0..1400);
+    b.lists(5, &[&a, &c]).owns(1, 1400..2800);
+    c.lists(5, &[&a, &b]).owns(1, 2800..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    tend(&cluster).await;
+    let node_a = node_of(&cluster, &a);
+
+    // B and C drop A from their lists. A still holds its partitions.
+    for generation in 6..9 {
+        b.lists(generation, &[&c]);
+        c.lists(generation, &[&b]);
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A", "B", "C"], "generation {generation}");
+        assert_eq!(node_a.reference_count(), 0);
+    }
+
+    // The partitions migrate to B. The tend that reads the two maps leaves
+    // A with none, and the next one that weighs removal lets it go.
+    a.owns(2, 0..0);
+    b.owns(2, 0..2800);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "B", "C"], "no list was read");
+    b.lists(9, &[&c]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["B", "C"]);
+    assert!(!node_a.is_active());
+    assert!(cluster.partition_map_complete());
+}
+
+// ---------------------------------------------------------------------------
+// seed_only_cluster
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Generations and failures
+// ---------------------------------------------------------------------------
+
+/// Each way a refresh can fail counts one failure and one failed tend,
+/// forgets the node's generations, and has the peers and the map read
+/// again by the tend in which the node answers. That tend clears both
+/// counts.
+#[aerospike_macro::test]
+async fn a_failed_refresh_forgets_the_generations_and_the_next_good_one_reads_all_again() {
+    let a = Fake::start("A").await;
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let node = node_of(&cluster, &a);
+
+    type Damage = (&'static str, fn(&Fake) -> Option<String>, fn(&Fake, Option<String>));
+    let restore: fn(&Fake, Option<String>) = |fake, saved| {
+        let (command, value) = saved.unwrap().split_once('\t').map(|(c, v)| (c.to_string(), v.to_string())).unwrap();
+        fake.set(&command, &value);
+    };
+    let spoil = |command: &'static str| -> fn(&Fake) -> Option<String> {
+        match command {
+            "node" => |fake| fake.unset("node").map(|v| format!("node\t{v}")),
+            "peers-generation" => |fake| {
+                let saved = fake.unset("peers-generation").map(|v| format!("peers-generation\t{v}"));
+                fake.set("peers-generation", "x");
+                saved
+            },
+            "partition-generation" => |fake| {
+                let saved = fake
+                    .unset("partition-generation")
+                    .map(|v| format!("partition-generation\t{v}"));
+                fake.set("partition-generation", "x");
+                saved
+            },
+            _ => unreachable!(),
+        }
+    };
+    let damages: [Damage; 4] = [
+        ("no node name", spoil("node"), restore),
+        ("a peers generation that is no number", spoil("peers-generation"), restore),
+        ("a partition generation that is no number", spoil("partition-generation"), restore),
+        (
+            "no answer",
+            |fake| {
+                fake.down();
+                None
+            },
+            |fake, _| fake.up(),
+        ),
+    ];
+
+    for (what, damage, heal) in damages {
+        tend(&cluster).await;
+        assert_eq!(node.peers_generation(), 5, "{what}: the node starts whole");
+        assert_eq!(node.partition_generation(), 1, "{what}");
+
+        let saved = damage(&a);
+        for failed in 1..MOVE_FAILED_TENDS {
+            tend(&cluster).await;
+            assert_eq!(node.failures(), failed, "{what}");
+            assert_eq!(node.failed_tends(), failed, "{what}");
+            assert_eq!(node.peers_generation(), -1, "{what}");
+            assert_eq!(node.partition_generation(), -1, "{what}");
+            assert_eq!(names(&cluster), ["A"], "{what}");
+        }
+
+        heal(&a, saved);
+        a.forget();
+        tend(&cluster).await;
+        assert_eq!(node.failures(), 0, "{what}");
+        assert_eq!(node.failed_tends(), 0, "{what}: the count starts over");
+        assert_eq!(a.asked("peers-clear-std"), 1, "{what}: the peers are read again");
+        assert_eq!(a.asked("replicas"), 1, "{what}: the map is read again");
+        assert_eq!(node.partition_generation(), 1, "{what}");
+        assert!(cluster.partition_map_complete(), "{what}");
+    }
+}
+
+/// A map that cannot be read leaves the published map alone and takes no
+/// generation, so the map is asked for again until it reads.
+#[aerospike_macro::test]
+async fn a_map_that_cannot_be_read_is_asked_for_again() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.lists(5, &[&b]).owns(1, 0..2048);
+    b.lists(5, &[&a]).owns(1, 2048..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let (node_a, node_b) = (node_of(&cluster, &a), node_of(&cluster, &b));
+
+    // B gives up half of its partitions to A in the same tend in which A's
+    // reply is damaged: B's claim lands, A's does not.
+    a.set("replicas", "test:0,1,AAAA").set("partition-generation", "2");
+    b.owns(2, 3000..4096);
+    for _ in 0..3 {
+        a.forget();
+        tend(&cluster).await;
+        assert_eq!(a.asked("replicas"), 1);
+        assert_eq!(node_a.partition_generation(), 1, "no generation without its map");
+        assert_eq!(node_b.partition_generation(), 2);
+        assert!(Arc::ptr_eq(&owner(&cluster, 0), &node_a));
+        assert!(Arc::ptr_eq(&owner(&cluster, 2500), &node_b), "a slot waits for its claim");
+        assert!(Arc::ptr_eq(&owner(&cluster, 4000), &node_b));
+    }
+
+    a.owns(2, 0..3000);
+    tend(&cluster).await;
+    assert_eq!(node_a.partition_generation(), 2);
+    assert!(Arc::ptr_eq(&owner(&cluster, 2500), &node_a));
+}
+
+// ---------------------------------------------------------------------------
+// A tend that does not finish, and a tend after close
+// ---------------------------------------------------------------------------
+
+/// A translator that panics while its flag is up.
+struct Panicking(AtomicBool);
+
+impl AddressTranslator for Panicking {
+    fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        assert!(!self.0.load(Ordering::SeqCst), "the translator panics");
+        Some(advertised.to_host())
+    }
+}
+
+/// A tend that panics part-way publishes nothing: the node list, the
+/// aliases and the map are the ones the tend before left. The tend after
+/// runs as if it had not happened.
+#[aerospike_macro::test]
+async fn a_tend_that_panics_publishes_nothing_and_the_next_one_runs() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.owns(1, 0..2048);
+    b.lists(5, &[&a]).owns(1, 2048..4096);
+    let translator = Arc::new(Panicking(AtomicBool::new(false)));
+    let policy = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    let cluster = cluster_with(&policy, &[&a]);
+    tend(&cluster).await;
+    let node_a = node_of(&cluster, &a);
+    let map = masters(&cluster);
+
+    // A lists B, and gives away half of what it owns: the tend reads the
+    // list first and panics in the translator.
+    a.lists(6, &[&b]).owns(2, 0..1000);
+    translator.0.store(true, Ordering::SeqCst);
+    let outcome = std::panic::AssertUnwindSafe(cluster.tend_once()).catch_unwind().await;
+    assert!(outcome.is_err(), "the tend panicked");
+    check(&cluster);
+    assert_eq!(names(&cluster), ["A"]);
+    assert!(Arc::ptr_eq(&node_a, &node_of(&cluster, &a)));
+    assert!(same_owners(&map, &masters(&cluster)));
+    assert_ne!(node_a.peers_generation(), 6);
+    assert_ne!(node_a.partition_generation(), 2);
+
+    translator.0.store(false, Ordering::SeqCst);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "B"]);
+    assert_eq!(node_a.partition_generation(), 2);
+    assert!(Arc::ptr_eq(&owner(&cluster, 3000), &node_of(&cluster, &b)));
+}
+
+/// A tend that starts after `close` asks no node anything and adds none.
+#[aerospike_macro::test]
+async fn a_tend_after_close_does_nothing() {
+    let a = Fake::start("A").await;
+    let cluster = cluster(&[&a]);
+    cluster.close().await.unwrap();
+
+    tend(&cluster).await;
+
+    assert!(cluster.nodes().is_empty());
+    assert!(masters(&cluster).is_empty());
+    assert_eq!(a.asked_anything(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The tend task
+// ---------------------------------------------------------------------------
+
+async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while !condition() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A translator that panics while its flag is up, and counts its panics.
+struct CountingPanics(AtomicBool, AtomicUsize);
+
+impl AddressTranslator for CountingPanics {
+    fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        if self.0.load(Ordering::SeqCst) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            panic!("the translator panics");
+        }
+        Some(advertised.to_host())
+    }
+}
+
+/// The tend task outlives a tend that panics: it tends again an interval
+/// later, and goes on from the view it had.
+#[aerospike_macro::test]
+async fn the_tend_task_outlives_a_tend_that_panics() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    b.lists(5, &[&a]).owns(1, 0..0);
+    let translator = Arc::new(CountingPanics(AtomicBool::new(false), AtomicUsize::new(0)));
+    let policy = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    let client = Client::new(&policy, &vec![a.host()]).await.unwrap();
+    assert_eq!(names(&client), ["A"]);
+
+    translator.0.store(true, Ordering::SeqCst);
+    a.lists(6, &[&b]);
+    wait_for("three tends to panic", || translator.1.load(Ordering::SeqCst) >= 3).await;
+    assert_eq!(names(&client), ["A"]);
+    assert!(client.partition_map_complete());
+    check(&client);
+
+    translator.0.store(false, Ordering::SeqCst);
+    wait_for("B to join", || names(&client) == ["A", "B"]).await;
+    check(&client);
+    client.close().await.unwrap();
+}
+
+/// `close` wakes the tend task instead of waiting out its interval. When it
+/// returns the view is empty, and no node is asked anything afterwards.
+#[aerospike_macro::test]
+async fn close_ends_the_tend_task_at_once_and_nothing_tends_after_it() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.lists(5, &[&b]).owns(1, 0..2048);
+    b.lists(5, &[&a]).owns(1, 2048..4096);
+    let policy = ClientPolicy {
+        tend_interval: 30_000,
+        ..policy()
+    };
+    let client = Client::new(&policy, &vec![a.host()]).await.unwrap();
+    assert_eq!(names(&client), ["A", "B"]);
+    let held = client.nodes();
+    // The tend task is in its first tend, or asleep for 30 s after it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close does not wait for the tend interval")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(client.nodes().is_empty());
+    assert!(client.aliases().is_empty());
+    assert!(masters(&client).is_empty());
+    assert!(!client.is_connected());
+    drop(held);
+
+    a.forget();
+    b.forget();
+    // A second close is nothing, and a tend that starts now does nothing.
+    client.close().await.unwrap();
+    client.tend_once().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(a.asked_anything() + b.asked_anything(), 0);
+    assert!(client.nodes().is_empty());
+}
+
+/// Under `fail_if_not_connected`, construction fails when no node answers
+/// and when no node produced a partition map, and for nothing less: one
+/// node with a map is enough.
+#[aerospike_macro::test]
+async fn construction_fails_only_when_no_node_produced_a_map() {
+    let strict = ClientPolicy {
+        fail_if_not_connected: true,
+        ..policy()
+    };
+    let failure = |result: aerospike::Result<Client>| match result {
+        Ok(_) => panic!("construction should have failed"),
+        Err(err) => err.to_string(),
+    };
+
+    let nobody = Fake::start("A").await;
+    nobody.down();
+    failure(Client::new(&strict, &vec![nobody.host()]).await);
+
+    let no_map = Fake::start("A").await;
+    no_map.set("replicas", "test:0,1,AAAA");
+    let message = failure(Client::new(&strict, &vec![no_map.host()]).await);
+    assert!(message.contains("partition table never formed"), "{message}");
+
+    // B has no map to give; A's is enough.
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.lists(5, &[&b]);
+    b.lists(5, &[&a]).set("replicas", "test:0,1,AAAA");
+    let client = Client::new(&strict, &vec![a.host()]).await.expect("A has a map");
+    assert_eq!(names(&client), ["A", "B"]);
+    assert!(client.partition_map_complete());
+    assert_eq!(node_of(&client, &b).partition_generation(), -1);
+    client.close().await.unwrap();
+}
