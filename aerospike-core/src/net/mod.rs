@@ -18,7 +18,7 @@ pub use self::connection::Connection;
 pub use self::connection::ConnectionState;
 pub use self::connection_pool::ConnectionPool;
 pub use self::connection_pool::PooledConnection;
-pub use self::connection_pool::{LoginOnly, TailVerdict};
+pub use self::connection_pool::{sweep_queues, LoginOnly, Look, TailVerdict};
 pub use self::host::Host;
 pub use self::host::ToHosts;
 
@@ -27,4 +27,4 @@ mod connection;
 mod connection_pool;
 pub mod host;
 mod parser;
-mod sync;
+pub mod sync;

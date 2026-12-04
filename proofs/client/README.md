@@ -80,6 +80,12 @@ dropping it releases the slot, putting a connection on it hands the slot on.
 | The limit is shared out whole among the queues, no two shares more than one apart | `the_capacity_is_shared_out_whole`, `the_shares_of_up_to_four_queues_add_up` |
 | Going round the queues stays in bounds and looks at each queue once, from any hint | `the_next_queue_is_one_on_going_round`, `a_round_looks_at_every_queue_once` |
 | The sweep never closes the floor (`min_conns_per_node`), never touches a fresh connection, never keeps alive one it is waiting to retire | `the_idle_sweep_keeps_the_floor_and_leaves_the_fresh_alone` |
+| The sweep goes round the queues one connection at a time and ends by itself. On every pool of up to three queues of three idle connections, with every floor: it closes the expired that the floor allows and nothing else, keeps alive only what the floor needs, and leaves every queue settled | test `the_idle_sweep_settles_every_small_pool` (on `sweep_queues`, the order the node's sweep runs) |
+| The idle status of a connection is where its deadline is: expired at or past it, expiring inside the horizon, fresh beyond; as time passes it only moves towards expired | `the_idle_status_is_where_the_deadline_is`, `the_idle_status_only_moves_towards_expired` (`net/connection.rs`) |
+| Only a connection in the ready state is kept idle: every other state is closed on return and its slot released | test `only_a_ready_connection_is_kept_idle` |
+| A queue with no slots holds nothing and gives out nothing; a pool with such queues serves from the others | `a_queue_of_no_slots_holds_nothing`, test `a_pool_with_queues_of_no_slots_works_round_them` |
+| The cluster-wide count of background opens never passes its threshold and every place is given back; a threshold of zero counts nothing | `a_place_is_taken_under_the_threshold_and_given_back`, `loom_background_opens_never_pass_the_threshold` (`cluster/node.rs`) |
+| Filling to `min_conns_per_node` opens no more than is missing, counting the connections in use and being opened: each open holds a slot first, so the capacity proof bounds it | test `fill_min_conns_does_not_overshoot_when_connections_in_flight` |
 | With threads racing: reservations never pass the capacity; a held slot always has room; opening, taking and closing together lose no slot, release none twice and leave the closed queue empty, and so does a return during the close; the same for a return during the sweep; a `Slot` dropped unused goes back once | `loom_*` in `connection_pool.rs` |
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
@@ -169,10 +175,11 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   within the invariant, on a pool of that shape; the code does not depend on the counts.
 - That every caller of the queue keeps the two rules of a slot. The code that opens connections,
   the return of a connection (`PooledConnection`) and the recovery task do so by construction
-  (`Slot`). `Node::put_connection` and the tests still call `put_back` and `reduce_capacity`
-  themselves; they are covered by tests, not proofs.
-- The cluster-wide count of background opens (`OpeningPlace` in `cluster/node.rs`): a test, no
-  proof.
+  (`Slot`), and so does `Node::put_connection`. Only tests still call `put_back` themselves.
+- The idle sweep on pools larger than the enumerated ones. Its single decision is proved for
+  every input; its order is checked on every small pool, not proved.
+- Connections returned while a sweep runs. The sweep then still ends, by the limit on looks
+  (`max_looks`), which no proof covers beyond the loom test of one return during one sweep.
 - The tend for every cluster. The rules are proved for every input. The whole tend is tested on
   the sequences named above, over two or three fake nodes; other sequences are not explored.
 - That only the tend task writes the node list, the aliases and the partition map. It holds by

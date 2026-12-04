@@ -199,7 +199,7 @@ pub struct Cluster {
     // Cluster-wide count of connections currently being opened by background
     // fill tasks; shared into every node and checked against
     // `ClientPolicy::opening_connection_threshold`.
-    opening_connections: Arc<std::sync::atomic::AtomicUsize>,
+    opening_connections: Arc<node::OpeningCount>,
 
     // ---- Dynamic configuration ----
     // Present only when a config provider is attached (env var or explicit
@@ -433,7 +433,7 @@ impl Cluster {
             max_retries_exceeded_count: AtomicU64::new(0),
             total_timeout_exceeded_count: AtomicU64::new(0),
             nodes_invalid_count: AtomicU64::new(0),
-            opening_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            opening_connections: Arc::new(node::OpeningCount::new(0)),
 
             #[cfg(feature = "dynamic-config")]
             dyn_config: std::sync::OnceLock::new(),

@@ -232,6 +232,55 @@ const fn tail_action(status: IdleStatus, may_retire: bool) -> TailAction {
     }
 }
 
+/// What one look at a queue's oldest idle connection did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// It was closed, against the count of connections that may be.
+    Retired,
+    /// It was taken out to be kept alive.
+    KeptAlive,
+    /// Nothing to do: the queue is empty, its oldest connection is left
+    /// alone, or a caller holds the queue.
+    Quiet,
+}
+
+/// The order of the idle sweep. `look(queue, may_retire)` deals with the
+/// oldest idle connection of one queue; `droppable` is how many connections
+/// may be closed before the node is down to `min_conns_per_node`.
+///
+/// The queues are looked at in turn, one connection each, so that the
+/// connections to close are spread over them, not taken from the first
+/// queues. A full round of quiet looks ends the sweep: every queue was then
+/// seen with the count as it stands, since a look that closes a connection
+/// starts the round again. `max_looks` only stops a sweep that would not end
+/// by itself. Returns the looks taken.
+pub fn sweep_queues(
+    queues: usize,
+    max_looks: usize,
+    mut droppable: usize,
+    mut look: impl FnMut(usize, bool) -> Look,
+) -> usize {
+    let mut looks = 0;
+    let mut quiet = 0;
+    for queue in (0..queues).cycle().take(max_looks) {
+        looks += 1;
+        match look(queue, droppable > 0) {
+            Look::Retired => {
+                droppable = droppable.saturating_sub(1);
+                quiet = 0;
+            }
+            Look::KeptAlive => quiet = 0,
+            Look::Quiet => {
+                quiet += 1;
+                if quiet == queues {
+                    break;
+                }
+            }
+        }
+    }
+    looks
+}
+
 #[derive(Debug)]
 struct SharedQueue {
     /// The idle connections and the count of slots in use.
@@ -951,7 +1000,11 @@ impl DerefMut for PooledConnection {
 mod tests {
     use crate::net::{Connection, ConnectionState};
 
-    use super::{ClientPolicy, ConnectionPool, Host, Queue};
+    use super::{
+        sweep_queues, tail_action, ClientPolicy, ConnectionPool, Host, IdleStatus, Look, Queue,
+        TailAction,
+    };
+    use std::collections::VecDeque;
 
     macro_rules! put_back_with_reserve {
         ($queue:ident, $conn:ident) => {{
@@ -1627,6 +1680,212 @@ mod tests {
         }
     }
 
+    /// Every state a connection can be in, and a reminder to whoever adds
+    /// one: the match does not compile until the new state is listed.
+    /// Every way to fill a queue of up to `len` idle connections, oldest
+    /// first. The deadlines are in order (see `park_stamped`), so the
+    /// expired come first and the fresh last.
+    fn every_queue(len: usize) -> Vec<VecDeque<IdleStatus>> {
+        let mut all = Vec::new();
+        for expired in 0..=len {
+            for soon in 0..=len - expired {
+                for fresh in 0..=len - expired - soon {
+                    let mut queue = VecDeque::new();
+                    queue.extend(std::iter::repeat_n(IdleStatus::Expired, expired));
+                    queue.extend(std::iter::repeat_n(IdleStatus::ExpiringSoon, soon));
+                    queue.extend(std::iter::repeat_n(IdleStatus::Fresh, fresh));
+                    all.push(queue);
+                }
+            }
+        }
+        all
+    }
+
+    /// The idle sweep on every pool of up to three queues of up to three
+    /// idle connections, with every number of connections in use and every
+    /// floor. The sweep closes no more than the floor allows and none that
+    /// has time left, takes the expired that it may, keeps alive only what
+    /// the floor needs, and ends by itself with every queue settled.
+    #[test]
+    fn the_idle_sweep_settles_every_small_pool() {
+        const LEN: usize = 3;
+        let shapes = every_queue(LEN);
+        let mut pools: Vec<Vec<VecDeque<IdleStatus>>> = Vec::new();
+        for a in &shapes {
+            pools.push(vec![a.clone()]);
+            for b in &shapes {
+                pools.push(vec![a.clone(), b.clone()]);
+                for c in &shapes {
+                    pools.push(vec![a.clone(), b.clone(), c.clone()]);
+                }
+            }
+        }
+        for pool in pools {
+            let idle: usize = pool.iter().map(VecDeque::len).sum();
+            let expired = pool
+                .iter()
+                .flatten()
+                .filter(|status| **status == IdleStatus::Expired)
+                .count();
+            for in_use in 0..=2 {
+                for floor in 0..=idle + in_use + 1 {
+                    let droppable = (idle + in_use).saturating_sub(floor);
+                    let mut queues = pool.clone();
+                    let (mut retired, mut kept_alive) = (0, 0);
+                    // The limit the node gives the sweep, for a node whose
+                    // limit on connections is the idle ones it has.
+                    let max_looks = queues.len() * (idle + 1);
+                    let looks = sweep_queues(queues.len(), max_looks, droppable, |queue, may| {
+                        let Some(oldest) = queues[queue].front().copied() else {
+                            return Look::Quiet;
+                        };
+                        match tail_action(oldest, may) {
+                            TailAction::Leave => Look::Quiet,
+                            TailAction::Retire => {
+                                assert_eq!(oldest, IdleStatus::Expired);
+                                queues[queue].pop_front();
+                                retired += 1;
+                                Look::Retired
+                            }
+                            TailAction::KeepAlive => {
+                                assert_ne!(oldest, IdleStatus::Fresh);
+                                queues[queue].pop_front();
+                                kept_alive += 1;
+                                Look::KeptAlive
+                            }
+                        }
+                    });
+                    let case = format!("{pool:?} in use {in_use} floor {floor}");
+                    assert_eq!(retired, expired.min(droppable), "closed: {case}");
+                    // The sweep ended by a quiet round, not by the limit.
+                    let left = droppable - retired;
+                    for queue in &queues {
+                        let settled = queue
+                            .front()
+                            .is_none_or(|oldest| tail_action(*oldest, left > 0) == TailAction::Leave);
+                        assert!(settled, "{queue:?} is not settled: {case}");
+                    }
+                    assert!(looks <= max_looks, "{looks} looks: {case}");
+                    if left > 0 {
+                        // Connections that may still be closed are left to
+                        // run out; none is kept alive behind them.
+                        assert_eq!(kept_alive, 0, "kept alive: {case}");
+                    } else {
+                        // At the floor, nothing in a queue is left to expire
+                        // before the next pass.
+                        assert!(
+                            queues.iter().flatten().all(|s| *s == IdleStatus::Fresh),
+                            "left to expire at the floor: {case}"
+                        );
+                    }
+                    // The connections to close are spread over the queues:
+                    // no queue gives two more than another that had as many
+                    // expired.
+                    let given: Vec<usize> = pool
+                        .iter()
+                        .zip(&queues)
+                        .map(|(before, after)| before.len() - after.len())
+                        .collect();
+                    if kept_alive == 0 {
+                        for a in &given {
+                            for (b, before_b) in given.iter().zip(&pool) {
+                                let expired_b = before_b
+                                    .iter()
+                                    .filter(|s| **s == IdleStatus::Expired)
+                                    .count();
+                                assert!(
+                                    *a <= b + 1 || *b == expired_b,
+                                    "uneven {given:?}: {case}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn every_state() -> Vec<ConnectionState> {
+        let states = vec![
+            ConnectionState::Ready,
+            ConnectionState::Closed,
+            ConnectionState::Writing,
+            ConnectionState::ReadingHeader(8),
+            ConnectionState::ReadingBody(8),
+            ConnectionState::ReadingStreamHeader(8),
+            ConnectionState::ReadingStreamBody(8),
+        ];
+        for state in &states {
+            match state {
+                ConnectionState::Ready
+                | ConnectionState::Closed
+                | ConnectionState::Writing
+                | ConnectionState::ReadingHeader(_)
+                | ConnectionState::ReadingBody(_)
+                | ConnectionState::ReadingStreamHeader(_)
+                | ConnectionState::ReadingStreamBody(_) => {}
+            }
+        }
+        states
+    }
+
+    /// Every idle connection is ready for a command: the queue keeps a
+    /// connection in the `Ready` state and no other, whichever way it comes
+    /// back, and a connection it does not keep gives its slot back.
+    #[aerospike_macro::test]
+    async fn only_a_ready_connection_is_kept_idle() {
+        let host = Host::new("some-url", 30000);
+        let policy = ClientPolicy {
+            max_conns_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        for state in every_state() {
+            let ready = state == ConnectionState::Ready;
+            let kept = (usize::from(ready), usize::from(ready));
+
+            // Parked on a slot.
+            let q = Queue::with_capacity(1, host.clone(), policy.clone(), None, None, None);
+            let mut conn = Connection::new(&host, &policy, None).await.unwrap();
+            conn.state = state.clone();
+            q.reserve().expect("free").park(conn);
+            assert_eq!((q.reserved(), q.num_conns()), kept, "parked while {state:?}");
+
+            // Returned by the command that had it.
+            let q = Queue::with_capacity(1, host.clone(), policy.clone(), None, None, None);
+            let mut conn = Connection::new(&host, &policy, None).await.unwrap();
+            conn.state = state.clone();
+            drop(q.reserve().expect("free").lend(conn));
+            assert_eq!((q.reserved(), q.num_conns()), kept, "returned while {state:?}");
+
+            // Whatever is idle is handed out ready.
+            if let Ok(conn) = q.get() {
+                assert_eq!(conn.state, ConnectionState::Ready);
+            }
+        }
+    }
+
+    /// With fewer connections allowed than there are queues, some queues
+    /// have no slot at all. The pool works round them from any hint.
+    #[aerospike_macro::test]
+    async fn a_pool_with_queues_of_no_slots_works_round_them() {
+        let policy = ClientPolicy {
+            conn_pools_per_node: 3,
+            max_conns_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        for hint in 0..6u8 {
+            let p = ConnectionPool::new(Host::new("some-url", 30000), policy.clone(), None, None, None);
+            assert!(p.get(hint).is_err(), "hint {hint}: nothing is idle yet");
+            let conn = p.make_conn(usize::from(hint)).await.expect("the one slot is found");
+            assert_eq!(p.total_reserved(), 1);
+            assert!(p.reserve_queue(usize::from(hint)).is_none(), "hint {hint}: the pool is full");
+            assert!(p.make_conn(usize::from(hint)).await.is_err());
+            drop(conn);
+            assert_eq!((p.total_reserved(), p.num_conns()), (1, 1));
+            assert!(p.get(hint).is_ok(), "hint {hint}: the idle one is found");
+        }
+    }
+
     /// The queues' shares add up to the limit and are within one of each
     /// other, for every number of queues and a range of limits that includes
     /// the largest.
@@ -2028,6 +2287,23 @@ mod proofs {
         let slots = Slots::<u64>::new(0);
         let item: u64 = kani::any();
         assert_eq!(slots.park_stamped(item, |mark| *mark = !*mark), Err(item));
+    }
+
+    /// A queue of no slots, as some are when fewer connections are allowed
+    /// than there are queues: it gives out no slot, keeps nothing, and every
+    /// operation on it is safe.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_queue_of_no_slots_holds_nothing() {
+        let slots = Slots::<Token>::new(0);
+        assert!(!slots.try_reserve());
+        let item = Token(kani::any());
+        assert_eq!(slots.park(item), Err(item));
+        assert_eq!(slots.take_newest(), None);
+        assert!(slots.try_take_oldest_if(|_| true) == Oldest::Left);
+        slots.release();
+        assert_eq!((slots.len(), slots.reserved()), (0, 0));
+        assert!(slots.close().is_empty());
     }
 
     #[kani::proof]

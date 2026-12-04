@@ -87,6 +87,19 @@ pub enum IdleStatus {
     Expired,
 }
 
+/// Where a connection with an idle deadline stands: `left` is the time to
+/// the deadline in nanoseconds, `None` once it has passed, and `horizon`
+/// the time within which a deadline counts as expiring. A function of the
+/// two numbers alone, with no clock in it: as time passes `left` only
+/// shrinks, so the status only moves from fresh towards expired.
+const fn idle_status_with(left: Option<u128>, horizon: u128) -> IdleStatus {
+    match left {
+        None | Some(0) => IdleStatus::Expired,
+        Some(left) if left <= horizon => IdleStatus::ExpiringSoon,
+        Some(_) => IdleStatus::Fresh,
+    }
+}
+
 /// Underlying socket type for a connection (TCP or TLS).
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -994,11 +1007,12 @@ impl Connection {
     /// Where this connection stands relative to its idle deadline. A deadline
     /// within `expiry_horizon` counts as expiring.
     pub(crate) fn idle_status(&self, now: Instant, expiry_horizon: Duration) -> IdleStatus {
-        match self.idle_deadline {
-            Some(deadline) if now >= deadline => IdleStatus::Expired,
-            Some(deadline) if now + expiry_horizon >= deadline => IdleStatus::ExpiringSoon,
-            _ => IdleStatus::Fresh,
-        }
+        self.idle_deadline.map_or(IdleStatus::Fresh, |deadline| {
+            idle_status_with(
+                deadline.checked_duration_since(now).map(|left| left.as_nanos()),
+                expiry_horizon.as_nanos(),
+            )
+        })
     }
 
     /// What a one-byte peek says about a socket.
@@ -2546,5 +2560,52 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             usize::from(buffer::MSG_TOTAL_HEADER_SIZE),
             "a full response header must have been read"
         );
+    }
+}
+
+/// Proofs by the Kani model checker: see `proofs/client/README.md` at the
+/// workspace root.
+#[cfg(kani)]
+mod proofs {
+    use super::{idle_status_with, IdleStatus};
+
+    const fn rank(status: IdleStatus) -> u8 {
+        match status {
+            IdleStatus::Fresh => 0,
+            IdleStatus::ExpiringSoon => 1,
+            IdleStatus::Expired => 2,
+        }
+    }
+
+    /// The status says exactly where the deadline is: passed, inside the
+    /// horizon, or beyond it.
+    #[kani::proof]
+    fn the_idle_status_is_where_the_deadline_is() {
+        let left: Option<u128> = kani::any();
+        let horizon: u128 = kani::any();
+        let status = idle_status_with(left, horizon);
+        match left {
+            None | Some(0) => assert!(matches!(status, IdleStatus::Expired)),
+            Some(left) => assert_eq!(rank(status), u8::from(left <= horizon)),
+        }
+    }
+
+    /// A connection never gets fresher by waiting: with less time left, or
+    /// none, its status is the same or nearer to expired. A wider horizon
+    /// never makes it fresher either.
+    #[kani::proof]
+    fn the_idle_status_only_moves_towards_expired() {
+        let horizon: u128 = kani::any();
+        let earlier: u128 = kani::any();
+        let later: Option<u128> = kani::any();
+        if let Some(later) = later {
+            kani::assume(later <= earlier);
+        }
+        assert!(rank(idle_status_with(later, horizon)) >= rank(idle_status_with(Some(earlier), horizon)));
+
+        let left: Option<u128> = kani::any();
+        let wider: u128 = kani::any();
+        kani::assume(wider >= horizon);
+        assert!(rank(idle_status_with(left, wider)) >= rank(idle_status_with(left, horizon)));
     }
 }

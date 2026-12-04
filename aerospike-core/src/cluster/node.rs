@@ -37,7 +37,9 @@ use crate::cluster::CLIENT_VERSION;
 use crate::commands::Message;
 use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, PoolGauges};
-use crate::net::{Connection, ConnectionPool, Host, PooledConnection, TailVerdict};
+use crate::net::{
+    sweep_queues, Connection, ConnectionPool, Host, Look, PooledConnection, TailVerdict,
+};
 use crate::policy::{AdminPolicy, ClientPolicy};
 use crate::Version;
 
@@ -131,25 +133,29 @@ pub struct Node {
     /// fill tasks. Shared across every node of the cluster and checked against
     /// `ClientPolicy::opening_connection_threshold` before spawning a fill —
     /// mirrors the Go client's `Cluster.connectionThreshold`.
-    opening_connections: Arc<AtomicUsize>,
+    opening_connections: Arc<OpeningCount>,
 }
+
+/// The cluster-wide count of connections being opened in the background. The
+/// atomic is the one the proof tools can stand in for (`net/sync.rs`).
+pub type OpeningCount = crate::net::sync::AtomicUsize;
 
 /// One place in the cluster-wide count of connections being opened in the
 /// background ([`ClientPolicy::opening_connection_threshold`]). The place is
 /// given up when this is dropped, so an open that fails, panics or is dropped
 /// with its task cannot hold it for good.
-struct OpeningPlace(Option<Arc<AtomicUsize>>);
+struct OpeningPlace(Option<Arc<OpeningCount>>);
 
 impl OpeningPlace {
     /// `None` when `threshold` opens are under way already. A threshold of
     /// zero is no limit, and nothing is counted.
-    fn take(opening: &Arc<AtomicUsize>, threshold: usize) -> Option<Self> {
+    fn take(opening: &Arc<OpeningCount>, threshold: usize) -> Option<Self> {
         if threshold == 0 {
             return Some(Self(None));
         }
         opening
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < threshold).then_some(count + 1)
+                (count < threshold).then(|| count + 1)
             })
             .ok()
             .map(|_| Self(Some(opening.clone())))
@@ -197,7 +203,7 @@ impl Node {
         client_policy: ClientPolicy,
         nv: Arc<NodeValidator>,
         metrics: Arc<NodeMetrics>,
-        opening_connections: Arc<AtomicUsize>,
+        opening_connections: Arc<OpeningCount>,
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
     ) -> Self {
         Node {
@@ -1236,7 +1242,7 @@ impl Node {
         let policy = &self.client_policy;
         // Global budget shared across queues: how many may be closed without
         // taking the node below `min_conns_per_node`.
-        let mut droppable = self
+        let droppable = self
             .connection_pool
             .total_reserved()
             .saturating_sub(policy.min_conns_per_node);
@@ -1251,31 +1257,25 @@ impl Node {
             timeout: policy.timeout.min(2000),
         };
 
-        // Cycle through queues one verdict at a time so the retire budget is spread
-        // evenly instead of draining queues in order. A full lap of quiet verdicts
-        // (fresh, empty, or contended) ends the sweep. With no queues, cycle() is empty.
-        //
-        // Probed connections are put back only after this loop. Putting one back here
-        // could make it immediately eligible again—especially when
-        // idle_timeout <= tend_interval + KEEPALIVE_MARGIN—and cause an infinite sweep.
-        // `take` is the safety bound: capacity-bounded pops should terminate normally;
-        // it only protects against an accidental non-terminating sweep.
+        // Probed connections are put back only after the sweep. Putting one back
+        // during it could make it immediately eligible again, especially when
+        // idle_timeout <= tend_interval + KEEPALIVE_MARGIN, and the sweep would
+        // not end. The limit on looks is the safety bound: a sweep that nothing
+        // is returned to ends by itself, well inside it.
         let mut probe_handles = Vec::new();
         let mut total_processed = 0usize;
         let queues = self.connection_pool.queues();
-        let max_probe_attempts = queues
+        let max_looks = queues
             .len()
             .saturating_mul(policy.max_conns_per_node.saturating_add(1));
-        let mut queues_without_work = 0;
-        for queue in queues.iter().cycle().take(max_probe_attempts) {
-            match queue.inspect_tail(droppable > 0, expiry_horizon) {
+        sweep_queues(queues.len(), max_looks, droppable, |queue, may_retire| {
+            match queues[queue].inspect_tail(may_retire, expiry_horizon) {
                 Some(TailVerdict::Retire(conn, slot)) => {
                     drop(conn);
                     drop(slot);
-                    droppable = droppable.saturating_sub(1);
                     self.metrics.incr_connections_closed(CloseReason::Idle);
                     total_processed += 1;
-                    queues_without_work = 0;
+                    Look::Retired
                 }
                 Some(TailVerdict::KeepAlive(conn, slot)) => {
                     // Probe runs concurrently from here; pool mutation waits below.
@@ -1290,18 +1290,13 @@ impl Node {
                         }
                     });
                     probe_handles.push((slot, handle));
-                    queues_without_work = 0;
+                    Look::KeptAlive
                 }
                 // Settled (front is fresh, so everything behind it is fresher) or
                 // contended (leave it for traffic and re-check it on the next lap).
-                None | Some(TailVerdict::Settled) => {
-                    queues_without_work += 1;
-                    if queues_without_work == queues.len() {
-                        break;
-                    }
-                }
+                None | Some(TailVerdict::Settled) => Look::Quiet,
             }
-        }
+        });
 
         // Each handle is paired with the queue its connection came from, and
         // the task returns the connection itself on success. The probes have
@@ -1405,7 +1400,7 @@ fn test_node_at(name: &str, host: &Host, version: crate::Version) -> Node {
     let metrics = Arc::new(crate::metrics::NodeMetrics::new(
         crate::metrics::MetricsPolicy::default(),
     ));
-    Node::new(policy, nv, metrics, Arc::new(AtomicUsize::new(0)), None)
+    Node::new(policy, nv, metrics, Arc::new(OpeningCount::new(0)), None)
 }
 
 #[cfg(test)]
@@ -1548,7 +1543,7 @@ mod node_tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(super::OpeningCount::new(0)),
             None,
         );
 
@@ -1645,7 +1640,7 @@ mod node_tests {
         drop(conn);
     }
 
-    fn node_with_policy(policy: ClientPolicy, opening: Arc<std::sync::atomic::AtomicUsize>) -> Node {
+    fn node_with_policy(policy: ClientPolicy, opening: Arc<super::OpeningCount>) -> Node {
         let nv = Arc::new(NodeValidator {
             name: "test-node".to_string(),
             aliases: vec![Host::new("127.0.0.1", 3000)],
@@ -1717,7 +1712,7 @@ mod node_tests {
     #[cfg(feature = "rt-tokio")]
     #[test]
     fn a_background_open_that_never_finishes_gives_up_its_slot_and_its_place() {
-        let opening = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opening = Arc::new(super::OpeningCount::new(0));
         let policy = ClientPolicy {
             opening_connection_threshold: 1,
             ..ClientPolicy::default()
@@ -1749,7 +1744,7 @@ mod node_tests {
             conn_pools_per_node: 2,
             ..ClientPolicy::default()
         };
-        let node = node_with_policy(policy, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let node = node_with_policy(policy, Arc::new(super::OpeningCount::new(0)));
         assert_eq!(node.reap_and_refresh_idle_connections().await, 0);
     }
 
@@ -1785,7 +1780,7 @@ mod node_tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(super::OpeningCount::new(0)),
             None,
         );
 
@@ -1833,7 +1828,7 @@ mod node_tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(super::OpeningCount::new(0)),
             None,
         );
 
@@ -1870,7 +1865,7 @@ mod node_tests {
 #[cfg(all(test, feature = "rt-tokio"))]
 mod pool_health_tests {
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use aerospike_rt::net::TcpListener;
@@ -1948,7 +1943,7 @@ mod pool_health_tests {
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),
         ));
-        Node::new(policy, nv, metrics, Arc::new(AtomicUsize::new(0)), None)
+        Node::new(policy, nv, metrics, Arc::new(super::OpeningCount::new(0)), None)
     }
 
     /// Park `n` real TCP conns (`make_conn`'s test shim has no socket).
@@ -2204,5 +2199,70 @@ mod pool_health_tests {
                  one-per-queue, not drained queue-by-queue"
             );
         }
+    }
+}
+
+/// Every interleaving of a few threads on the count of background opens:
+/// see `proofs/client/README.md` at the workspace root.
+#[cfg(all(test, aerospike_loom))]
+mod loom_tests {
+    use super::{OpeningCount, OpeningPlace};
+    use loom::thread;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// Two commands miss the pool at once under a threshold of one: no more
+    /// than one open is ever under way, one of them gets the place, and
+    /// every place is given back.
+    #[test]
+    fn loom_background_opens_never_pass_the_threshold() {
+        loom::model(|| {
+            let opening = Arc::new(OpeningCount::new(0));
+            let commands: Vec<_> = (0..2)
+                .map(|_| {
+                    let opening = opening.clone();
+                    thread::spawn(move || {
+                        let place = OpeningPlace::take(&opening, 1);
+                        assert!(opening.load(Ordering::Relaxed) <= 1);
+                        usize::from(place.is_some())
+                    })
+                })
+                .collect();
+            let taken: usize = commands.into_iter().map(|c| c.join().unwrap()).sum();
+            assert!(taken >= 1, "a place that is free is taken");
+            assert_eq!(opening.load(Ordering::Relaxed), 0);
+        });
+    }
+}
+
+/// Proofs by the Kani model checker: see `proofs/client/README.md` at the
+/// workspace root.
+#[cfg(kani)]
+mod proofs {
+    use super::{OpeningCount, OpeningPlace};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// A place is taken exactly when fewer opens than the threshold are
+    /// under way, the count then goes up by one, and dropping the place
+    /// brings it back. A threshold of zero counts nothing and refuses
+    /// nobody.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_place_is_taken_under_the_threshold_and_given_back() {
+        let under_way: usize = kani::any();
+        let threshold: usize = kani::any();
+        let opening = Arc::new(OpeningCount::new(under_way));
+        let place = OpeningPlace::take(&opening, threshold);
+        if threshold == 0 {
+            assert!(place.is_some());
+            assert_eq!(opening.load(Ordering::Relaxed), under_way);
+        } else {
+            assert_eq!(place.is_some(), under_way < threshold);
+            let counted = usize::from(place.is_some());
+            assert_eq!(opening.load(Ordering::Relaxed), under_way + counted);
+        }
+        drop(place);
+        assert_eq!(opening.load(Ordering::Relaxed), under_way);
     }
 }

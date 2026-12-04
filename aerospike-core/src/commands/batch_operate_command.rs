@@ -1072,7 +1072,7 @@ mod tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(crate::cluster::node::OpeningCount::new(0)),
             None,
         ))
     }
