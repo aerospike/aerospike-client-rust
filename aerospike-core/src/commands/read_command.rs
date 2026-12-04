@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
+use crate::commands::buffer::Buffer;
 use crate::commands::{Command, SingleCommand};
 use crate::errors::{Error, Result};
 use crate::net::Connection;
@@ -88,33 +89,59 @@ impl<'a> ReadCommand<'a> {
         generation: u32,
         expiration: u32,
     ) -> Result<(Record, Option<u64>)> {
+        let shape = RecordShape {
+            op_count,
+            field_count,
+            generation,
+            expiration,
+            // Populate `Record.results` when either the calling command forces
+            // it (operate paths) OR the policy opts in (`populate_positional_results`).
+            // Rust-core users default to off; PAC/PSDK opt in via policy.
+            wants_results: self.wants_results || self.policy.populate_positional_results,
+            keep_nil_bins: self.keep_nil_bins,
+        };
+        record_of(&mut conn.buffer, &shape)
+    }
+}
+
+/// What the header of a reply and the command say of the record in its body.
+struct RecordShape {
+    op_count: usize,
+    field_count: usize,
+    generation: u32,
+    expiration: u32,
+    /// Keep every op's answer by position, in `Record::results`.
+    wants_results: bool,
+    /// Keep nil answers in `bins`.
+    keep_nil_bins: bool,
+}
+
+/// The record in the body of a reply, and its version when the server sent
+/// one: the fields, then one bin for each operation.
+fn record_of(buffer: &mut Buffer, shape: &RecordShape) -> Result<(Record, Option<u64>)> {
+    let op_count = shape.op_count;
+    {
         let mut bins: IndexMap<String, Value> = IndexMap::with_capacity(op_count);
-        // Populate `Record.results` when either the calling command forces
-        // it (operate paths) OR the policy opts in (`populate_positional_results`).
-        // Rust-core users default to off; PAC/PSDK opt in via policy.
-        let mut results: Option<Vec<Value>> =
-            if self.wants_results || self.policy.populate_positional_results {
-                Some(Vec::with_capacity(op_count))
-            } else {
-                None
-            };
+        let mut results: Option<Vec<Value>> = shape
+            .wants_results
+            .then(|| Vec::with_capacity(op_count));
 
         // Parse fields, extracting record version if present (used by MRT).
-        let version = conn.buffer.parse_fields_for_version(field_count);
+        let version = buffer.parse_fields_for_version(shape.field_count)?;
 
         for _ in 0..op_count {
-            conn.buffer.ensure(8)?;
-            let op_size = conn.buffer.read_u32(None)? as usize;
-            conn.buffer.skip(1)?;
-            let particle_type = conn.buffer.read_u8(None)?;
-            conn.buffer.skip(1)?;
-            let name_size = conn.buffer.read_u8(None)? as usize;
-            let name: String = conn.buffer.read_str(name_size)?;
+            buffer.ensure(8)?;
+            let op_size = buffer.read_u32(None)? as usize;
+            buffer.skip(1)?;
+            let particle_type = buffer.read_u8(None)?;
+            buffer.skip(1)?;
+            let name_size = buffer.read_u8(None)? as usize;
+            let name: String = buffer.read_str(name_size)?;
 
             let particle_bytes_size = op_size
                 .checked_sub(4 + name_size)
                 .ok_or_else(|| Error::bad_response("operation shorter than its header"))?;
-            let value = bytes_to_particle(particle_type, &mut conn.buffer, particle_bytes_size)?;
+            let value = bytes_to_particle(particle_type, buffer, particle_bytes_size)?;
 
             if let Some(r) = results.as_mut() {
                 r.push(value.clone());
@@ -130,7 +157,7 @@ impl<'a> ReadCommand<'a> {
             // does, so a bin's MultiResult lines up with its ops; a lone-key
             // batch row (an operate or UDF here) then matches its grouped
             // siblings.
-            if self.keep_nil_bins || !value.is_nil() {
+            if shape.keep_nil_bins || !value.is_nil() {
                 // list/map operations may return multiple values for the same bin.
                 match bins.entry(name) {
                     Vacant(entry) => {
@@ -147,7 +174,7 @@ impl<'a> ReadCommand<'a> {
         }
 
         Ok((
-            Record::new(None, bins, results, generation, expiration),
+            Record::new(None, bins, results, shape.generation, shape.expiration),
             version,
         ))
     }
@@ -231,7 +258,7 @@ impl Command for ReadCommand<'_> {
         match rc {
             ResultCode::Ok => {
                 let (record, version) = if self.bins.is_none() {
-                    let version = conn.buffer.parse_fields_for_version(field_count);
+                    let version = conn.buffer.parse_fields_for_version(field_count)?;
                     (
                         Record::new(None, IndexMap::new(), None, generation, expiration),
                         version,
@@ -268,6 +295,84 @@ impl Command for ReadCommand<'_> {
                 let error_detail = conn.buffer.parse_response_fields(field_count).error_detail;
                 Err(Error::server_error(rc, conn.addr.clone(), error_detail))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    //! The body of a reply is bytes the server sent: whatever they are, the
+    //! parser gives the record they hold or an error.
+    use super::{record_of, RecordShape};
+    use crate::commands::buffer::Buffer;
+    use crate::errors::Result;
+    use crate::{ErrorKind, Record, Value};
+
+    /// One field as it is on the wire, with the length given, right or wrong.
+    fn field(len: u32, field_type: u8, data: &[u8]) -> Vec<u8> {
+        let mut bytes = len.to_be_bytes().to_vec();
+        bytes.push(field_type);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    /// One operation that answers with the integer `value` in the bin `name`.
+    fn int_bin(name: &str, value: i64) -> Vec<u8> {
+        let size = u32::try_from(4 + name.len() + 8).unwrap();
+        let mut bytes = size.to_be_bytes().to_vec();
+        bytes.extend([1, 1, 0, u8::try_from(name.len()).unwrap()]);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&value.to_be_bytes());
+        bytes
+    }
+
+    fn parse(body: &[u8], field_count: usize, op_count: usize) -> Result<(Record, Option<u64>)> {
+        let mut buffer = Buffer::new(0);
+        buffer.data_buffer = body.to_vec();
+        buffer.data_offset = 0;
+        let shape = RecordShape {
+            op_count,
+            field_count,
+            generation: 3,
+            expiration: 0,
+            wants_results: true,
+            keep_nil_bins: false,
+        };
+        record_of(&mut buffer, &shape)
+    }
+
+    #[test]
+    fn the_record_follows_its_fields() {
+        // A record version of 7 bytes, then two bins.
+        let mut body = field(8, 3, &[9, 0, 0, 0, 0, 0, 0]);
+        body.extend(int_bin("a", 1));
+        body.extend(int_bin("b", -2));
+        let (record, version) = parse(&body, 1, 2).expect("a well-formed body");
+        assert_eq!(version, Some(9));
+        assert_eq!(record.bins.get("a"), Some(&Value::Int(1)));
+        assert_eq!(record.bins.get("b"), Some(&Value::Int(-2)));
+        assert_eq!(record.generation, 3);
+    }
+
+    /// The bins are read from where the fields end. A field that is not all
+    /// there leaves no such place: the reply is refused, and no record is
+    /// made of whatever bytes follow.
+    #[test]
+    fn a_record_after_a_field_that_is_not_all_there_is_refused() {
+        // A field of no length, then a well-formed bin.
+        let mut no_length = field(0, 3, &[]);
+        no_length.extend(int_bin("a", 1));
+        // A field that says it is longer than the reply, whose data reads as
+        // a bin.
+        let mut too_long = field(1000, 3, &[]);
+        too_long.extend(int_bin("a", 1));
+
+        for body in [no_length, too_long] {
+            let parsed = parse(&body, 1, 1);
+            assert!(
+                matches!(&parsed, Err(e) if matches!(e.kind(), ErrorKind::BadResponse)),
+                "{parsed:?}"
+            );
         }
     }
 }

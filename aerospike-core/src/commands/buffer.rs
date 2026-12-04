@@ -2791,47 +2791,50 @@ impl Buffer {
             | (u64::from(buf[offset + 6]) << 48)
     }
 
+    /// Reads the field at the cursor into `parsed` when it is the record
+    /// version or the server's error detail, and moves past it. A field that
+    /// is not all in the reply is an error, and the cursor stays.
+    fn take_response_field(&mut self, parsed: &mut ParsedFields) -> Result<()> {
+        let (field_type, data_size) = self.read_field_header()?;
+        let start = self.data_offset;
+
+        if field_type == FieldType::RecordVersion as u8 && data_size == 7 {
+            parsed.version = Some(Self::version_bytes_to_u64(&self.data_buffer, start));
+        } else if field_type == FieldType::ErrorMessage as u8 && data_size > 0 {
+            if let Some(slice) = self.data_buffer.get(start..start + data_size) {
+                parsed.error_detail = crate::server_error::parse_error_detail(slice).map(Box::new);
+            }
+        }
+        self.data_offset = start + data_size;
+        Ok(())
+    }
+
     /// Parse response fields, extracting the record version and any extended
     /// server-supplied error detail. Advances `data_offset` past all fields.
+    ///
+    /// For a reply with nothing after its fields. They are optional data
+    /// there: on a field that is not all in the reply the walk stops, and
+    /// what was read before it is kept.
     pub(crate) fn parse_response_fields(&mut self, field_count: usize) -> ParsedFields {
         let mut parsed = ParsedFields::default();
         for _ in 0..field_count {
-            // Fields are optional data: on a corrupt length stop walking
-            // rather than read past the reply.
-            if self.remaining() < 5 {
+            if self.take_response_field(&mut parsed).is_err() {
                 break;
             }
-            let (Ok(field_len), Ok(field_type)) = (self.read_u32(None), self.read_u8(None)) else {
-                break;
-            };
-            let Some(data_size) = (field_len as usize).checked_sub(1) else {
-                break;
-            };
-            if self.remaining() < data_size {
-                break;
-            }
-
-            if field_type == FieldType::RecordVersion as u8 && data_size == 7 {
-                parsed.version = Some(Self::version_bytes_to_u64(
-                    &self.data_buffer,
-                    self.data_offset,
-                ));
-            } else if field_type == FieldType::ErrorMessage as u8 && data_size > 0 {
-                let start = self.data_offset;
-                if let Some(slice) = self.data_buffer.get(start..start + data_size) {
-                    parsed.error_detail =
-                        crate::server_error::parse_error_detail(slice).map(Box::new);
-                }
-            }
-            self.data_offset += data_size;
         }
         parsed
     }
 
-    /// Version-only convenience wrapper for callers that don't consume error
-    /// detail (record-version bookkeeping on the success path).
-    pub(crate) fn parse_fields_for_version(&mut self, field_count: usize) -> Option<u64> {
-        self.parse_response_fields(field_count).version
+    /// The record version among the fields of a reply whose operations
+    /// follow them. The operations are read from where the fields end, so
+    /// here a field that is not all in the reply is an error: there is no
+    /// place to read them from.
+    pub(crate) fn parse_fields_for_version(&mut self, field_count: usize) -> Result<Option<u64>> {
+        let mut parsed = ParsedFields::default();
+        for _ in 0..field_count {
+            self.take_response_field(&mut parsed)?;
+        }
+        Ok(parsed.version)
     }
 
     /// Estimate the size of transaction fields and return the number of extra fields added.

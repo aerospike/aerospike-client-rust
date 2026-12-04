@@ -103,6 +103,7 @@ error: no panic, no read outside the reply. Every fixed-width read goes through 
 | A row's digest is 20 bytes: a digest field of another length is an error, for a plain row and for a Top-K row | test `a_digest_of_another_length_is_an_error` |
 | The body of a reply is its size less its header, and a reply smaller than its header has none: no header underflows | `the_body_of_a_reply_is_its_size_less_its_header`, test `a_reply_smaller_than_its_header_has_no_body` |
 | A field that is read is all in the reply and is the field the bytes say: no length, 0 and `u32::MAX` included, reads outside the reply or overflows | `a_field_that_is_read_is_all_in_the_reply` |
+| The bins of a record are read from where its fields end: after a field that is not all in the reply no record is made | test `a_record_after_a_field_that_is_not_all_there_is_refused` |
 | A field of no length, or longer than the reply, is an error in every parser that walks fields; a field of a user or a role ends where its length says | tests `a_field_of_no_length_is_refused`, `a_field_is_held_to_its_length`, `a_field_that_is_not_all_there_is_an_error`, `a_field_shorter_than_its_header_is_an_error` |
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)

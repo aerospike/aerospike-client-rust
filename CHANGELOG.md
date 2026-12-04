@@ -254,6 +254,11 @@
     transaction commands) whose declared size was smaller than its header made a debug build
     panic; a release build failed the command with an invalid-argument error about a buffer size.
     It is now a `BadResponse`.
+  * [CLIENT-6124] A reply to a read, an operate or a UDF call whose field section was corrupt (a
+    field of no length, or longer than the reply) was not refused: the bins were read from where
+    the walk of the fields had stopped, and the command could return a record made of the wrong
+    bytes. Such a reply is now a `BadResponse`. Where nothing follows the fields (a write, a
+    delete, a failed command) they stay optional, and what was read before the bad field is kept.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
