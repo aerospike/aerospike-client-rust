@@ -1087,6 +1087,51 @@ mod tests {
         detail
     }
 
+    /// A detail with every kind of value in it, damaged in every small way:
+    /// a detail, or none.
+    #[test]
+    fn any_detail_is_read_or_dropped() {
+        let key = |key: u32| u8::try_from(key).unwrap();
+        // {1: 7, 2: "bad", 3: {phase: 1, op: "eq", path: ["a", "b"]}, 99: [1, [2]]}
+        let detail = vec![
+            0x84,
+            0x01,
+            0x07,
+            0x02,
+            0xa3,
+            b'b',
+            b'a',
+            b'd',
+            0x03,
+            0x83,
+            key(TRACE_KEY_PHASE),
+            0x01,
+            key(TRACE_KEY_OP),
+            0xa2,
+            b'e',
+            b'q',
+            key(TRACE_KEY_PATH),
+            0x92,
+            0xa1,
+            b'a',
+            0xa1,
+            b'b',
+            0x63,
+            0x92,
+            0x01,
+            0x91,
+            0x02,
+        ];
+        let read = parse_error_detail(&detail).expect("the sample is read");
+        assert_eq!((read.sub_code, read.message.as_str()), (7, "bad"));
+        let trace = read.exp_trace.expect("the trace is read");
+        assert_eq!(trace.path, Some(vec!["a".to_string(), "b".to_string()]));
+
+        for damaged in crate::mangle::mangled(&detail) {
+            let _ = parse_error_detail(&damaged);
+        }
+    }
+
     #[test]
     fn a_value_nested_deeper_than_the_limit_ends_the_walk() {
         let within = parse_error_detail(&detail_after_nested_arrays(MAX_DEPTH)).unwrap();

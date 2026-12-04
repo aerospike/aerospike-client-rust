@@ -855,6 +855,33 @@ mod row_field_tests {
         assert_eq!(fields.bval, Some(5));
     }
 
+    /// The fields of a row, damaged in every small way and read with the
+    /// count they have and with one more: the fields or an error.
+    #[aerospike_macro::test]
+    async fn any_fields_are_read_or_refused() {
+        let mut key = vec![1];
+        key.extend(7i64.to_be_bytes());
+        let mut reply = field(FieldType::Namespace, b"test");
+        reply.extend(field(FieldType::Table, b"users"));
+        reply.extend(field(FieldType::DigestRipe, &[7; 20]));
+        reply.extend(field(FieldType::Key, &key));
+        reply.extend(field(FieldType::BValArray, &5u64.to_le_bytes()));
+        reply.extend(field(FieldType::Lut, &6u64.to_be_bytes()));
+        reply.extend(field(FieldType::RecordVersion, &[9, 0, 0, 0, 0, 0, 0]));
+        // The server's explanation of a failure: {1: 7}.
+        reply.extend(field(FieldType::ErrorMessage, &[0x81, 0x01, 0x07]));
+        let fields = parse(&reply, 8).await.expect("the sample is read");
+        assert_eq!(fields.key.user_key, Some(crate::Value::Int(7)));
+        assert_eq!((fields.last_update_time, fields.version), (6, Some(9)));
+        assert_eq!(fields.error_detail.map(|detail| detail.sub_code), Some(7));
+
+        for damaged in crate::mangle::mangled(&reply) {
+            for field_count in [8, 9] {
+                let _ = parse(&damaged, field_count).await;
+            }
+        }
+    }
+
     #[aerospike_macro::test]
     async fn a_field_shorter_than_its_header_is_an_error() {
         // A field of no length: the length counts the type byte.

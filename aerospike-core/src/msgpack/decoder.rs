@@ -423,6 +423,19 @@ mod tests {
         ]))));
     }
 
+    /// A count is the server's word, and where memory is lent before it is
+    /// used a count of four billion is granted: the room that is asked for
+    /// is held to the bytes that are left, each of which is one element at
+    /// most.
+    #[test]
+    fn the_room_for_a_list_is_held_to_the_bytes_left() {
+        let mut b = buf(&[0; 5]);
+        assert_eq!(capacity_hint(&b, usize::MAX), 5);
+        assert_eq!(capacity_hint(&b, 3), 3);
+        b.data_offset = 4;
+        assert_eq!(capacity_hint(&b, usize::MAX), 1);
+    }
+
     #[test]
     fn unexpected_top_level_markers_are_errors() {
         assert!(is_bad_response(&unpack_value_list(&mut buf(&[0xc0]))));
@@ -474,6 +487,39 @@ mod tests {
         let mut maps = [0x81, 0x01].repeat(MAX_DEPTH + 1);
         maps.push(0xc0);
         assert!(is_bad_response(&unpack_value(&mut buf(&maps))));
+    }
+
+    /// Values in every shape the decoder reads, each damaged in every small
+    /// way: a value read from inside the reply, or an error.
+    #[test]
+    fn any_bytes_are_a_value_or_an_error() {
+        // {1: "a", 2: [1, -1, 1.5, nil, true, blob], 3: {4: [[]]}}
+        let mut nested = vec![0x83, 0x01, 0xa2, 0x03, b'a', 0x02, 0x96, 0x01, 0xff, 0xcb];
+        nested.extend(1.5f64.to_be_bytes());
+        nested.extend([0xc0, 0xc3, 0xc4, 0x03, 0x04, 0x01, 0x02, 0x03, 0x81, 0x04, 0x91, 0x90]);
+        // array16 [256, -2], with a uint16 and an int32.
+        let wide_list = vec![0xdc, 0x00, 0x02, 0xcd, 0x01, 0x00, 0xd2, 0xff, 0xff, 0xff, 0xfe];
+        // map16, ordered by key and value: the order marker, then {"k": 2^63}.
+        let mut wide_map = vec![0xde, 0x00, 0x02, 0xc7, 0x00, 0x08, 0xc0, 0xd9, 0x02, 0x03, b'k', 0xcf];
+        wide_map.extend((1u64 << 63).to_be_bytes());
+        // array32 ["z"], with a str32.
+        let widest = vec![0xdd, 0, 0, 0, 1, 0xdb, 0, 0, 0, 2, 0x03, b'z'];
+        // A list that begins with an ext header, then 5.
+        let with_ext = vec![0x92, 0xd4, 0x00, 0x00, 0x05];
+
+        for sample in [nested, wide_list, wide_map, widest, with_ext] {
+            if let Err(err) = unpack_value(&mut buf(&sample)) {
+                panic!("the sample {sample:?} is not read: {err}");
+            }
+            for reply in crate::mangle::mangled(&sample) {
+                let mut b = buf(&reply);
+                if unpack_value(&mut b).is_ok() {
+                    assert!(b.data_offset <= reply.len(), "{reply:?}");
+                }
+                let _ = unpack_value_list(&mut buf(&reply));
+                let _ = unpack_value_map(&mut buf(&reply));
+            }
+        }
     }
 
     #[test]

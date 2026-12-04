@@ -2361,6 +2361,72 @@ mod particle_tests {
         matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::BadResponse))
     }
 
+    /// One well-formed particle of every type the client reads.
+    fn samples() -> Vec<(ParticleType, Vec<u8>)> {
+        use crate::vector::{VectorElementType, VECTOR_VERSION};
+
+        // Flags, one cell, the cell, the text.
+        let mut geo = vec![0, 0, 1];
+        geo.extend([0; 8]);
+        geo.extend(br#"{"type":"Point","coordinates":[1,2]}"#);
+        // Two dimensions of float32.
+        let mut vector = vec![VECTOR_VERSION, VectorElementType::Float32.code(), 2, 0, 0, 0];
+        vector.extend(1.5f32.to_le_bytes());
+        vector.extend((-2.0f32).to_le_bytes());
+        // A key-ordered map {1: "a", 2: [1.5]}: the order marker, then the pairs.
+        let mut map = vec![0x83, 0xc7, 0x00, 0x01, 0xc0, 0x01, 0xa2, 0x03, b'a', 0x02, 0x91, 0xcb];
+        map.extend(1.5f64.to_be_bytes());
+        vec![
+            (ParticleType::Integer, 7i64.to_be_bytes().to_vec()),
+            (ParticleType::Float, 1.5f64.to_be_bytes().to_vec()),
+            (ParticleType::String, "h\u{e9}llo".as_bytes().to_vec()),
+            (ParticleType::Blob, vec![1, 2, 3]),
+            (ParticleType::Bool, vec![1]),
+            (ParticleType::Hll, vec![0, 8, 0, 0, 1, 2, 3, 4]),
+            (ParticleType::GeoJson, geo),
+            // [1, "a", [2, nil], {3: true}]
+            (
+                ParticleType::List,
+                vec![0x94, 0x01, 0xa2, 0x03, b'a', 0x92, 0x02, 0xc0, 0x81, 0x03, 0xc3],
+            ),
+            (ParticleType::Map, map),
+            (ParticleType::Vector, vector),
+        ]
+    }
+
+    /// Each sample damaged in every small way, read as its own type with
+    /// the length the reply has, one less and one more, and as every other
+    /// type: a value that ends where its length says, or an error.
+    #[test]
+    fn any_particle_is_a_value_or_an_error() {
+        let every_type: Vec<u8> = (0..=24).chain([0x7f, 0xff]).collect();
+        let mut b = buf(&[]);
+        let mut read = |ptype: u8, reply: &[u8], len: usize| {
+            b.data_buffer.clear();
+            b.data_buffer.extend_from_slice(reply);
+            b.data_offset = 0;
+            let value = bytes_to_particle(ptype, &mut b, len);
+            if value.is_ok() {
+                assert_eq!(b.data_offset, len, "type {ptype}, {reply:?}");
+            }
+            value
+        };
+        for (ptype, sample) in samples() {
+            if let Err(err) = read(ptype as u8, &sample, sample.len()) {
+                panic!("the {ptype:?} sample is not read: {err}");
+            }
+            for reply in crate::mangle::mangled(&sample) {
+                for len in [reply.len(), reply.len().saturating_sub(1)] {
+                    let _ = read(ptype as u8, &reply, len);
+                }
+                assert!(read(ptype as u8, &reply, reply.len() + 1).is_err());
+                for other in &every_type {
+                    let _ = read(*other, &reply, reply.len());
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_number_shorter_than_its_width_is_an_error() {
         for len in 0..8 {

@@ -706,6 +706,30 @@ mod tests {
         Vector::from_bytes(&mut buf, size).unwrap()
     }
 
+    /// A vector of every element type, damaged in every small way and read
+    /// with the length it has, one less and one more: a vector or an error.
+    #[test]
+    fn any_vector_is_read_or_refused() {
+        for vector in [
+            Vector::float16(vec![0x3c00, 0x4000]),
+            Vector::float32(vec![1.5, -2.0]),
+            Vector::float64(vec![1.5, -2.0]),
+        ] {
+            let size = vector.wire_size();
+            let sample = encode(&vector, size).data_buffer.clone();
+            for damaged in crate::mangle::mangled(&sample) {
+                for len in [damaged.len(), damaged.len().saturating_sub(1), damaged.len() + 1] {
+                    let mut buf = Buffer::new(usize::MAX);
+                    buf.data_buffer.clone_from(&damaged);
+                    buf.data_offset = 0;
+                    if Vector::from_bytes(&mut buf, len).is_ok() {
+                        assert!(buf.data_offset <= damaged.len(), "{damaged:?}");
+                    }
+                }
+            }
+        }
+    }
+
     fn craft(version: u8, type_code: u8, dimensions: u32, body: &[u8]) -> Buffer {
         let mut buf = Buffer::new(usize::MAX);
         buf.resize_buffer(VECTOR_HEADER_SIZE + body.len()).unwrap();

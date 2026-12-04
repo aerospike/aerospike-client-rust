@@ -261,6 +261,8 @@ pub(crate) mod txn_roll;
 mod user;
 mod vector;
 #[cfg(test)]
+pub(crate) mod mangle;
+#[cfg(test)]
 pub(crate) mod xor_shift;
 
 #[cfg(test)]

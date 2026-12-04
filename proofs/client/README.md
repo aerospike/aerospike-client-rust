@@ -88,11 +88,22 @@ dropping it releases the slot, putting a connection on it hands the slot on.
 | Filling to `min_conns_per_node` opens no more than is missing, counting the connections in use and being opened: each open holds a slot first, so the capacity proof bounds it | test `fill_min_conns_does_not_overshoot_when_connections_in_flight` |
 | With threads racing: reservations never pass the capacity; a held slot always has room; opening, taking and closing together lose no slot, release none twice and leave the closed queue empty, and so does a return during the close; the same for a return during the sweep; a `Slot` dropped unused goes back once | `loom_*` in `connection_pool.rs` |
 
-### Wire decoding (`commands/buffer.rs`, `value.rs`, `msgpack/decoder.rs`)
+### Wire decoding (`commands/buffer.rs`, `value.rs`, `msgpack/decoder.rs`, the reply parsers in `commands/`)
 
-A reply is bytes the server sent. Whatever they are, decoding gives a value or a `BadResponse`
-error: no panic, no read outside the reply. Every fixed-width read goes through one function
-(`bytes_at`), so the readers cannot index past the reply whatever the caller checked before.
+A reply is bytes the server sent. Whatever they are, decoding gives a value or an error: no panic,
+no read outside the reply, no stack that grows with the reply, no allocation that grows with a
+count the reply declares. Three functions carry it, each proved for every input: every fixed-width
+read goes through `bytes_at`, every field header through `field_at`, and the size of a body through
+`body_size_of`. The readers of `Buffer` return a `Result`, so a parser cannot index past the reply
+whatever it checked before.
+
+The proofs cover those three functions. The parsers above them were not tried under Kani: each
+builds its values on the heap and loops over the reply, the two things that made harnesses not fit
+in the pools. They are held by tests: one for each fault that was found, and a sweep (`any_*`). The sweep gives a parser a reply it is known to read and then that reply damaged
+in every small way (`mangle.rs`: cut at every length, each bit flipped, each byte set to 0, 0x7f,
+0x80 and 0xff, random runs, random bytes; about 1,300 replies a sample, the same on every run).
+The parsers of a stream and of a batch read from a connection; `BufferedConn::over` gives them a
+reply the test wrote, with no socket.
 
 | Property | Harness or test |
 | --- | --- |
@@ -105,6 +116,19 @@ error: no panic, no read outside the reply. Every fixed-width read goes through 
 | A field that is read is all in the reply and is the field the bytes say: no length, 0 and `u32::MAX` included, reads outside the reply or overflows | `a_field_that_is_read_is_all_in_the_reply` |
 | The bins of a record are read from where its fields end: after a field that is not all in the reply no record is made | test `a_record_after_a_field_that_is_not_all_there_is_refused` |
 | A field of no length, or longer than the reply, is an error in every parser that walks fields; a field of a user or a role ends where its length says | tests `a_field_of_no_length_is_refused`, `a_field_is_held_to_its_length`, `a_field_that_is_not_all_there_is_an_error`, `a_field_shorter_than_its_header_is_an_error` |
+| Any damaged reply is a value or an error, and a value that is read ends inside the reply: a particle of every type (read as its own type and as every other, with its length, one less and one more), a msgpack value, the body of a record, the fields of a row, a batch row, a user and a role record, the server's error detail, the fields of a transaction reply, a field section walked each of the three ways, a compressed reply (inflated to its size, to less and to more), a vector | tests `any_particle_is_a_value_or_an_error`, `any_bytes_are_a_value_or_an_error`, `any_body_is_a_record_or_an_error`, `any_fields_are_read_or_refused`, `any_row_is_parsed_or_refused`, `any_record_is_read_or_refused`, `any_detail_is_read_or_dropped`, `any_fields_give_a_deadline_or_an_error`, `any_field_section_is_walked_or_refused`, `any_compressed_reply_is_inflated_or_refused`, `any_vector_is_read_or_refused` |
+
+| A skip past the reply is an error and moves nothing; the room asked for a list or a map is held to the bytes left, whatever count the reply declares | tests `a_skip_past_the_reply_is_an_error_and_moves_nothing`, `the_room_for_a_list_is_held_to_the_bytes_left` |
+
+The tests were checked against 21 mutants, each a fault that was fixed or a bound that was already
+there, taken out again. Two survived and got the two tests of the last row: an unchecked `skip`
+is caught by the next read, and a capacity of four billion elements is granted on a system that
+lends memory before it is used, so neither showed. One is equivalent: with the walk of the fields
+made quiet again before the bins of a record, no record is made of the wrong bytes any more,
+because the header reader now leaves the cursor at a bad field, and bytes that are a bad field are
+never a good operation. The walk stays strict there for the error it gives. Three subtractions
+that are now checked (`field_len - 1` and `data_size - 1` in the row parser, the length of a
+blob's type byte) have no mutant: a checked read before each fails first.
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 

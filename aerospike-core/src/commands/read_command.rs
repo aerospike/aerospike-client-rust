@@ -354,6 +354,43 @@ mod record_tests {
         assert_eq!(record.generation, 3);
     }
 
+    /// One operation that answers with a particle of `ptype` in the bin `name`.
+    fn bin(name: &str, ptype: u8, data: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(4 + name.len() + data.len()).unwrap();
+        let mut bytes = size.to_be_bytes().to_vec();
+        bytes.extend([1, ptype, 0, u8::try_from(name.len()).unwrap()]);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    /// A body of fields and bins, damaged in every small way and read with
+    /// the counts it has, with fewer and with more: a record or an error.
+    #[test]
+    fn any_body_is_a_record_or_an_error() {
+        // A record version, a field the client skips, then a number, a
+        // string, the same bin again and a list.
+        let mut body = field(8, 3, &[9, 0, 0, 0, 0, 0, 0]);
+        body.extend(field(3, 200, &[1, 2]));
+        body.extend(int_bin("a", 1));
+        body.extend(bin("b", 3, b"text"));
+        body.extend(int_bin("a", 2));
+        body.extend(bin("c", 20, &[0x92, 0x01, 0xa2, 0x03, b'x']));
+        let (record, version) = parse(&body, 2, 4).expect("the sample is read");
+        assert_eq!(version, Some(9));
+        assert_eq!(
+            record.bins.get("a"),
+            Some(&Value::MultiResult(vec![Value::Int(1), Value::Int(2)]))
+        );
+        assert_eq!(record.results.map(|results| results.len()), Some(4));
+
+        for reply in crate::mangle::mangled(&body) {
+            for (field_count, op_count) in [(2, 4), (0, 4), (2, 0), (3, 5), (65535, 65535)] {
+                let _ = parse(&reply, field_count, op_count);
+            }
+        }
+    }
+
     /// The bins are read from where the fields end. A field that is not all
     /// there leaves no such place: the reply is refused, and no record is
     /// made of whatever bytes follow.

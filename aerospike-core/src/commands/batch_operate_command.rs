@@ -1095,6 +1095,72 @@ mod tests {
         v.iter().map(|(_, i)| *i).collect()
     }
 
+    /// One row of a batch reply: the 22 bytes of its header, then its body.
+    fn row(result_code: u8, info3: u8, index: u32, counts: (u16, u16), body: &[u8]) -> Vec<u8> {
+        let mut row = vec![22, 0, 0, info3, 0, result_code];
+        row.extend(3u32.to_be_bytes()); // generation
+        row.extend(0u32.to_be_bytes()); // expiration
+        row.extend(index.to_be_bytes());
+        row.extend(counts.0.to_be_bytes()); // fields
+        row.extend(counts.1.to_be_bytes()); // operations
+        row.extend_from_slice(body);
+        row
+    }
+
+    /// Reads `reply` as one row, the way `parse_group` does: the header,
+    /// then the row.
+    async fn parse_row(reply: &[u8]) -> Result<RowParse> {
+        let mut conn = crate::net::Connection::new(
+            &Host::new("127.0.0.1", 0),
+            &ClientPolicy::default(),
+            None,
+        )
+        .await?;
+        let mut reader = BufferedConn::over(&mut conn, reply);
+        reader
+            .read_buffer(commands::buffer::MSG_REMAINING_HEADER_SIZE as usize)
+            .await?;
+        BatchOperateCommand::parse_record(&mut reader).await
+    }
+
+    /// The rows of a batch reply, each damaged in every small way: a row or
+    /// an error.
+    #[aerospike_macro::test]
+    async fn any_row_is_parsed_or_refused() {
+        // A bin "a" = 7, then an answer with no bin name.
+        let mut bins = vec![0, 0, 0, 13, 1, 1, 0, 1, b'a'];
+        bins.extend(7i64.to_be_bytes());
+        bins.extend([0, 0, 0, 4, 1, 0, 0, 0]);
+        // The server's explanation of a failure, {1: 7}, as a field.
+        let detail = [0, 0, 0, 4, 45, 0x81, 0x01, 0x07];
+
+        let found = row(0, 0, 5, (0, 2), &bins);
+        match parse_row(&found).await {
+            Ok(RowParse::Record(parsed)) => {
+                assert_eq!(parsed.batch_index, 5);
+                let record = parsed.record.expect("a row that was found has a record");
+                assert_eq!(record.bins.get("a"), Some(&Value::Int(7)));
+            }
+            _ => panic!("the row that was found is not read"),
+        }
+        let failed = row(4, 0, 6, (1, 1), &[&detail[..], &bins[..17]].concat());
+        match parse_row(&failed).await {
+            Ok(RowParse::Error { index, detail, .. }) => {
+                assert_eq!(index, 6);
+                assert_eq!(detail.map(|detail| detail.sub_code), Some(7));
+            }
+            _ => panic!("the row that failed is not read"),
+        }
+        let end = row(0, commands::buffer::INFO3_LAST, 0, (0, 0), &[]);
+        assert!(matches!(parse_row(&end).await, Ok(RowParse::End)));
+
+        for sample in [found, failed, end] {
+            for damaged in crate::mangle::mangled(&sample) {
+                let _ = parse_row(&damaged).await;
+            }
+        }
+    }
+
     /// Every key shares a node: the retry must be one group covering all rows.
     #[test]
     fn regroup_sends_one_group_when_every_key_shares_a_node() {

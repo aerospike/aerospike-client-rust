@@ -4106,6 +4106,20 @@ mod tests {
     }
 
     #[test]
+    fn a_skip_past_the_reply_is_an_error_and_moves_nothing() {
+        let mut buf = Buffer::new(0);
+        buf.data_buffer = vec![1, 2, 3, 4];
+        buf.data_offset = 1;
+        assert!(buf.skip(4).is_err());
+        assert!(buf.skip(usize::MAX).is_err());
+        assert_eq!(buf.data_offset, 1);
+        buf.skip(3).unwrap();
+        assert_eq!(buf.data_offset, 4);
+        buf.skip(0).unwrap();
+        assert!(buf.skip(1).is_err());
+    }
+
+    #[test]
     fn a_reply_smaller_than_its_header_has_no_body() {
         // The first nine bytes of a reply: version 2, type 3, the size of
         // what follows the first eight bytes, then the header's length.
@@ -4125,6 +4139,36 @@ mod tests {
         let mut cut = header(100, 22);
         cut.data_buffer.truncate(8);
         assert!(cut.body_size().is_err());
+    }
+
+    /// The fields of a reply, damaged in every small way, walked the three
+    /// ways the client walks them: the cursor stays in the reply.
+    #[test]
+    fn any_field_section_is_walked_or_refused() {
+        use crate::commands::as_msg_fields::AsMsgFields;
+
+        let fields: Vec<u8> = [
+            encode_field(FieldType::RecordVersion as u8, &[9, 0, 0, 0, 0, 0, 0]),
+            encode_field(99, &[1, 2, 3]),
+            encode_field(FieldType::ErrorMessage as u8, &[0x81, 0x01, 0x07]),
+        ]
+        .concat();
+        let mut buf = Buffer::new(0);
+        for damaged in crate::mangle::mangled(&fields) {
+            for field_count in [3, 4] {
+                buf.data_buffer.clone_from(&damaged);
+                buf.data_offset = 0;
+                let _ = buf.parse_response_fields(field_count);
+                assert!(buf.data_offset <= damaged.len(), "{damaged:?}");
+
+                buf.data_offset = 0;
+                if buf.parse_fields_for_version(field_count).is_ok() {
+                    assert!(buf.data_offset <= damaged.len(), "{damaged:?}");
+                }
+
+                let _ = AsMsgFields::from_buffer(&damaged, 0, field_count);
+            }
+        }
     }
 
     #[test]

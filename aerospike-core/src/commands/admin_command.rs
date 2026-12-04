@@ -1253,6 +1253,41 @@ mod tests {
         assert_eq!(users[0].conns_in_use, 9);
     }
 
+    /// A record of a user and one of a role, damaged in every small way:
+    /// the users or the roles it holds, or an error.
+    #[aerospike_macro::test]
+    async fn any_record_is_read_or_refused() {
+        let user = record(&[
+            (4, super::USER, b"ann"),
+            (10, super::ROLES, &[2, 3, b'o', b'p', b's', 3, b'd', b'e', b'v']),
+            (10, super::READ_INFO, &[2, 0, 0, 0, 7, 0, 0, 0, 8]),
+            (6, super::WRITE_INFO, &[1, 0, 0, 0, 7]),
+            (5, super::CONNECTIONS, &[0, 0, 0, 9]),
+        ]);
+        assert_eq!(parse_users(user.clone()).await.expect("the user is read").len(), 1);
+        for damaged in crate::mangle::mangled(&user) {
+            let _ = parse_users(damaged).await;
+        }
+
+        let mut role = role_record("ops", &[(0, None), (10, Some(("test", "s1")))]);
+        role[3] = 5;
+        for (id, data) in [
+            (super::WHITELIST, &b"10.0.0.1,10.0.0.2"[..]),
+            (super::READ_QUOTA, &[0, 0, 0, 5][..]),
+            (super::WRITE_QUOTA, &[0, 0, 0, 6][..]),
+        ] {
+            role.extend(u32::try_from(data.len() + 1).unwrap().to_be_bytes());
+            role.push(id);
+            role.extend_from_slice(data);
+        }
+        let roles = parse(role.clone()).await.expect("the role is read");
+        assert_eq!(roles[0].allowlist, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!((roles[0].read_quota, roles[0].write_quota), (5, 6));
+        for damaged in crate::mangle::mangled(&role) {
+            let _ = parse(damaged).await;
+        }
+    }
+
     /// A field's length counts its id, so a field of length 0 is not a
     /// field: the length of its data would be one less than nothing.
     #[aerospike_macro::test]

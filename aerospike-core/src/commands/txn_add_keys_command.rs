@@ -177,6 +177,20 @@ mod tests {
     }
 
     #[test]
+    fn any_fields_give_a_deadline_or_an_error() {
+        let mut bytes = field(3, 200, &[1, 2]);
+        bytes.extend(field(5, FieldType::MrtDeadline as u8, &77i32.to_le_bytes()));
+        for damaged in crate::mangle::mangled(&bytes) {
+            for field_count in [2, 3] {
+                let mut buffer = reply(&damaged);
+                if deadline_in(&mut buffer, field_count).is_ok() {
+                    assert!(buffer.data_offset <= damaged.len(), "{damaged:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_field_that_is_not_all_there_is_an_error() {
         let deadline = FieldType::MrtDeadline as u8;
         for bytes in [

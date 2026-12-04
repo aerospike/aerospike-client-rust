@@ -1777,6 +1777,62 @@ impl<'a> ConnectionRecovery<'a> {
 }
 
 #[cfg(test)]
+mod inflate_tests {
+    use super::*;
+    use crate::policy::ClientPolicy;
+    use std::io::Write;
+
+    /// A whole reply as a node sends it: the 8 bytes of the proto, the 22
+    /// of the header, then `body`.
+    fn reply(body: &[u8]) -> Vec<u8> {
+        let size = u64::from(buffer::MSG_REMAINING_HEADER_SIZE) + body.len() as u64;
+        let mut reply = ((2 << 56) | (3 << 48) | size).to_be_bytes().to_vec();
+        reply.push(buffer::MSG_REMAINING_HEADER_SIZE);
+        reply.extend([0; 21]);
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    /// A compressed reply, damaged in every small way and inflated to the
+    /// size it has, to less and to more: a reply the parsers can go on with,
+    /// or an error.
+    #[aerospike_macro::test]
+    async fn any_compressed_reply_is_inflated_or_refused() {
+        let body = b"twenty bytes of body";
+        let plain = reply(body);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&plain).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut conn = Connection::new(&Host::new("127.0.0.1", 0), &ClientPolicy::default(), None)
+            .await
+            .unwrap();
+        conn.inflate(&compressed, plain.len()).expect("the sample inflates");
+        assert_eq!(conn.buffer.data_buffer, plain);
+        assert_eq!(conn.buffer.body_size().unwrap(), body.len());
+        assert_eq!(conn.read_body(body.len()).await.unwrap(), body.len());
+        assert_eq!(conn.buffer.data_buffer, body);
+
+        let sizes = [0, 1, 7, 8, 9, 29, 30, plain.len() - 1, plain.len(), plain.len() + 1];
+        for damaged in crate::mangle::mangled(&compressed) {
+            for size in sizes {
+                if conn.inflate(&damaged, size).is_ok() {
+                    // What a parser does next: the size of the body from
+                    // the header, then the body.
+                    if let Ok(body) = conn.buffer.body_size() {
+                        let _ = conn.read_body(body).await;
+                    }
+                }
+                conn.response_decompressed = false;
+            }
+        }
+        // A size past the largest buffer is refused before any allocation.
+        assert!(conn.inflate(&compressed, usize::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
 mod buffer_lease_tests {
     use super::*;
     use crate::policy::ClientPolicy;
