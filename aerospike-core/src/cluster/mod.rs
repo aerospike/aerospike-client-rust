@@ -1736,8 +1736,21 @@ impl Cluster {
         let mut fallback: Option<Arc<Node>> = None;
 
         let seed_only = self.client_policy().seed_only_cluster;
+        // The seeds a `seed_only_cluster` holds already: read after the
+        // aliases of an empty list were dropped above.
+        let held = self.aliases.load();
 
         for seed in seed_array.iter() {
+            // A `seed_only_cluster` seeds on every tend while it is short of
+            // a seed. The seeds it holds are not validated again: that would
+            // open a connection to each on every tend, for a node the list
+            // then refuses. A seed counts as held when its address names an
+            // active node. A seed given by hostname is not found here (the
+            // aliases are addresses) and is validated as before.
+            if seed_only && held.get(seed).is_some_and(|node| node.is_active()) {
+                continue;
+            }
+
             let mut seed_node_validator = NodeValidator::new_for_seed(self.client_policy());
             if let Err(err) = seed_node_validator.validate_node(self, seed).await {
                 self.record_seed_error(seed.clone(), &err);

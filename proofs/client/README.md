@@ -138,6 +138,7 @@ its aliases, and the partition map names no node outside the list. No server is 
 | A node that answers and that no node lists stays while it owns a partition, and goes once it owns none | `an_unlisted_node_that_answers_stays_while_it_owns_a_partition` |
 | A node that answers under another name leaves the list in that tend | `a_node_that_answers_under_another_name_is_removed` |
 | A `seed_only_cluster` asks for no peers list and adds no peer, tries a missing seed on every tend, never removes a failing seed, and replaces a seed whose address answers as another node | `a_seed_only_cluster_keeps_to_its_seeds`, `a_seed_only_cluster_takes_the_node_that_replaced_a_seed` |
+| A `seed_only_cluster` short of a seed validates only the seed it is short of: a seed it holds is asked nothing but the tend's refresh | `a_seed_only_cluster_does_not_validate_a_seed_it_holds` |
 | A peers generation is taken only in a tend in which every listed peer is a node; until then the list is read every tend | `a_peers_generation_is_taken_only_when_every_listed_peer_is_a_node` |
 | Each way a refresh fails counts one failure and one failed tend and forgets the generations; the next good refresh reads peers and map again and clears both counts | `a_failed_refresh_forgets_the_generations_and_the_next_good_one_reads_all_again` |
 | A map that cannot be read leaves the published map alone, takes no generation and is asked for again, while another node's claim of the same tend lands | `a_map_that_cannot_be_read_is_asked_for_again` |

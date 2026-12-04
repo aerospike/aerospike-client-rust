@@ -669,6 +669,37 @@ async fn a_seed_only_cluster_takes_the_node_that_replaced_a_seed() {
     assert!(cluster.nodes().iter().all(|n| n.is_active()));
 }
 
+/// A seed-only cluster short of a seed seeds again on every tend. It does
+/// so for the seed it is short of: a seed whose node is in the list and
+/// active is not validated again.
+#[aerospike_macro::test]
+async fn a_seed_only_cluster_does_not_validate_a_seed_it_holds() {
+    let (a, s) = (Fake::start("A").await, Fake::start("S").await);
+    s.down();
+    let policy = ClientPolicy {
+        seed_only_cluster: true,
+        ..policy()
+    };
+    let cluster = cluster_with(&policy, &[&a, &s]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+
+    a.forget();
+    for _ in 0..3 {
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A"]);
+    }
+    assert_eq!(a.asked("build"), 0, "the seed that is a node was validated again");
+
+    // The seed it is short of is still tried, and joins when it answers.
+    let node_a = node_of(&cluster, &a);
+    s.up();
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "S"]);
+    assert!(Arc::ptr_eq(&node_a, &node_of(&cluster, &a)));
+    assert_eq!(a.asked("build"), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Generations and failures
 // ---------------------------------------------------------------------------

@@ -224,6 +224,10 @@
     into the removed node's pool afterwards and stayed open there until the last reference to the
     node was gone. A removed node's pool now keeps nothing: such a connection is closed as it comes
     back, and no new one is opened.
+  * [CLIENT-6112] A `seed_only_cluster` that was short of one seed validated all of its seeds on
+    every tend: it opened a connection to each seed it already held, built a node for it and threw
+    the node away. Only the seeds it is short of are validated now. A seed given by hostname is
+    still validated each time.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
