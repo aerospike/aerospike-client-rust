@@ -186,6 +186,11 @@
     tend now reads the peers lists only when a node reports a new peers generation, a node's refresh
     failed, or a listed peer has not joined yet. On a cluster that is not changing this is one info
     request less for each node on each tend, and nodes are weighed for removal only on those tends.
+  * [CLIENT-6101] Under `ClientPolicy::seed_only_cluster`, with one seed unreachable, every tend
+    emptied the alias map and left the seeds that were connected without their aliases. Behind it,
+    on any cluster: a node the cluster did not take (a second node of a name it has, or a seed past
+    the count of a `seed_only_cluster`) was given aliases all the same, which kept the node and its
+    tend connection alive. Aliases now go only to the nodes the cluster takes.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

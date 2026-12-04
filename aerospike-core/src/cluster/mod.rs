@@ -1692,7 +1692,14 @@ impl Cluster {
         // alias rows that survived from the previous, now-empty cluster
         // view. Otherwise an old IP can keep mapping to a stale node and
         // distort `peer_exists` lookups in this and future tends.
-        self.aliases.store(Arc::new(HashMap::new()));
+        //
+        // Only on a full reseed. A `seed_only_cluster` short of a seed
+        // seeds again on every tend with its other seeds still in the list:
+        // their aliases stay, since the list refuses the node validated
+        // for a seed it already holds and nothing would write them back.
+        if self.nodes().is_empty() {
+            self.aliases.store(Arc::new(HashMap::new()));
+        }
 
         // Reset the error log for this attempt so `Cluster::new` only sees
         // failures from the most recent seed pass.
@@ -1735,7 +1742,6 @@ impl Cluster {
             // attempted but came back empty.
             if seed_only {
                 if !self.find_node_name(&list, seed_node.name()) {
-                    self.add_aliases(seed_node.clone());
                     list.push(seed_node);
                 }
                 continue;
@@ -1776,7 +1782,6 @@ impl Cluster {
 
             // Add the seed itself as a real cluster node.
             if !self.find_node_name(&list, seed_node.name()) {
-                self.add_aliases(seed_node.clone());
                 list.push(seed_node);
             }
 
@@ -1859,17 +1864,12 @@ impl Cluster {
                         // the same node in this pass.
                         if peers_added.contains(&other) {
                             if let Some(pos) = list.iter().position(|n| n.name() == other) {
-                                let dropped = list.remove(pos);
-                                for alias in dropped.aliases() {
-                                    self.remove_alias(&alias);
-                                }
-                                dropped.close();
+                                list.remove(pos).close();
                             }
                         }
                         break;
                     }
 
-                    self.add_aliases(v.node.clone());
                     peers_added.push(v.node.name().to_string());
                     list.push(v.node);
                     peer_validated = true;
@@ -1910,7 +1910,6 @@ impl Cluster {
         if list.is_empty() {
             if let Some(node) = fallback.take() {
                 info!("Using fallback seed node: {}", node.name());
-                self.add_aliases(node.clone());
                 list.push(node);
             }
         } else if let Some(prev) = fallback.take() {
@@ -1919,6 +1918,9 @@ impl Cluster {
             prev.close();
         }
 
+        // The aliases are written here, with the nodes and for the nodes the
+        // list takes: one written as a node was validated would outlive a
+        // node dropped later in this pass, or one the list refuses.
         self.add_nodes_and_aliases(&list);
         !list.is_empty()
     }
@@ -2605,15 +2607,18 @@ impl Cluster {
     }
 
     fn add_nodes_and_aliases(&self, friend_list: &[Arc<Node>]) {
-        for node in friend_list {
+        // Aliases and the count go to the nodes the list took, not to the
+        // ones offered: an alias of a node the list refused would name a
+        // node outside the list and keep it alive there.
+        let added = self.add_nodes(friend_list);
+        for node in &added {
             self.add_aliases(node.clone());
         }
         if self.metrics_enabled() {
-            for node in friend_list {
+            for node in &added {
                 node.metrics().incr_node_added();
             }
         }
-        self.add_nodes(friend_list);
     }
 
     fn remove_nodes_and_aliases(&self, mut nodes_to_remove: Vec<Arc<Node>>) {
@@ -3042,6 +3047,27 @@ mod tend_tests {
         PartitionTokenizer::from_info_map(&info).unwrap()
     }
 
+    /// Every alias names a node of the node list, and every node of the
+    /// list is reached by its aliases.
+    fn check_aliases(cluster: &Cluster) {
+        let nodes = cluster.nodes();
+        for (host, node) in cluster.aliases() {
+            assert!(
+                nodes.iter().any(|n| Arc::ptr_eq(n, &node)),
+                "alias {host} names {node}, which is not in the node list"
+            );
+        }
+        let aliases = cluster.aliases();
+        for node in &nodes {
+            for alias in node.aliases() {
+                assert!(
+                    aliases.get(&alias).is_some_and(|n| Arc::ptr_eq(n, node)),
+                    "node {node} is not reached by its alias {alias}"
+                );
+            }
+        }
+    }
+
     fn owner(map: &PartitionTable, slot: usize) -> Option<&Arc<Node>> {
         map["test"].nodes[slot].1.as_ref()
     }
@@ -3140,6 +3166,21 @@ mod tend_tests {
         for regime in ["4294967296", "-1", "", "x"] {
             parse(format!("test:{regime},1,{bitmap}"));
         }
+    }
+
+    /// A node the list refuses, as a second node of a name it has, gets no
+    /// alias either: an alias would keep it alive beside the list.
+    #[aerospike_macro::test]
+    async fn a_node_that_is_not_added_gets_no_alias() {
+        let cluster = cluster();
+        let first = node("A", 3000);
+        let second = node("A", 3001);
+        cluster.add_nodes_and_aliases(&[first]);
+        cluster.add_nodes_and_aliases(&[second.clone()]);
+
+        assert_eq!(cluster.nodes().len(), 1);
+        check_aliases(&cluster);
+        assert_eq!(Arc::strong_count(&second), 1);
     }
 
     /// The list takes one node of a name, whatever is offered and in whatever

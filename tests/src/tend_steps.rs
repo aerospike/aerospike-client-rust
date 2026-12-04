@@ -41,6 +41,9 @@ use aerospike::discovery::{AddressTranslator, Endpoint};
 use aerospike::{Client, ClientPolicy, Host, Node};
 
 const PARTITIONS: usize = 4096;
+/// The tend's `REMOVE_AFTER_FAILURES`: the failures after which a node no
+/// node vouches for is removed.
+const REMOVE_AFTER_FAILURES: usize = 5;
 /// The tend's `MOVE_FAILED_TENDS`: the failed tends after which a node is
 /// tried at another address.
 const MOVE_FAILED_TENDS: usize = 3;
@@ -504,6 +507,45 @@ async fn an_unlisted_node_that_answers_stays_while_it_owns_a_partition() {
 // ---------------------------------------------------------------------------
 // seed_only_cluster
 // ---------------------------------------------------------------------------
+
+/// A seed-only cluster holds its seeds and nothing else: a peer a seed
+/// lists is never asked for and never added, a seed that is down is tried
+/// again on every tend, and a seed that fails is never removed.
+#[aerospike_macro::test]
+async fn a_seed_only_cluster_keeps_to_its_seeds() {
+    let (a, s, peer) = (Fake::start("A").await, Fake::start("S").await, Fake::start("P").await);
+    a.lists(5, &[&peer]);
+    s.down();
+    let policy = ClientPolicy {
+        seed_only_cluster: true,
+        ..policy()
+    };
+    let cluster = cluster_with(&policy, &[&a, &s]);
+
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+    let node_a = node_of(&cluster, &a);
+    for generation in 6..9 {
+        a.lists(generation, &[&peer]);
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A"]);
+        assert!(Arc::ptr_eq(&node_a, &node_of(&cluster, &a)), "the seed that answers is kept");
+    }
+    assert_eq!(a.asked("peers-clear-std"), 0);
+    assert_eq!(peer.asked_anything(), 0);
+
+    s.up();
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A", "S"]);
+
+    a.down();
+    for _ in 0..REMOVE_AFTER_FAILURES + 2 {
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A", "S"], "a failing seed is not removed");
+    }
+    assert!(Arc::ptr_eq(&node_a, &node_of(&cluster, &a)));
+    assert!(node_a.failures() > REMOVE_AFTER_FAILURES);
+}
 
 // ---------------------------------------------------------------------------
 // Generations and failures
