@@ -198,6 +198,11 @@
     that only fails is still kept.
   * [CLIENT-6103] A `seed_only_cluster` could hold more nodes than it has seeds when one seeding
     pass found several new nodes at once.
+  * [CLIENT-6104] A node removed from the cluster stayed in the partition map until another node
+    claimed each of its partitions. The map counted those partitions as owned, so `Client::new`
+    could take a map for complete while some partitions had no node to route to, and the map kept
+    the removed node alive: on a strong-consistency namespace with unavailable partitions, until the
+    node came back. A removed node is now taken out of the map in the tend that removes it.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

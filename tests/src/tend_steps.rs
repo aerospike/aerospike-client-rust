@@ -239,6 +239,11 @@ fn owner(cluster: &Client, slot: usize) -> Arc<Node> {
     masters(cluster)[slot].clone().expect("the slot has an owner")
 }
 
+/// Partitions of `test` with no master.
+fn unowned(cluster: &Client) -> usize {
+    masters(cluster).iter().filter(|owner| owner.is_none()).count()
+}
+
 fn same_owners(a: &[Option<Arc<Node>>], b: &[Option<Arc<Node>>]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|pair| match pair {
@@ -468,6 +473,79 @@ async fn a_node_added_by_a_tend_is_not_removed_by_it() {
     }
 }
 
+/// The only node stays while it answers. Once it has failed
+/// `REMOVE_AFTER_FAILURES` tends it is removed with its aliases and its
+/// partitions, and the next tend seeds again.
+#[aerospike_macro::test]
+async fn the_last_node_stays_while_it_answers_and_the_empty_list_is_seeded_again() {
+    let a = Fake::start("A").await;
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let first = node_of(&cluster, &a);
+
+    for generation in 6..10 {
+        a.lists(generation, &[]);
+        tend(&cluster).await;
+        assert!(Arc::ptr_eq(&first, &node_of(&cluster, &a)));
+    }
+
+    a.down();
+    for failed in 1..REMOVE_AFTER_FAILURES {
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A"], "after {failed} failed tend(s)");
+        assert_eq!(first.failures(), failed);
+        assert!(cluster.partition_map_complete(), "a failing node keeps its partitions");
+    }
+    tend(&cluster).await;
+    assert!(cluster.nodes().is_empty());
+    assert!(cluster.aliases().is_empty());
+    assert_eq!(unowned(&cluster), PARTITIONS);
+    assert!(!first.is_active());
+
+    // Still down: the tend seeds and finds nobody.
+    tend(&cluster).await;
+    assert!(cluster.nodes().is_empty());
+
+    a.up();
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+    assert!(!Arc::ptr_eq(&first, &node_of(&cluster, &a)));
+    assert!(cluster.partition_map_complete());
+}
+
+/// A failing node stays for as long as an answering node lists it. Once no
+/// node lists it, it is removed: its partitions have no owner until the
+/// node that took them over says so.
+#[aerospike_macro::test]
+async fn a_failing_node_goes_when_no_node_lists_it_and_its_partitions_wait_for_a_claim() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.lists(5, &[&b]).owns(1, 0..2048);
+    b.lists(5, &[&a]).owns(1, 2048..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let (node_a, node_b) = (node_of(&cluster, &a), node_of(&cluster, &b));
+
+    b.down();
+    for _ in 0..REMOVE_AFTER_FAILURES + 2 {
+        tend(&cluster).await;
+        assert_eq!(names(&cluster), ["A", "B"], "A still lists B");
+        assert!(cluster.partition_map_complete());
+    }
+
+    a.lists(6, &[]);
+    tend(&cluster).await;
+    assert_eq!(names(&cluster), ["A"]);
+    assert!(!node_b.is_active());
+    assert_eq!(unowned(&cluster), 2048);
+    assert!(!cluster.partition_map_complete());
+    drop(node_b);
+
+    a.owns(2, 0..4096);
+    tend(&cluster).await;
+    assert!(cluster.partition_map_complete());
+    assert!(Arc::ptr_eq(&node_a, &node_of(&cluster, &a)));
+}
+
 /// A node that answers and that no node lists stays for as long as it owns
 /// a partition, and goes once it owns none: a node taken out of the cluster
 /// in good order.
@@ -502,6 +580,26 @@ async fn an_unlisted_node_that_answers_stays_while_it_owns_a_partition() {
     assert_eq!(names(&cluster), ["B", "C"]);
     assert!(!node_a.is_active());
     assert!(cluster.partition_map_complete());
+}
+
+/// A node that answers under another name is not that node any more: it is
+/// made inactive and leaves the list in that tend.
+#[aerospike_macro::test]
+async fn a_node_that_answers_under_another_name_is_removed() {
+    let (a, b) = (Fake::start("A").await, Fake::start("B").await);
+    a.lists(5, &[&b]).owns(1, 0..2048);
+    b.lists(5, &[&a]).owns(1, 2048..4096);
+    let cluster = cluster(&[&a]);
+    tend(&cluster).await;
+    let node_b = node_of(&cluster, &b);
+
+    b.set("node", "Z");
+    a.lists(6, &[]);
+    tend(&cluster).await;
+
+    assert!(!node_b.is_active());
+    assert!(!cluster.nodes().iter().any(|n| Arc::ptr_eq(n, &node_b)));
+    assert_eq!(unowned(&cluster), 2048);
 }
 
 // ---------------------------------------------------------------------------

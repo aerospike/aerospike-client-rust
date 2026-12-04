@@ -2666,6 +2666,50 @@ impl Cluster {
             self.aggregate_node_metrics(&nodes_to_remove);
         }
         self.remove_nodes(&nodes_to_remove);
+        self.scrub_partition_map(&nodes_to_remove);
+    }
+
+    /// Takes the removed nodes out of the partition map: each slot one of
+    /// them owned has no owner until another node claims it.
+    ///
+    /// A slot left pointing at a removed node would do no harm to routing,
+    /// which skips a node that is not active. It is scrubbed for what else
+    /// reads the map. A slot with a node in it counts as owned, so
+    /// [`partition_map_complete`](Self::partition_map_complete), which lets
+    /// `Client::new` return early, would call a map complete while some of
+    /// its partitions can be routed nowhere. And the map would keep the node
+    /// alive for as long as no other node claims its slots, which for a
+    /// strong-consistency namespace with unavailable partitions is until the
+    /// node comes back.
+    ///
+    /// The slot keeps its regime, so a claim older than the one scrubbed
+    /// still does not take it. The map is copied only when a removed node
+    /// owns a slot; a removal is rare, and the copy is the one a tend makes
+    /// whenever a partition generation changes. Nodes are compared by
+    /// identity, not by name: a node moved to another address is removed and
+    /// added under one name in the same tend.
+    fn scrub_partition_map(&self, removed: &[Arc<Node>]) {
+        let is_removed = |owner: &Option<Arc<Node>>| {
+            owner
+                .as_ref()
+                .is_some_and(|owner| removed.iter().any(|node| Arc::ptr_eq(node, owner)))
+        };
+        let current = self.partition_map.load();
+        if !current
+            .values()
+            .any(|partitions| partitions.nodes.iter().any(|(_, owner)| is_removed(owner)))
+        {
+            return;
+        }
+        let mut scrubbed = (**current).clone();
+        for partitions in scrubbed.values_mut() {
+            for (_, owner) in &mut partitions.nodes {
+                if is_removed(owner) {
+                    *owner = None;
+                }
+            }
+        }
+        self.partition_map.store(Arc::new(scrubbed));
     }
 
     fn remove_alias(&self, host: &Host) {
@@ -3070,6 +3114,12 @@ mod tend_tests {
         PartitionTokenizer::from_info_map(&info).unwrap()
     }
 
+    fn install(cluster: &Cluster, node: &Arc<Node>, reply: &PartitionTokenizer) {
+        let mut map = (**cluster.partition_map.load()).clone();
+        reply.update_partition(&mut map, node).unwrap();
+        cluster.partition_map.store(Arc::new(map));
+    }
+
     /// Every alias names a node of the node list, and every node of the
     /// list is reached by its aliases.
     fn check_aliases(cluster: &Cluster) {
@@ -3089,6 +3139,37 @@ mod tend_tests {
                 );
             }
         }
+    }
+
+    /// A removed node owns nothing: its partitions are unowned until another
+    /// node claims them, the map says so, and nothing in the map keeps the
+    /// node alive.
+    #[aerospike_macro::test]
+    async fn a_removed_node_is_scrubbed_from_the_partition_map() {
+        let cluster = cluster();
+        let (a, b) = (node("A", 3000), node("B", 3001));
+        cluster.add_nodes_and_aliases(&[a.clone(), b.clone()]);
+        install(&cluster, &a, &replicas_reply(0, 1, &[0..2048]));
+        install(&cluster, &b, &replicas_reply(0, 1, &[2048..4096]));
+        assert!(cluster.partition_map_complete());
+
+        cluster.remove_nodes_and_aliases(vec![b.clone()]);
+
+        assert_eq!(cluster.unowned_partitions(), 2048);
+        assert!(!cluster.partition_map_complete());
+        assert!(!cluster.find_node_in_partition_map(b.clone()));
+        assert!(cluster.find_node_in_partition_map(a.clone()));
+        assert_eq!(Arc::strong_count(&b), 1, "only this test still holds the node");
+
+        // The regime of a scrubbed slot stays: an older claim does not take it.
+        let mut map = (**cluster.partition_map.load()).clone();
+        map.get_mut("test").unwrap().nodes[4000].0 = 7;
+        cluster.partition_map.store(Arc::new(map));
+        cluster.remove_nodes_and_aliases(vec![a]);
+        let map = cluster.partition_map.load();
+        let slots = &map["test"].nodes;
+        assert!(slots.iter().all(|(_, owner)| owner.is_none()));
+        assert_eq!(slots[4000].0, 7);
     }
 
     fn owner(map: &PartitionTable, slot: usize) -> Option<&Arc<Node>> {
