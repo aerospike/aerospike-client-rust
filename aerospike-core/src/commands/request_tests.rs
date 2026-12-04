@@ -298,6 +298,33 @@ pub fn rows_of(request: &Request) -> Result<(u8, Vec<Row>), String> {
     Ok((flags, rows))
 }
 
+/// Builds one request with `set` and reads it back. A request that was
+/// refused is fine; one that was built must add up.
+pub fn checked(
+    what: &str,
+    seed: u64,
+    compress: bool,
+    set: impl FnOnce(&mut Buffer) -> crate::Result<()>,
+) -> Option<Request> {
+    let mut buffer = Buffer::new(0);
+    buffer.set_compress(compress, 0);
+    match set(&mut buffer) {
+        Ok(()) => match request_of(&buffer) {
+            Ok(request) => Some(request),
+            Err(fault) => panic!("{what}, seed {seed}: {fault}"),
+        },
+        Err(_) => None,
+    }
+}
+
+/// `checked` for a request that is not one of many.
+pub fn built(
+    what: &str,
+    set: impl FnOnce(&mut Buffer) -> crate::Result<()>,
+) -> Option<Request> {
+    checked(what, 0, false, set)
+}
+
 mod header {
     use super::super::{
         BATCH_MSG_INFO, INFO1_COMPRESS_RESPONSE, INFO1_READ, INFO1_READ_MODE_AP_ALL,
@@ -435,6 +462,115 @@ mod header {
                 let both = INFO1_READ_MODE_AP_ALL | INFO1_COMPRESS_RESPONSE;
                 assert_eq!(request.info1 & both, both, "{name}, compress {compress}");
             }
+        }
+    }
+}
+
+/// A bin name, which is at most 15 bytes, and the byte its length is sent
+/// in.
+mod bin_names {
+    use super::super::QueryDirection;
+    use super::{built, checked};
+    use crate::batch::BatchOperation;
+    use crate::operations::lists::{ListPolicy, ListReturnType};
+    use crate::operations::{lists, scalar, OperationType};
+    use crate::policy::{BatchPolicy, QueryPolicy, WritePolicy};
+    use crate::query::{Filter, Statement};
+    use crate::{BatchReadPolicy, BatchWritePolicy, Bin, Bins, Key, Value};
+
+    fn key() -> Key {
+        Key::new("test", "set", Value::from(1)).unwrap()
+    }
+
+    fn name(len: usize) -> String {
+        "n".repeat(len)
+    }
+
+    #[test]
+    fn a_bin_name_over_15_bytes_is_refused() {
+        let policy = WritePolicy::default();
+        for len in [16, 17, 255, 256, 257, 300, 65536] {
+            let ops = [
+                ("get_bin", scalar::get_bin(name(len))),
+                ("put", scalar::put(&Bin::new(name(len), Value::from(1)))),
+                ("list size", lists::size(name(len))),
+                (
+                    "list append",
+                    lists::append(&ListPolicy::default(), name(len), Value::from(1)),
+                ),
+                (
+                    "list get",
+                    lists::get_by_index(name(len), 0, ListReturnType::VALUES),
+                ),
+            ];
+            for (what, op) in ops {
+                let request = built(&format!("operate {what}, name of {len}"), |b| {
+                    b.set_operate(&policy, &key(), std::slice::from_ref(&op))
+                });
+                // Past 15 bytes a name is no bin name. Past 255 it has no
+                // length to send.
+                assert!(request.is_none(), "operate {what} took a name of {len} bytes");
+
+                let row = if op.is_write() {
+                    BatchOperation::write(&BatchWritePolicy::default(), key(), vec![op.clone()])
+                } else {
+                    BatchOperation::read_ops(&BatchReadPolicy::default(), key(), vec![op.clone()])
+                };
+                let request = built(&format!("batch {what}, name of {len}"), |b| {
+                    b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+                });
+                assert!(request.is_none(), "batch {what} took a name of {len} bytes");
+            }
+
+            let request = built(&format!("put, name of {len}"), |b| {
+                let bins = [Bin::new(name(len), Value::from(1))];
+                b.set_write(&policy, OperationType::Write, &key(), &bins)
+            });
+            assert!(request.is_none(), "put took a name of {len} bytes");
+
+            let request = built(&format!("get, name of {len}"), |b| {
+                b.set_read(&policy.base_policy, &key(), &Bins::Some(vec![name(len)]))
+            });
+            assert!(request.is_none(), "get took a name of {len} bytes");
+
+            let row =
+                BatchOperation::read(&BatchReadPolicy::default(), key(), Bins::Some(vec![name(len)]));
+            let request = built(&format!("batch get, name of {len}"), |b| {
+                b.set_batch_operate(&BatchPolicy::default(), &[(row, 0)])
+            });
+            assert!(request.is_none(), "batch get took a name of {len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_bin_name_of_15_bytes_is_sent_whole() {
+        let policy = WritePolicy::default();
+        let request = built("operate", |b| {
+            b.set_operate(&policy, &key(), &[scalar::get_bin(name(15))])
+        })
+        .unwrap();
+        assert_eq!(request.ops[0].name, name(15).into_bytes());
+    }
+
+    #[test]
+    fn a_filter_on_a_bin_name_over_15_bytes_is_refused() {
+        let node = crate::cluster::node::test_node_with_version(crate::Version::new(8, 2, 1, 0));
+        let policy = QueryPolicy::default();
+        for len in [15, 16, 255, 256, 300] {
+            let mut statement = Statement::new("test", "set", Bins::All);
+            statement.set_filter(Filter::range("n".repeat(len), 1_i64, 2_i64));
+            let request = checked("query", 0, false, |b| {
+                statement.validate()?;
+                b.set_query(
+                    QueryDirection::Foreground(&policy),
+                    &statement,
+                    1,
+                    &node,
+                    None,
+                    None,
+                )
+            });
+            assert_eq!(request.is_none(), len > 15, "a filter on a name of {len} bytes");
         }
     }
 }

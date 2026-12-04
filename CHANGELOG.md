@@ -266,6 +266,11 @@
     were not affected. The read mode is now sent. On an AP namespace the server refuses a
     `Linearize` read with `UnsupportedFeature`: such a get used to succeed there, because the
     mode never reached the server.
+  * [CLIENT-6128] A bin name longer than 15 bytes was refused by the client only in a put and
+    a get. In an operation (single-record, batch or query), in the bin list of a batch read and in
+    a query filter it was sent: the server refused one of 16 to 255 bytes, and one past 255 bytes
+    went out with its length cut to one byte, so the server read the rest of the name as the
+    operation's value. All of them are now refused with `InvalidArgument` before a byte is sent.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

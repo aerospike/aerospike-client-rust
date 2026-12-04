@@ -20,7 +20,7 @@ pub mod hook;
 pub use hook::BatchHook;
 pub mod batch_record;
 
-use crate::commands::buffer::{FIELD_HEADER_SIZE, OPERATION_HEADER_SIZE};
+use crate::commands::buffer::{Buffer, FIELD_HEADER_SIZE, OPERATION_HEADER_SIZE};
 use crate::expressions::Expression;
 use crate::msgpack::encoder;
 use crate::operations::Operation;
@@ -511,7 +511,8 @@ impl BatchOperation {
 
                 if let Bins::Some(bin_names) = bins {
                     for bin in bin_names {
-                        size += bin.len() + OPERATION_HEADER_SIZE as usize;
+                        size += usize::from(Buffer::bin_name_len(bin)?)
+                            + OPERATION_HEADER_SIZE as usize;
                     }
                 }
 

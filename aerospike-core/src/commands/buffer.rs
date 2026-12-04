@@ -425,6 +425,17 @@ impl Buffer {
         })
     }
 
+    /// The length of a bin name as an operation carries it, in one byte.
+    /// A bin name is at most 15 bytes, by the server's design, and a longer
+    /// one is refused here. Past 255 bytes its length would be cut to that
+    /// byte, and the rest of the name read as the operation's value.
+    pub(crate) fn bin_name_len(name: &str) -> Result<u8> {
+        match u8::try_from(name.len()) {
+            Ok(len) if len <= 15 => Ok(len),
+            _ => Err(Error::invalid_argument("Bin name is longer than 15 bytes")),
+        }
+    }
+
     pub(crate) fn resize_buffer(&mut self, size: usize) -> Result<()> {
         // Corrupted data streams can result in a huge length.
         // Do a sanity check here.

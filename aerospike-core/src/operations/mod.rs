@@ -133,7 +133,7 @@ impl Operation {
     pub(crate) fn estimate_size(&self) -> Result<usize> {
         let mut size: usize = 0;
         size += match &self.bin {
-            OperationBin::Name(bin) => bin.len(),
+            OperationBin::Name(bin) => usize::from(Buffer::bin_name_len(bin)?),
             OperationBin::None | OperationBin::All => 0,
         };
         size += match &self.data {
