@@ -93,7 +93,7 @@ impl Command for TxnVerifyCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13)));
+        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
         self.result_code = Some(result_code);
 
         // `Ok` means the version matched. `KeyNotFoundError` / `FilteredOut`

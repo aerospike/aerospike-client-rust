@@ -31,17 +31,17 @@ pub fn unpack_value_list(buf: &mut Buffer) -> Result<Value> {
     }
 
     buf.ensure(1)?;
-    let ltype: u8 = buf.read_u8(None);
+    let ltype: u8 = buf.read_u8(None)?;
 
     let count: usize = match ltype {
         0x90..=0x9f => (ltype & 0x0f) as usize,
         0xdc => {
             buf.ensure(2)?;
-            buf.read_u16(None) as usize
+            buf.read_u16(None)? as usize
         }
         0xdd => {
             buf.ensure(4)?;
-            buf.read_u32(None) as usize
+            buf.read_u32(None)? as usize
         }
         other => {
             return Err(Error::bad_response(format!(
@@ -59,17 +59,17 @@ pub fn unpack_value_map(buf: &mut Buffer) -> Result<Value> {
     }
 
     buf.ensure(1)?;
-    let ltype: u8 = buf.read_u8(None);
+    let ltype: u8 = buf.read_u8(None)?;
 
     let count: usize = match ltype {
         0x80..=0x8f => (ltype & 0x0f) as usize,
         0xde => {
             buf.ensure(2)?;
-            buf.read_u16(None) as usize
+            buf.read_u16(None)? as usize
         }
         0xdf => {
             buf.ensure(4)?;
-            buf.read_u32(None) as usize
+            buf.read_u32(None)? as usize
         }
         other => {
             return Err(Error::bad_response(format!(
@@ -89,7 +89,7 @@ fn capacity_hint(buf: &Buffer, count: usize) -> usize {
 }
 
 fn unpack_list(buf: &mut Buffer, mut count: usize) -> Result<Value> {
-    if count > 0 && buf.remaining() > 0 && is_ext(buf.peek()) {
+    if count > 0 && buf.remaining() > 0 && is_ext(buf.peek()?) {
         unpack_value(buf)?;
         count -= 1;
     }
@@ -103,25 +103,25 @@ fn unpack_list(buf: &mut Buffer, mut count: usize) -> Result<Value> {
     Ok(Value::from(list))
 }
 
-fn map_order(buf: &Buffer) -> MapOrder {
+fn map_order(buf: &Buffer) -> Result<MapOrder> {
     if buf.remaining() < 3 {
-        return MapOrder::Unordered;
+        return Ok(MapOrder::Unordered);
     }
-    let map_type = buf.peek();
+    let map_type = buf.peek()?;
 
     if map_type == 0xc7 {
-        let extension_type = buf.peek_n(1);
+        let extension_type = buf.peek_n(1)?;
         if extension_type == 0 {
-            let map_bits = buf.peek_n(2);
+            let map_bits = buf.peek_n(2)?;
 
             if map_bits & 0x08 != 0 {
-                return MapOrder::KeyValueOrdered;
+                return Ok(MapOrder::KeyValueOrdered);
             } else if map_bits & 0x01 != 0 {
-                return MapOrder::KeyOrdered;
+                return Ok(MapOrder::KeyOrdered);
             }
         }
     }
-    MapOrder::Unordered
+    Ok(MapOrder::Unordered)
 }
 
 /// The server only ever keys maps by integers, strings and bytes (plus the
@@ -140,8 +140,8 @@ fn check_map_key(key: &Value) -> Result<()> {
 
 fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
     let mut order = MapOrder::Unordered;
-    if count > 0 && buf.remaining() > 0 && is_ext(buf.peek()) {
-        order = map_order(buf);
+    if count > 0 && buf.remaining() > 0 && is_ext(buf.peek()?) {
+        order = map_order(buf)?;
 
         unpack_value(buf)?;
         unpack_value(buf)?;
@@ -193,7 +193,7 @@ fn unpack_blob(buf: &mut Buffer, count: usize) -> Result<Value> {
         .checked_sub(1)
         .ok_or_else(|| Error::bad_response("empty blob particle"))?;
     buf.ensure(count + 1)?;
-    let vtype = buf.read_u8(None);
+    let vtype = buf.read_u8(None)?;
 
     match ParticleType::try_from_u8(vtype) {
         Some(ParticleType::String) => {
@@ -218,13 +218,13 @@ fn unpack_blob(buf: &mut Buffer, count: usize) -> Result<Value> {
 fn skip_ext(buf: &mut Buffer, len: usize) -> Result<Value> {
     let count = len + 1;
     buf.ensure(count)?;
-    buf.skip_bytes(count);
+    buf.skip_bytes(count)?;
     Ok(Value::Nil)
 }
 
 pub fn unpack_value(buf: &mut Buffer) -> Result<Value> {
     buf.ensure(1)?;
-    let obj_type = buf.read_u8(None);
+    let obj_type = buf.read_u8(None)?;
 
     match obj_type {
         0x00..=0x7f => Ok(Value::from(obj_type)),
@@ -236,73 +236,73 @@ pub fn unpack_value(buf: &mut Buffer) -> Result<Value> {
         0xc3 => Ok(Value::from(true)),
         0xc4 | 0xd9 => {
             buf.ensure(1)?;
-            let count = buf.read_u8(None);
+            let count = buf.read_u8(None)?;
             unpack_blob(buf, count as usize)
         }
         0xc5 | 0xda => {
             buf.ensure(2)?;
-            let count = buf.read_u16(None);
+            let count = buf.read_u16(None)?;
             unpack_blob(buf, count as usize)
         }
         0xc6 | 0xdb => {
             buf.ensure(4)?;
-            let count = buf.read_u32(None);
+            let count = buf.read_u32(None)?;
             unpack_blob(buf, count as usize)
         }
         0xc7 => {
             buf.ensure(1)?;
-            let len = usize::from(buf.read_u8(None));
+            let len = usize::from(buf.read_u8(None)?);
             skip_ext(buf, len)
         }
         0xc8 => {
             buf.ensure(2)?;
-            let len = usize::from(buf.read_u16(None));
+            let len = usize::from(buf.read_u16(None)?);
             skip_ext(buf, len)
         }
         0xc9 => {
             buf.ensure(4)?;
-            let len = buf.read_u32(None) as usize;
+            let len = buf.read_u32(None)? as usize;
             skip_ext(buf, len)
         }
         0xca => {
             buf.ensure(4)?;
-            Ok(Value::from(buf.read_f32(None)))
+            Ok(Value::from(buf.read_f32(None)?))
         }
         0xcb => {
             buf.ensure(8)?;
-            Ok(Value::from(buf.read_f64(None)))
+            Ok(Value::from(buf.read_f64(None)?))
         }
         0xcc => {
             buf.ensure(1)?;
-            Ok(Value::from(buf.read_u8(None)))
+            Ok(Value::from(buf.read_u8(None)?))
         }
         0xcd => {
             buf.ensure(2)?;
-            Ok(Value::from(buf.read_u16(None)))
+            Ok(Value::from(buf.read_u16(None)?))
         }
         0xce => {
             buf.ensure(4)?;
-            Ok(Value::from(buf.read_u32(None)))
+            Ok(Value::from(buf.read_u32(None)?))
         }
         0xcf => {
             buf.ensure(8)?;
-            Ok(buf.read_u64_value(None))
+            Ok(buf.read_u64_value(None)?)
         }
         0xd0 => {
             buf.ensure(1)?;
-            Ok(Value::from(buf.read_i8(None)))
+            Ok(Value::from(buf.read_i8(None)?))
         }
         0xd1 => {
             buf.ensure(2)?;
-            Ok(Value::from(buf.read_i16(None)))
+            Ok(Value::from(buf.read_i16(None)?))
         }
         0xd2 => {
             buf.ensure(4)?;
-            Ok(Value::from(buf.read_i32(None)))
+            Ok(Value::from(buf.read_i32(None)?))
         }
         0xd3 => {
             buf.ensure(8)?;
-            Ok(Value::from(buf.read_i64(None)))
+            Ok(Value::from(buf.read_i64(None)?))
         }
         0xd4 => skip_ext(buf, 1),
         0xd5 => skip_ext(buf, 2),
@@ -311,22 +311,22 @@ pub fn unpack_value(buf: &mut Buffer) -> Result<Value> {
         0xd8 => skip_ext(buf, 16),
         0xdc => {
             buf.ensure(2)?;
-            let count = buf.read_u16(None);
+            let count = buf.read_u16(None)?;
             unpack_list(buf, count as usize)
         }
         0xdd => {
             buf.ensure(4)?;
-            let count = buf.read_u32(None);
+            let count = buf.read_u32(None)?;
             unpack_list(buf, count as usize)
         }
         0xde => {
             buf.ensure(2)?;
-            let count = buf.read_u16(None);
+            let count = buf.read_u16(None)?;
             unpack_map(buf, count as usize)
         }
         0xdf => {
             buf.ensure(4)?;
-            let count = buf.read_u32(None);
+            let count = buf.read_u32(None)?;
             unpack_map(buf, count as usize)
         }
         0xe0..=0xff => {

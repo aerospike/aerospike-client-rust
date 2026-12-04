@@ -800,7 +800,7 @@ impl Connection {
         let res = self.read_buffer(header_size).await?;
         self.set_state(ConnectionState::Ready);
 
-        let proto = self.buffer.read_u64(Some(0));
+        let proto = self.buffer.read_u64(Some(0))?;
         self.validate_header(proto)?;
 
         let msg_type = ((proto >> 48) & 0xFF) as u8;
@@ -825,7 +825,7 @@ impl Connection {
 
         // Read the 8-byte uncompressed size (already in the header buffer at offset 8..16,
         // but we already read 30 bytes; the uncompressed size is at bytes 8..16)
-        let uncompressed_size = self.buffer.read_u64(Some(8)) as usize;
+        let uncompressed_size = self.buffer.read_u64(Some(8))? as usize;
 
         // The remaining compressed data to read from the network:
         // We already read 30 bytes (MSG_TOTAL_HEADER_SIZE). The full message is
@@ -884,7 +884,7 @@ impl Connection {
         self.response_decompressed = true;
 
         // Validate the inner header
-        let inner_proto = self.buffer.read_u64(Some(0));
+        let inner_proto = self.buffer.read_u64(Some(0))?;
         self.validate_header(inner_proto)?;
 
         Ok(())
@@ -1611,7 +1611,7 @@ impl<'a> ConnectionRecovery<'a> {
         }
 
         self.conn.buffer.reset_offset();
-        let proto = self.conn.buffer.read_u64(Some(0));
+        let proto = self.conn.buffer.read_u64(Some(0))?;
         let msg_type = ((proto >> 48) & 0xFF) as u8;
         let proto_size = (proto & 0xFFFF_FFFF_FFFF) as usize;
 
@@ -1623,7 +1623,7 @@ impl<'a> ConnectionRecovery<'a> {
             let receive_size = proto_size.saturating_sub(already_consumed);
             Ok(receive_size)
         } else {
-            let header_length = self.conn.buffer.read_u8(Some(8));
+            let header_length = self.conn.buffer.read_u8(Some(8))?;
             let receive_size = proto_size
                 .checked_sub(usize::from(header_length))
                 .ok_or_else(|| Error::bad_response("proto size shorter than its header"))?;
@@ -1665,7 +1665,7 @@ impl<'a> ConnectionRecovery<'a> {
             };
         }
 
-        let proto = self.conn.buffer.read_u64(Some(0));
+        let proto = self.conn.buffer.read_u64(Some(0))?;
         let msg_type = ((proto >> 48) & 0xFF) as u8;
         self.compressed_msg = msg_type == buffer::AS_MSG_TYPE_COMPRESSED;
 
@@ -1735,7 +1735,7 @@ impl<'a> ConnectionRecovery<'a> {
             }
         }
 
-        let info3 = self.conn.buffer.read_u8(Some(3));
+        let info3 = self.conn.buffer.read_u8(Some(3))?;
         let last_record =
             info3 & crate::commands::buffer::INFO3_LAST == crate::commands::buffer::INFO3_LAST;
 

@@ -61,8 +61,8 @@ impl<'a> SingleCommand<'a> {
     pub async fn empty_socket(conn: &mut Connection) -> Result<()> {
         // There should not be any more bytes.
         // Empty the socket to be safe.
-        let sz = conn.buffer.read_i64(None);
-        let header_length = i64::from(conn.buffer.read_u8(None));
+        let sz = conn.buffer.read_i64(None)?;
+        let header_length = i64::from(conn.buffer.read_u8(None)?);
         let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - header_length) as usize;
 
         // Read remaining message bytes.
@@ -82,9 +82,9 @@ impl<'a> SingleCommand<'a> {
         conn: &mut Connection,
     ) -> Result<Option<Box<crate::ServerErrorDetail>>> {
         conn.buffer.reset_offset();
-        let sz = conn.buffer.read_u64(Some(0));
-        let header_length = conn.buffer.read_u8(Some(8));
-        let field_count = conn.buffer.read_u16(Some(26)) as usize;
+        let sz = conn.buffer.read_u64(Some(0))?;
+        let header_length = conn.buffer.read_u8(Some(8))?;
+        let field_count = conn.buffer.read_u16(Some(26))? as usize;
         let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - u64::from(header_length)) as usize;
         if receive_size == 0 {
             return Ok(None);

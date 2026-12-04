@@ -495,19 +495,19 @@ impl Vector {
             return Err(Error::bad_response(format!("Invalid vector length: {len}")));
         }
 
-        let version = buf.read_u8(None);
+        let version = buf.read_u8(None)?;
         if version != VECTOR_VERSION {
             return Err(Error::bad_response(format!(
                 "Unsupported vector format version {version} (expected {VECTOR_VERSION})"
             )));
         }
-        let type_code = buf.read_u8(None);
+        let type_code = buf.read_u8(None)?;
         let Some(element_type) = VectorElementType::try_from_code(type_code) else {
             return Err(Error::bad_response(format!(
                 "Unknown vector element type code: {type_code}"
             )));
         };
-        let dimensions = buf.read_u32_little_endian(None) as usize;
+        let dimensions = buf.read_u32_little_endian(None)? as usize;
 
         if dimensions == 0 {
             return Err(Error::bad_response(format!(

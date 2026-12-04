@@ -1176,9 +1176,28 @@ impl TryFrom<Value> for bool {
 }
 
 pub fn bytes_to_particle(ptype: u8, buf: &mut Buffer, len: usize) -> Result<Value> {
-    // `len` is the server's word; check it once here so every fixed-width
-    // read below stays inside the reply.
+    // `len` is the server's word: it is checked against the reply here,
+    // and against what the value took once it is decoded.
     buf.ensure(len)?;
+    let start = buf.data_offset;
+    let value = particle_value(ptype, buf, len)?;
+    // The declared length is what frames the reply: the next operation
+    // starts `len` bytes on, whatever the value took. A value that needed
+    // more than its particle holds read into what follows it, and is
+    // refused.
+    let read = buf.data_offset - start;
+    if read > len {
+        return Err(Error::bad_response(format!(
+            "particle of type {ptype} declares {len} bytes and its value takes {read}"
+        )));
+    }
+    buf.data_offset = start + len;
+    Ok(value)
+}
+
+/// Decodes the value of a particle of `len` bytes at the cursor. The cursor
+/// ends wherever the value did: [`bytes_to_particle`] holds it to `len`.
+fn particle_value(ptype: u8, buf: &mut Buffer, len: usize) -> Result<Value> {
     let Some(particle_type) = ParticleType::try_from_u8(ptype) else {
         // A particle type this client does not interpret (legacy
         // language-specific serializations, unknown future types): return
@@ -1190,11 +1209,11 @@ pub fn bytes_to_particle(ptype: u8, buf: &mut Buffer, len: usize) -> Result<Valu
     match particle_type {
         ParticleType::Null => Ok(Value::Nil),
         ParticleType::Integer => {
-            let val = buf.read_i64(None);
+            let val = buf.read_i64(None)?;
             Ok(Value::Int(val))
         }
         ParticleType::Float => {
-            let val = buf.read_f64(None);
+            let val = buf.read_f64(None)?;
             Ok(Value::Float(FloatValue::from(val)))
         }
         ParticleType::String => {
@@ -1202,29 +1221,26 @@ pub fn bytes_to_particle(ptype: u8, buf: &mut Buffer, len: usize) -> Result<Valu
             Ok(Value::String(val))
         }
         ParticleType::GeoJson => {
-            buf.skip(1);
-            let ncells = usize::try_from(buf.read_i16(None))
+            buf.skip(1)?;
+            let ncells = usize::try_from(buf.read_i16(None)?)
                 .map_err(|_| Error::bad_response("negative GeoJSON cell count"))?;
             let header_size = ncells * 8;
             let text_len = len
                 .checked_sub(header_size + 3)
                 .ok_or_else(|| Error::bad_response("GeoJSON particle shorter than its header"))?;
-            buf.skip(header_size);
+            buf.skip(header_size)?;
             let val = buf.read_str(text_len)?;
             Ok(Value::GeoJson(val))
         }
         ParticleType::Blob => Ok(Value::Blob(buf.read_blob(len)?)),
-        ParticleType::List => {
-            let val = decoder::unpack_value_list(buf)?;
-            Ok(val)
-        }
-        ParticleType::Map => {
-            let val = decoder::unpack_value_map(buf)?;
-            Ok(val)
-        }
+        // A list or a map of no bytes is empty: there is no marker to read.
+        ParticleType::List if len == 0 => Ok(Value::List(Vec::new())),
+        ParticleType::Map if len == 0 => Ok(Value::OrderedMap(IndexMap::new())),
+        ParticleType::List => decoder::unpack_value_list(buf),
+        ParticleType::Map => decoder::unpack_value_map(buf),
         ParticleType::Hll => Ok(Value::Hll(buf.read_blob(len)?)),
         ParticleType::Vector => Ok(Value::Vector(Vector::from_bytes(buf, len)?)),
-        ParticleType::Bool => Ok(Value::Bool(buf.read_bool(len))),
+        ParticleType::Bool => Ok(Value::Bool(buf.read_bool(len)?)),
         // Retired server types the client does not interpret: same
         // treatment as unrecognized codes above.
         ParticleType::Digest | ParticleType::Ldt => Ok(Value::Unknown(ptype, buf.read_blob(len)?)),
@@ -2322,3 +2338,87 @@ mod tests {
         assert!(set.contains(&b));
     }
 }
+
+#[cfg(test)]
+mod particle_tests {
+    //! A particle is decoded from bytes the server sent, with a length the
+    //! server declared: whatever they are, the result is a value or a
+    //! `BadResponse`, never a panic.
+    use super::bytes_to_particle;
+    use crate::commands::buffer::Buffer;
+    use crate::commands::ParticleType;
+    use crate::ErrorKind;
+
+    fn buf(bytes: &[u8]) -> Buffer {
+        let mut b = Buffer::new(0);
+        b.data_buffer = bytes.to_vec();
+        b.data_offset = 0;
+        b
+    }
+
+    fn is_bad_response(ptype: ParticleType, bytes: &[u8], len: usize) -> bool {
+        let result = bytes_to_particle(ptype as u8, &mut buf(bytes), len);
+        matches!(&result, Err(e) if matches!(e.kind(), ErrorKind::BadResponse))
+    }
+
+    #[test]
+    fn a_number_shorter_than_its_width_is_an_error() {
+        for len in 0..8 {
+            let bytes = vec![0u8; len];
+            assert!(is_bad_response(ParticleType::Integer, &bytes, len), "integer of {len}");
+            assert!(is_bad_response(ParticleType::Float, &bytes, len), "float of {len}");
+        }
+    }
+
+    /// The declared length frames the reply: whatever the value took, the
+    /// cursor ends that many bytes on, so the next operation is read where
+    /// it starts.
+    #[test]
+    fn a_particle_ends_where_its_length_says() {
+        let all = [
+            ParticleType::Null,
+            ParticleType::Integer,
+            ParticleType::Float,
+            ParticleType::String,
+            ParticleType::Blob,
+            ParticleType::Bool,
+            ParticleType::List,
+            ParticleType::Map,
+            ParticleType::Hll,
+            ParticleType::GeoJson,
+        ];
+        for ptype in all {
+            for len in 0..12 {
+                // A list of one small number, as a list and as anything else.
+                let mut bytes = vec![0u8; 16];
+                bytes[0] = 0x91;
+                let mut b = buf(&bytes);
+                if bytes_to_particle(ptype as u8, &mut b, len).is_ok() {
+                    assert_eq!(b.data_offset, len, "{ptype:?} of {len}");
+                }
+            }
+        }
+        // A number longer than its width: the rest is skipped, not read as
+        // the next operation.
+        let mut b = buf(&[0, 0, 0, 0, 0, 0, 0, 7, 0xff, 0xff]);
+        assert_eq!(bytes_to_particle(ParticleType::Integer as u8, &mut b, 10).unwrap(), crate::Value::Int(7));
+        assert_eq!(b.data_offset, 10);
+        // A list whose elements run past its particle.
+        assert!(is_bad_response(ParticleType::List, &[0x92, 0x01, 0x02, 0x03], 2));
+        // An empty list or map particle has no marker.
+        let mut b = buf(&[0x91, 0x01]);
+        assert_eq!(bytes_to_particle(ParticleType::List as u8, &mut b, 0).unwrap(), crate::Value::List(vec![]));
+        assert_eq!(b.data_offset, 0);
+    }
+
+    #[test]
+    fn a_geojson_particle_shorter_than_its_header_is_an_error() {
+        for len in 0..3 {
+            let bytes = vec![0u8; len];
+            assert!(is_bad_response(ParticleType::GeoJson, &bytes, len), "geojson of {len}");
+        }
+        // The header declares more cells than the particle has room for.
+        assert!(is_bad_response(ParticleType::GeoJson, &[0, 0x7f, 0xff, b'{', b'}'], 5));
+    }
+}
+

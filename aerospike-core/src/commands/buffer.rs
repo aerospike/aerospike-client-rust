@@ -257,6 +257,13 @@ const fn lease_plan(size: usize, capacity: usize, threshold: usize) -> LeasePlan
     }
 }
 
+/// The `N` bytes of `data` that start at `at`, when they are all there.
+/// Every fixed-width read of a reply goes through here.
+fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    let end = at.checked_add(N)?;
+    data.get(at..end)?.try_into().ok()
+}
+
 // Holds data buffer for the command
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
@@ -2391,12 +2398,16 @@ impl Buffer {
         self.data_offset
     }
 
-    pub(crate) const fn skip_bytes(&mut self, count: usize) {
-        self.data_offset += count;
+    /// Moves the cursor past `count` bytes of the buffer.
+    pub(crate) fn skip_bytes(&mut self, count: usize) -> Result<()> {
+        self.skip(count)
     }
 
-    pub(crate) const fn skip(&mut self, count: usize) {
+    /// Moves the cursor past `count` bytes of the buffer.
+    pub(crate) fn skip(&mut self, count: usize) -> Result<()> {
+        self.ensure(count)?;
         self.data_offset += count;
+        Ok(())
     }
 
     /// Bytes between the read cursor and the end of the buffer.
@@ -2418,189 +2429,123 @@ impl Buffer {
         }
     }
 
-    pub(crate) fn peek(&self) -> u8 {
-        self.data_buffer[self.data_offset]
-    }
+    // Every read below is checked: bytes that are not in the buffer are a
+    // `BadResponse`, whatever the caller checked before. A reply is the
+    // server's word, and one length that nobody checked must not be a
+    // panic. `pos` reads at a place of the caller's choosing and leaves the
+    // cursor; `None` reads at the cursor and moves it.
 
-    pub(crate) fn peek_n(&self, n: usize) -> u8 {
-        self.data_buffer[self.data_offset + n]
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u8(&mut self, pos: Option<usize>) -> u8 {
-        if let Some(pos) = pos {
-            self.data_buffer[pos]
-        } else {
-            let res = self.data_buffer[self.data_offset];
-            self.data_offset += 1;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_i8(&mut self, pos: Option<usize>) -> i8 {
-        if let Some(pos) = pos {
-            self.data_buffer[pos] as i8
-        } else {
-            let res = self.data_buffer[self.data_offset] as i8;
-            self.data_offset += 1;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u16(&mut self, pos: Option<usize>) -> u16 {
-        let len = 2;
-        if let Some(pos) = pos {
-            NetworkEndian::read_u16(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u16(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
-    }
-
-    pub(crate) fn read_i16(&mut self, pos: Option<usize>) -> i16 {
-        let val = self.read_u16(pos);
-        val as i16
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u32(&mut self, pos: Option<usize>) -> u32 {
-        let len = 4;
-        if let Some(pos) = pos {
-            NetworkEndian::read_u32(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u32(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
-    }
-
-    pub(crate) fn read_i32(&mut self, pos: Option<usize>) -> i32 {
-        let val = self.read_u32(pos);
-        val as i32
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u32_little_endian(&mut self, pos: Option<usize>) -> u32 {
-        let len = 4;
-        if let Some(pos) = pos {
-            LittleEndian::read_u32(&self.data_buffer[pos..pos + len])
-        } else {
-            let res =
-                LittleEndian::read_u32(&self.data_buffer[self.data_offset..self.data_offset + len]);
-            self.data_offset += len;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u64(&mut self, pos: Option<usize>) -> u64 {
-        let len = 8;
-        if let Some(pos) = pos {
-            NetworkEndian::read_u64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u64(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u64_value(&mut self, pos: Option<usize>) -> Value {
-        let len = 8;
-        let val = if let Some(pos) = pos {
-            NetworkEndian::read_u64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u64(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
+    /// The `N` bytes at `pos`, or at the cursor, which then moves past them.
+    fn take<const N: usize>(&mut self, pos: Option<usize>) -> Result<[u8; N]> {
+        let at = pos.unwrap_or(self.data_offset);
+        let Some(bytes) = bytes_at::<N>(&self.data_buffer, at) else {
+            return Err(Error::bad_response(format!(
+                "response truncated: {N} bytes needed at {at}, the reply has {}",
+                self.data_buffer.len()
+            )));
         };
-
-        Value::Int(val as i64)
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_le_u64(&mut self, pos: Option<usize>) -> u64 {
-        let len = 8;
-        if let Some(pos) = pos {
-            LittleEndian::read_u64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res =
-                LittleEndian::read_u64(&self.data_buffer[self.data_offset..self.data_offset + len]);
-            self.data_offset += len;
-            res
+        if pos.is_none() {
+            self.data_offset = at + N;
         }
+        Ok(bytes)
     }
 
-    pub(crate) fn read_i64(&mut self, pos: Option<usize>) -> i64 {
-        let val = self.read_u64(pos);
-        val as i64
+    /// The byte `n` places past the cursor, which stays.
+    pub(crate) fn peek_n(&self, n: usize) -> Result<u8> {
+        self.data_offset
+            .checked_add(n)
+            .and_then(|at| self.data_buffer.get(at).copied())
+            .ok_or_else(|| {
+                Error::bad_response(format!(
+                    "response truncated: a byte needed {n} past {}, the reply has {}",
+                    self.data_offset,
+                    self.data_buffer.len()
+                ))
+            })
     }
 
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_f32(&mut self, pos: Option<usize>) -> f32 {
-        let len = 4;
-        if let Some(pos) = pos {
-            NetworkEndian::read_f32(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_f32(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
+    /// The byte at the cursor, which stays.
+    pub(crate) fn peek(&self) -> Result<u8> {
+        self.peek_n(0)
     }
 
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_f64(&mut self, pos: Option<usize>) -> f64 {
-        let len = 8;
-        if let Some(pos) = pos {
-            NetworkEndian::read_f64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_f64(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
+    pub(crate) fn read_u8(&mut self, pos: Option<usize>) -> Result<u8> {
+        self.take::<1>(pos).map(|bytes| bytes[0])
+    }
+
+    pub(crate) fn read_i8(&mut self, pos: Option<usize>) -> Result<i8> {
+        self.take(pos).map(i8::from_be_bytes)
+    }
+
+    pub(crate) fn read_u16(&mut self, pos: Option<usize>) -> Result<u16> {
+        self.take(pos).map(u16::from_be_bytes)
+    }
+
+    pub(crate) fn read_i16(&mut self, pos: Option<usize>) -> Result<i16> {
+        self.take(pos).map(i16::from_be_bytes)
+    }
+
+    pub(crate) fn read_u32(&mut self, pos: Option<usize>) -> Result<u32> {
+        self.take(pos).map(u32::from_be_bytes)
+    }
+
+    pub(crate) fn read_i32(&mut self, pos: Option<usize>) -> Result<i32> {
+        self.take(pos).map(i32::from_be_bytes)
+    }
+
+    pub(crate) fn read_u32_little_endian(&mut self, pos: Option<usize>) -> Result<u32> {
+        self.take(pos).map(u32::from_le_bytes)
+    }
+
+    pub(crate) fn read_u64(&mut self, pos: Option<usize>) -> Result<u64> {
+        self.take(pos).map(u64::from_be_bytes)
+    }
+
+    /// An unsigned 64-bit number as the integer value of the same bits.
+    pub(crate) fn read_u64_value(&mut self, pos: Option<usize>) -> Result<Value> {
+        self.read_i64(pos).map(Value::Int)
+    }
+
+    pub(crate) fn read_le_u64(&mut self, pos: Option<usize>) -> Result<u64> {
+        self.take(pos).map(u64::from_le_bytes)
+    }
+
+    pub(crate) fn read_i64(&mut self, pos: Option<usize>) -> Result<i64> {
+        self.take(pos).map(i64::from_be_bytes)
+    }
+
+    pub(crate) fn read_f32(&mut self, pos: Option<usize>) -> Result<f32> {
+        self.take(pos).map(f32::from_be_bytes)
+    }
+
+    pub(crate) fn read_f64(&mut self, pos: Option<usize>) -> Result<f64> {
+        self.take(pos).map(f64::from_be_bytes)
     }
 
     pub(crate) fn read_str(&mut self, len: usize) -> Result<String> {
-        self.ensure(len)?;
-        let s = str::from_utf8(&self.data_buffer[self.data_offset..self.data_offset + len])?;
+        let s = str::from_utf8(self.read_slice(len)?)?.to_owned();
         self.data_offset += len;
-        Ok(s.to_owned())
+        Ok(s)
     }
 
-    pub(crate) fn read_slice(&self, count: usize) -> &[u8] {
-        &self.data_buffer[self.data_offset..self.data_offset + count]
+    /// The `count` bytes at the cursor, which stays.
+    pub(crate) fn read_slice(&self, count: usize) -> Result<&[u8]> {
+        self.ensure(count)?;
+        Ok(&self.data_buffer[self.data_offset..self.data_offset + count])
     }
 
     pub(crate) fn read_blob(&mut self, len: usize) -> Result<Vec<u8>> {
-        self.ensure(len)?;
-        let val = self.data_buffer[self.data_offset..self.data_offset + len].to_vec();
+        let val = self.read_slice(len)?.to_vec();
         self.data_offset += len;
         Ok(val)
     }
 
-    pub(crate) fn read_bool(&mut self, len: usize) -> bool {
-        if len == 0 {
-            false
-        } else {
-            let val = self.data_buffer[self.data_offset];
-            self.data_offset += len;
-            val != 0
-        }
+    /// A boolean of `len` bytes: false when it has none, else its first
+    /// byte.
+    pub(crate) fn read_bool(&mut self, len: usize) -> Result<bool> {
+        let val = self.read_slice(len)?.first().is_some_and(|byte| *byte != 0);
+        self.data_offset += len;
+        Ok(val)
     }
 
     pub(crate) fn write_u8(&mut self, val: u8) -> usize {
@@ -2782,9 +2727,10 @@ impl Buffer {
             if self.remaining() < 5 {
                 break;
             }
-            let field_len = self.read_u32(None) as usize;
-            let field_type = self.read_u8(None);
-            let Some(data_size) = field_len.checked_sub(1) else {
+            let (Ok(field_len), Ok(field_type)) = (self.read_u32(None), self.read_u8(None)) else {
+                break;
+            };
+            let Some(data_size) = (field_len as usize).checked_sub(1) else {
                 break;
             };
             if self.remaining() < data_size {
@@ -3083,6 +3029,52 @@ impl Buffer {
 mod proofs {
     use super::*;
     use crate::net::buffer_pool::TieredBufferPool;
+
+    /// A read of `N` bytes at any place of any reply of up to eight bytes:
+    /// it gives the bytes that are there exactly when all of them are, and
+    /// nothing otherwise. No place and no width makes it panic or overflow.
+    fn a_read_gives_the_bytes_that_are_there<const N: usize>() {
+        let reply: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= reply.len());
+        let at: usize = kani::any();
+        let read = bytes_at::<N>(&reply[..len], at);
+        match read {
+            Some(bytes) => {
+                assert!(at <= len && N <= len - at);
+                let mut i = 0;
+                while i < N {
+                    assert_eq!(bytes[i], reply[at + i]);
+                    i += 1;
+                }
+            }
+            None => assert!(at > len || N > len - at),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_one_byte_gives_the_byte_that_is_there() {
+        a_read_gives_the_bytes_that_are_there::<1>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_two_bytes_gives_the_bytes_that_are_there() {
+        a_read_gives_the_bytes_that_are_there::<2>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_four_bytes_gives_the_bytes_that_are_there() {
+        a_read_gives_the_bytes_that_are_there::<4>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_eight_bytes_gives_the_bytes_that_are_there() {
+        a_read_gives_the_bytes_that_are_there::<8>();
+    }
 
     /// The capacity of the buffer a `GiveBack` leaves.
     const fn kept(size: usize) -> usize {

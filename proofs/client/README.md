@@ -88,6 +88,18 @@ dropping it releases the slot, putting a connection on it hands the slot on.
 | Filling to `min_conns_per_node` opens no more than is missing, counting the connections in use and being opened: each open holds a slot first, so the capacity proof bounds it | test `fill_min_conns_does_not_overshoot_when_connections_in_flight` |
 | With threads racing: reservations never pass the capacity; a held slot always has room; opening, taking and closing together lose no slot, release none twice and leave the closed queue empty, and so does a return during the close; the same for a return during the sweep; a `Slot` dropped unused goes back once | `loom_*` in `connection_pool.rs` |
 
+### Wire decoding (`commands/buffer.rs`, `value.rs`, `msgpack/decoder.rs`)
+
+A reply is bytes the server sent. Whatever they are, decoding gives a value or a `BadResponse`
+error: no panic, no read outside the reply. Every fixed-width read goes through one function
+(`bytes_at`), so the readers cannot index past the reply whatever the caller checked before.
+
+| Property | Harness or test |
+| --- | --- |
+| A read of 1, 2, 4 or 8 bytes at any place of any reply gives the bytes that are there exactly when all of them are, and nothing otherwise; no place overflows | `a_read_of_*_gives_the_byte*_that_*_there` |
+| A number shorter than its width and a GeoJSON value shorter than its header are errors | tests `a_number_shorter_than_its_width_is_an_error`, `a_geojson_particle_shorter_than_its_header_is_an_error` |
+| A value ends where the reply says it does: the cursor is moved by the declared length whatever the value took, and a value that took more is refused | test `a_particle_ends_where_its_length_says` |
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of

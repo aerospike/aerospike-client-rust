@@ -157,7 +157,7 @@ impl StreamCommand {
         conn: &mut BufferedConn<'_>,
         _size: usize,
     ) -> Result<(Option<Record>, Option<u64>, u64, bool)> {
-        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5)));
+        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5))?);
         if result_code != ResultCode::Ok {
             match result_code {
                 ResultCode::KeyNotFoundError | ResultCode::FilteredOut => {
@@ -169,12 +169,12 @@ impl StreamCommand {
                     // same record-shaped message, so walk the field section
                     // before giving up on the stream. The caller drains what
                     // follows.
-                    conn.buffer().skip(6);
-                    let _ = conn.buffer().read_u32(None); // generation
-                    let _ = conn.buffer().read_u32(None); // expiration
-                    conn.buffer().skip(4);
-                    let field_count = conn.buffer().read_u16(None) as usize;
-                    let _ = conn.buffer().read_u16(None); // op count
+                    conn.buffer().skip(6)?;
+                    let _ = conn.buffer().read_u32(None)?; // generation
+                    let _ = conn.buffer().read_u32(None)?; // expiration
+                    conn.buffer().skip(4)?;
+                    let field_count = conn.buffer().read_u16(None)? as usize;
+                    let _ = conn.buffer().read_u16(None)?; // op count
                     // A malformed field section must not mask the server's result
                     // code; the caller drains the message by size either way.
                     let error_detail = Self::parse_key_and_version(conn, field_count)
@@ -191,17 +191,17 @@ impl StreamCommand {
         }
 
         // if cmd is the end marker of the response, do not proceed further
-        let info3 = conn.buffer().read_u8(Some(3));
+        let info3 = conn.buffer().read_u8(Some(3))?;
         if info3 & buffer::INFO3_LAST == buffer::INFO3_LAST {
             return Ok((None, None, 0, false));
         }
 
-        conn.buffer().skip(6);
-        let generation = conn.buffer().read_u32(None);
-        let expiration = conn.buffer().read_u32(None);
-        conn.buffer().skip(4);
-        let field_count = conn.buffer().read_u16(None) as usize; // almost certainly 0
-        let op_count = conn.buffer().read_u16(None) as usize;
+        conn.buffer().skip(6)?;
+        let generation = conn.buffer().read_u32(None)?;
+        let expiration = conn.buffer().read_u32(None)?;
+        conn.buffer().skip(4)?;
+        let field_count = conn.buffer().read_u16(None)? as usize; // almost certainly 0
+        let op_count = conn.buffer().read_u16(None)? as usize;
 
         if self.top_k.is_some() {
             let header = RowHeader {
@@ -234,11 +234,11 @@ impl StreamCommand {
 
         for _ in 0..op_count {
             conn.read_buffer(8).await?;
-            let op_size = conn.buffer().read_u32(None) as usize;
-            conn.buffer().skip(1);
-            let particle_type = conn.buffer().read_u8(None);
-            conn.buffer().skip(1);
-            let name_size = conn.buffer().read_u8(None) as usize;
+            let op_size = conn.buffer().read_u32(None)? as usize;
+            conn.buffer().skip(1)?;
+            let particle_type = conn.buffer().read_u8(None)?;
+            conn.buffer().skip(1)?;
+            let name_size = conn.buffer().read_u8(None)? as usize;
             conn.read_buffer(name_size).await?;
             let name: String = conn.buffer().read_str(name_size)?;
 
@@ -289,7 +289,7 @@ impl StreamCommand {
 
             if field_type == FieldType::Key as u8 && data_size > 0 {
                 conn.read_buffer(data_size).await?;
-                let particle_type = conn.buffer().read_u8(None);
+                let particle_type = conn.buffer().read_u8(None)?;
                 user_key = Some(bytes_to_particle(
                     particle_type,
                     conn.buffer(),
@@ -544,14 +544,14 @@ impl StreamCommand {
 
         for _ in 0..field_count {
             conn.read_buffer(4).await?;
-            let field_len = conn.buffer().read_u32(None) as usize;
+            let field_len = conn.buffer().read_u32(None)? as usize;
             conn.read_buffer(field_len).await?;
-            let field_type = conn.buffer().read_u8(None);
+            let field_type = conn.buffer().read_u8(None)?;
             let data_size = field_len - 1;
 
             match field_type {
                 x if x == FieldType::DigestRipe as u8 => {
-                    digest.copy_from_slice(conn.buffer().read_slice(data_size));
+                    digest.copy_from_slice(conn.buffer().read_slice(data_size)?);
                 }
                 x if x == FieldType::Namespace as u8 => {
                     namespace = conn.buffer().read_str(data_size)?;
@@ -560,7 +560,7 @@ impl StreamCommand {
                     set_name = conn.buffer().read_str(data_size)?;
                 }
                 x if x == FieldType::Key as u8 => {
-                    let particle_type = conn.buffer().read_u8(None);
+                    let particle_type = conn.buffer().read_u8(None)?;
                     let particle_bytes_size = data_size - 1;
                     orig_key = Some(bytes_to_particle(
                         particle_type,
@@ -569,10 +569,10 @@ impl StreamCommand {
                     )?);
                 }
                 x if x == FieldType::BValArray as u8 => {
-                    bval = Some(conn.buffer().read_le_u64(None));
+                    bval = Some(conn.buffer().read_le_u64(None)?);
                 }
                 x if x == FieldType::Lut as u8 && data_size == 8 => {
-                    last_update_time = conn.buffer().read_u64(None);
+                    last_update_time = conn.buffer().read_u64(None)?;
                 }
                 x if x == FieldType::RecordVersion as u8 && data_size == 7 => {
                     let buf = conn.buffer();
@@ -580,7 +580,7 @@ impl StreamCommand {
                         &buf.data_buffer,
                         buf.data_offset(),
                     ));
-                    buf.skip(data_size);
+                    buf.skip(data_size)?;
                 }
                 x if x == FieldType::ErrorMessage as u8 && data_size > 0 => {
                     let buf = conn.buffer();
@@ -588,11 +588,11 @@ impl StreamCommand {
                     if let Some(slice) = buf.data_buffer.get(start..start + data_size) {
                         error_detail = crate::server_error::parse_error_detail(slice).map(Box::new);
                     }
-                    conn.buffer().skip(data_size);
+                    conn.buffer().skip(data_size)?;
                 }
                 _ => {
                     // Skip unknown field types
-                    conn.buffer().skip(data_size);
+                    conn.buffer().skip(data_size)?;
                 }
             }
         }
@@ -707,7 +707,7 @@ impl StreamCommand {
             conn.set_limit_header(8)?;
             conn.read_buffer(8).await?;
 
-            let proto = conn.buffer().read_u64(Some(0));
+            let proto = conn.buffer().read_u64(Some(0))?;
             let msg_type = ((proto >> 48) & 0xFF) as u8;
             let size = (proto & 0x0000_FFFF_FFFF_FFFF) as usize;
 
@@ -720,7 +720,7 @@ impl StreamCommand {
 
                 // Read the 8-byte uncompressed size
                 conn.read_buffer(8).await?;
-                let uncompressed_size = conn.buffer().read_u64(Some(0)) as usize;
+                let uncompressed_size = conn.buffer().read_u64(Some(0))? as usize;
                 if uncompressed_size > crate::commands::buffer::MAX_BUFFER_SIZE {
                     return Err(Error::bad_response(format!(
                         "declared uncompressed size {uncompressed_size} exceeds the buffer limit"

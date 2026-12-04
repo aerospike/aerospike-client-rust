@@ -791,15 +791,15 @@ impl BatchOperateCommand {
 
     async fn parse_record(conn: &mut BufferedConn<'_>) -> Result<RowParse> {
         // if cmd is the end marker of the response, do not proceed further
-        let info3 = conn.buffer().read_u8(Some(3));
+        let info3 = conn.buffer().read_u8(Some(3))?;
         let last_record = info3 & commands::buffer::INFO3_LAST == commands::buffer::INFO3_LAST;
 
         // Read at offset 14 (the batch response reuses the transaction-ttl
         // slot for the row index). The success path re-reads an index from the
         // sequential header below; keep them separate so the row-error path
         // reports exactly the index it always has.
-        let row_index = conn.buffer().read_u32(Some(14));
-        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5)));
+        let row_index = conn.buffer().read_u32(Some(14))?;
+        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5))?);
 
         // A row error still has a body, and that body is where the server puts
         // its explanation (subcode/message, as a field). Parsing it is what
@@ -820,12 +820,12 @@ impl BatchOperateCommand {
 
         let found_key = matches!(result_code, ResultCode::Ok | ResultCode::UdfBadResponse);
 
-        conn.buffer().skip(6);
-        let generation = conn.buffer().read_u32(None);
-        let expiration = conn.buffer().read_u32(None);
-        let batch_index = conn.buffer().read_u32(None);
-        let field_count = conn.buffer().read_u16(None) as usize; // almost certainly 0
-        let op_count = conn.buffer().read_u16(None) as usize;
+        conn.buffer().skip(6)?;
+        let generation = conn.buffer().read_u32(None)?;
+        let expiration = conn.buffer().read_u32(None)?;
+        let batch_index = conn.buffer().read_u32(None)?;
+        let field_count = conn.buffer().read_u16(None)? as usize; // almost certainly 0
+        let op_count = conn.buffer().read_u16(None)? as usize;
 
         let (key, _, version, error_detail) =
             StreamCommand::parse_key_and_version(conn, field_count).await?;
@@ -835,11 +835,11 @@ impl BatchOperateCommand {
             // the stream expects it to.
             for _ in 0..op_count {
                 conn.read_buffer(8).await?;
-                let op_size = conn.buffer().read_u32(None) as usize;
-                conn.buffer().skip(4);
+                let op_size = conn.buffer().read_u32(None)? as usize;
+                conn.buffer().skip(4)?;
                 let remaining = op_size.saturating_sub(4);
                 conn.read_buffer(remaining).await?;
-                conn.buffer().skip(remaining);
+                conn.buffer().skip(remaining)?;
             }
             return Ok(RowParse::Error {
                 index: row_index,
@@ -855,11 +855,11 @@ impl BatchOperateCommand {
 
             for _ in 0..op_count {
                 conn.read_buffer(8).await?;
-                let op_size = conn.buffer().read_u32(None) as usize;
-                conn.buffer().skip(1);
-                let particle_type = conn.buffer().read_u8(None);
-                conn.buffer().skip(1);
-                let name_size = conn.buffer().read_u8(None) as usize;
+                let op_size = conn.buffer().read_u32(None)? as usize;
+                conn.buffer().skip(1)?;
+                let particle_type = conn.buffer().read_u8(None)?;
+                conn.buffer().skip(1)?;
+                let name_size = conn.buffer().read_u8(None)? as usize;
                 conn.read_buffer(name_size).await?;
                 let name = conn.buffer().read_str(name_size)?;
                 let particle_bytes_size = op_size
@@ -934,7 +934,7 @@ impl BatchOperateCommand {
             conn.set_limit_header(8)?;
             conn.read_buffer(8).await?;
 
-            let proto = conn.buffer().read_u64(Some(0));
+            let proto = conn.buffer().read_u64(Some(0))?;
             let msg_type = ((proto >> 48) & 0xFF) as u8;
             let size = (proto & 0x0000_FFFF_FFFF_FFFF) as usize;
 
@@ -946,7 +946,7 @@ impl BatchOperateCommand {
 
                 // Read the 8-byte uncompressed size
                 conn.read_buffer(8).await?;
-                let uncompressed_size = conn.buffer().read_u64(Some(0)) as usize;
+                let uncompressed_size = conn.buffer().read_u64(Some(0))? as usize;
                 if uncompressed_size > crate::commands::buffer::MAX_BUFFER_SIZE {
                     return Err(Error::bad_response(format!(
                         "declared uncompressed size {uncompressed_size} exceeds the buffer limit"

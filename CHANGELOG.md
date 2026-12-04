@@ -232,6 +232,11 @@
     joined from the seeds after construction: a seed of a `seed_only_cluster` that came up late,
     and the nodes of a cluster that had lost every node and was seeded again. It is now called for
     every tend that changes the node list, once per tend.
+  * [CLIENT-6119] A reply that declared a value shorter than its type takes made the client
+    panic with an out-of-bounds read: an integer or a float of fewer than 8 bytes, a GeoJSON value
+    shorter than its header. Every read of a reply is now checked, and a reply that is cut short
+    or declares a wrong length fails its command with `BadResponse`. A value is also held to the
+    length the reply declares for it, so one bad length no longer shifts the values after it.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

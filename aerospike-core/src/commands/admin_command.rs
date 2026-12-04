@@ -122,7 +122,7 @@ impl AdminCommand {
             return Err(err);
         }
 
-        let result_code = conn.buffer.read_u8(Some(RESULT_CODE));
+        let result_code = conn.buffer.read_u8(Some(RESULT_CODE))?;
         let result_code = ResultCode::from(result_code);
         if result_code != ResultCode::Ok {
             return Err(Error::server_error(result_code, conn.addr.clone(), None));
@@ -164,7 +164,7 @@ impl AdminCommand {
         while status == 0 {
             conn.read_buffer(8).await?;
 
-            let sz = conn.buffer.read_u64(None);
+            let sz = conn.buffer.read_u64(None)?;
             let receive_size = sz & 0xFFFF_FFFF_FFFF;
             if receive_size > 0 {
                 conn.read_buffer(receive_size as usize).await?;
@@ -184,8 +184,8 @@ impl AdminCommand {
         let mut users = vec![];
 
         while (conn.buffer.data_offset as u64) < receive_size {
-            conn.buffer.skip(1);
-            let result_code = conn.buffer.read_u8(None);
+            conn.buffer.skip(1)?;
+            let result_code = conn.buffer.read_u8(None)?;
             if result_code != 0 {
                 if result_code == QUERY_END as u8 {
                     return Ok((-1, users));
@@ -203,18 +203,18 @@ impl AdminCommand {
             let mut write_info = vec![];
             let mut conns_in_use = 0;
 
-            conn.buffer.skip(1);
-            let field_count = conn.buffer.read_u8(None);
-            conn.buffer.skip(HEADER_REMAINING - 4);
+            conn.buffer.skip(1)?;
+            let field_count = conn.buffer.read_u8(None)?;
+            conn.buffer.skip(HEADER_REMAINING - 4)?;
             for _ in 0..field_count {
-                let len = conn.buffer.read_u32(None) as usize - 1;
-                let id = conn.buffer.read_u8(None);
+                let len = conn.buffer.read_u32(None)? as usize - 1;
+                let id = conn.buffer.read_u8(None)?;
                 match id {
                     USER => user_name = conn.buffer.read_str(len)?,
                     ROLES => roles = AdminCommand::parse_roles(conn)?,
-                    READ_INFO => read_info = AdminCommand::parse_info(conn),
-                    WRITE_INFO => write_info = AdminCommand::parse_info(conn),
-                    CONNECTIONS => conns_in_use = conn.buffer.read_u32(None),
+                    READ_INFO => read_info = AdminCommand::parse_info(conn)?,
+                    WRITE_INFO => write_info = AdminCommand::parse_info(conn)?,
+                    CONNECTIONS => conns_in_use = conn.buffer.read_u32(None)?,
                     _ => conn.buffer.data_offset += len,
                 }
             }
@@ -269,7 +269,7 @@ impl AdminCommand {
         while status == 0 {
             conn.read_buffer(8).await?;
 
-            let sz = conn.buffer.read_u64(None);
+            let sz = conn.buffer.read_u64(None)?;
             let receive_size = sz & 0xFFFF_FFFF_FFFF;
             if receive_size > 0 {
                 conn.read_buffer(receive_size as usize).await?;
@@ -287,8 +287,8 @@ impl AdminCommand {
         let mut roles = vec![];
 
         while (conn.buffer.data_offset as u64) < receive_size {
-            conn.buffer.skip(1);
-            let result_code = conn.buffer.read_u8(None);
+            conn.buffer.skip(1)?;
+            let result_code = conn.buffer.read_u8(None)?;
 
             if result_code != 0 {
                 if result_code == QUERY_END as u8 {
@@ -307,18 +307,18 @@ impl AdminCommand {
             let mut read_quota = 0;
             let mut write_quota = 0;
 
-            conn.buffer.skip(1);
-            let field_count = conn.buffer.read_u8(None);
-            conn.buffer.skip(HEADER_REMAINING - 4);
+            conn.buffer.skip(1)?;
+            let field_count = conn.buffer.read_u8(None)?;
+            conn.buffer.skip(HEADER_REMAINING - 4)?;
             for _ in 0..field_count {
-                let len = conn.buffer.read_u32(None) as usize - 1;
-                let id = conn.buffer.read_u8(None);
+                let len = conn.buffer.read_u32(None)? as usize - 1;
+                let id = conn.buffer.read_u8(None)?;
                 match id {
                     ROLE => name = conn.buffer.read_str(len)?,
                     PRIVILEGES => privileges = AdminCommand::parse_privileges(conn, len)?,
                     WHITELIST => allowlist = AdminCommand::parse_allowlist(conn, len)?,
-                    READ_QUOTA => read_quota = conn.buffer.read_u32(None),
-                    WRITE_QUOTA => write_quota = conn.buffer.read_u32(None),
+                    READ_QUOTA => read_quota = conn.buffer.read_u32(None)?,
+                    WRITE_QUOTA => write_quota = conn.buffer.read_u32(None)?,
                     _ => conn.buffer.data_offset += len,
                 }
             }
@@ -344,9 +344,9 @@ impl AdminCommand {
     pub(crate) fn parse_roles(conn: &mut Connection) -> Result<Vec<String>> {
         let mut roles = vec![];
 
-        let size = conn.buffer.read_u8(None);
+        let size = conn.buffer.read_u8(None)?;
         for _ in 0..size {
-            let len = conn.buffer.read_u8(None) as usize;
+            let len = conn.buffer.read_u8(None)? as usize;
             let role = conn.buffer.read_str(len)?;
             roles.push(role);
         }
@@ -397,7 +397,7 @@ impl AdminCommand {
         if conn.buffer.data_offset >= end {
             return Err(Error::bad_response("privileges field truncated"));
         }
-        Ok(conn.buffer.read_u8(None))
+        conn.buffer.read_u8(None)
     }
 
     /// The next `len` bytes of a field that ends at `end`, as a string.
@@ -427,16 +427,16 @@ impl AdminCommand {
             .collect())
     }
 
-    pub(crate) fn parse_info(conn: &mut Connection) -> Vec<u32> {
-        let size = conn.buffer.read_u8(None) as usize;
+    pub(crate) fn parse_info(conn: &mut Connection) -> Result<Vec<u32>> {
+        let size = conn.buffer.read_u8(None)? as usize;
         let mut list = Vec::with_capacity(size);
 
         for _ in 0..size {
-            let val = conn.buffer.read_u32(None);
+            let val = conn.buffer.read_u32(None)?;
             list.push(val);
         }
 
-        list
+        Ok(list)
     }
 
     /// Run a `LOGIN` round-trip and, on success, return the server-issued
@@ -481,13 +481,13 @@ impl AdminCommand {
 
         conn.flush().await?;
         conn.read_buffer(HEADER_SIZE).await?;
-        let result_code = conn.buffer.read_u8(Some(RESULT_CODE));
-        let field_count = conn.buffer.read_u8(Some(FIELD_COUNT_OFFSET)) as usize;
+        let result_code = conn.buffer.read_u8(Some(RESULT_CODE))?;
+        let field_count = conn.buffer.read_u8(Some(FIELD_COUNT_OFFSET))? as usize;
         let result_code = ResultCode::from(result_code);
         if result_code == ResultCode::SecurityNotEnabled {
             // Drain any trailing body the server still queued, then bail —
             // there's no token to extract on a security-disabled cluster.
-            let sz = conn.buffer.read_u64(Some(0));
+            let sz = conn.buffer.read_u64(Some(0))?;
             let receive_size = (sz & 0xFFFF_FFFF_FFFF) as i64 - HEADER_REMAINING as i64;
             if receive_size > 0 {
                 conn.read_buffer(receive_size as usize).await?;
@@ -499,7 +499,7 @@ impl AdminCommand {
         }
 
         // Parse the body: each field is `len(u32) | id(u8) | bytes(len-1)`.
-        let sz = conn.buffer.read_u64(Some(0));
+        let sz = conn.buffer.read_u64(Some(0))?;
         let receive_size = (sz & 0xFFFF_FFFF_FFFF) as i64 - HEADER_REMAINING as i64;
         if receive_size <= 0 || field_count == 0 {
             return Err(Error::server_error(
@@ -514,11 +514,11 @@ impl AdminCommand {
         let mut session_token: Option<Vec<u8>> = None;
         let mut session_expiration: Option<aerospike_rt::time::Instant> = None;
         for _ in 0..field_count {
-            let raw_len = conn.buffer.read_u32(None) as usize;
+            let raw_len = conn.buffer.read_u32(None)? as usize;
             if raw_len == 0 {
                 break;
             }
-            let id = conn.buffer.read_u8(None);
+            let id = conn.buffer.read_u8(None)?;
             let len = raw_len - 1;
             match id {
                 SESSION_TOKEN => {
@@ -528,7 +528,7 @@ impl AdminCommand {
                     // 4-byte big-endian unsigned seconds. Subtract 60s so
                     // the client-side TTL expires just before the server
                     // does — same fudge factor as Java.
-                    let seconds_raw = i64::from(conn.buffer.read_u32(None));
+                    let seconds_raw = i64::from(conn.buffer.read_u32(None)?);
                     let seconds = seconds_raw - 60;
                     if seconds > 0 {
                         session_expiration = Some(
@@ -599,7 +599,7 @@ impl AdminCommand {
 
         conn.flush().await?;
         conn.read_buffer(HEADER_SIZE).await?;
-        let result_code = conn.buffer.read_u8(Some(RESULT_CODE));
+        let result_code = conn.buffer.read_u8(Some(RESULT_CODE))?;
         let result_code = ResultCode::from(result_code);
         Ok(result_code == ResultCode::Ok || result_code == ResultCode::SecurityNotEnabled)
     }

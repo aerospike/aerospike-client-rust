@@ -104,11 +104,11 @@ impl<'a> ReadCommand<'a> {
 
         for _ in 0..op_count {
             conn.buffer.ensure(8)?;
-            let op_size = conn.buffer.read_u32(None) as usize;
-            conn.buffer.skip(1);
-            let particle_type = conn.buffer.read_u8(None);
-            conn.buffer.skip(1);
-            let name_size = conn.buffer.read_u8(None) as usize;
+            let op_size = conn.buffer.read_u32(None)? as usize;
+            conn.buffer.skip(1)?;
+            let particle_type = conn.buffer.read_u8(None)?;
+            conn.buffer.skip(1)?;
+            let name_size = conn.buffer.read_u8(None)? as usize;
             let name: String = conn.buffer.read_str(name_size)?;
 
             let particle_bytes_size = op_size
@@ -212,13 +212,13 @@ impl Command for ReadCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let sz = conn.buffer.read_u64(Some(0));
-        let header_length = conn.buffer.read_u8(Some(8));
-        let result_code = conn.buffer.read_u8(Some(13));
-        let generation = conn.buffer.read_u32(Some(14));
-        let expiration = conn.buffer.read_u32(Some(18));
-        let field_count = conn.buffer.read_u16(Some(26)) as usize; // almost certainly 0
-        let op_count = conn.buffer.read_u16(Some(28)) as usize;
+        let sz = conn.buffer.read_u64(Some(0))?;
+        let header_length = conn.buffer.read_u8(Some(8))?;
+        let result_code = conn.buffer.read_u8(Some(13))?;
+        let generation = conn.buffer.read_u32(Some(14))?;
+        let expiration = conn.buffer.read_u32(Some(18))?;
+        let field_count = conn.buffer.read_u16(Some(26))? as usize; // almost certainly 0
+        let op_count = conn.buffer.read_u16(Some(28))? as usize;
         let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - u64::from(header_length)) as usize;
 
         // Read remaining message bytes

@@ -99,7 +99,7 @@ impl Command for TxnAddKeysCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13)));
+        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
 
         if result_code != ResultCode::Ok {
             let detail = SingleCommand::read_error_detail(conn).await?;
@@ -107,12 +107,12 @@ impl Command for TxnAddKeysCommand<'_> {
         }
 
         // Parse the deadline from the response fields.
-        let sz = conn.buffer.read_i64(None);
-        let header_length = i64::from(conn.buffer.read_u8(None));
+        let sz = conn.buffer.read_i64(None)?;
+        let header_length = i64::from(conn.buffer.read_u8(None)?);
         let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - header_length) as usize;
 
         conn.buffer.reset_offset();
-        let field_count = conn.buffer.read_u16(Some(26)) as usize;
+        let field_count = conn.buffer.read_u16(Some(26))? as usize;
 
         if receive_size > 0 {
             conn.buffer.resize_buffer(receive_size)?;
@@ -121,14 +121,14 @@ impl Command for TxnAddKeysCommand<'_> {
 
             // Parse MRT_DEADLINE from fields.
             for _ in 0..field_count {
-                let field_len = conn.buffer.read_i32(None) as usize;
-                let field_type = conn.buffer.read_u8(None);
+                let field_len = conn.buffer.read_i32(None)? as usize;
+                let field_type = conn.buffer.read_u8(None)?;
                 let data_size = field_len - 1;
 
                 if field_type == crate::commands::field_type::FieldType::MrtDeadline as u8
                     && data_size == 4
                 {
-                    let deadline = conn.buffer.read_u32_little_endian(None) as i32;
+                    let deadline = conn.buffer.read_u32_little_endian(None)? as i32;
                     self.txn.set_deadline(deadline);
                 } else {
                     conn.buffer.data_offset += data_size;
