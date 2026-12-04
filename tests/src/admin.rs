@@ -224,3 +224,61 @@ async fn a_role_larger_than_the_first_admin_buffer_is_created() {
 
     client.drop_role(&admin_policy, ROLE).await.unwrap();
 }
+
+/// The admin protocol counts the roles and the privileges of a command,
+/// and measures a role name, in one byte each. What does not fit is refused
+/// by the client, nothing is sent, and the next command runs as usual.
+#[aerospike_macro::test]
+async fn admin_counts_and_lengths_past_a_byte_are_refused() {
+    if !common::security_enabled().await {
+        return;
+    }
+
+    const USER: &str = "test-many-roles";
+    const ROLE: &str = "test-many-privileges";
+
+    let namespace: &str = common::namespace();
+    let admin_policy = AdminPolicy::default();
+    let client = common::client().await;
+    let invalid = |err: aerospike::Error| {
+        assert!(matches!(err.kind(), aerospike::ErrorKind::InvalidArgument), "{err}");
+    };
+
+    let roles = vec!["read"; 256];
+    invalid(
+        client
+            .create_user(&admin_policy, USER, "a-pass-1234", &roles)
+            .await
+            .unwrap_err(),
+    );
+
+    let long = "r".repeat(256);
+    invalid(
+        client
+            .create_user(&admin_policy, USER, "a-pass-1234", &[long.as_str()])
+            .await
+            .unwrap_err(),
+    );
+
+    let privileges: Vec<Privilege> = (0..256)
+        .map(|i| {
+            Privilege::new(
+                PrivilegeCode::Read,
+                Some(namespace.into()),
+                Some(format!("set{i}")),
+            )
+        })
+        .collect();
+    invalid(
+        client
+            .create_role(&admin_policy, ROLE, &privileges, &[], 0, 0)
+            .await
+            .unwrap_err(),
+    );
+
+    // Nothing was sent: neither exists, and the connections still serve.
+    let users = client.query_users(&admin_policy, None).await.unwrap();
+    assert!(users.iter().all(|u| u.user != USER));
+    let roles = client.query_roles(&admin_policy, None).await.unwrap();
+    assert!(roles.iter().all(|r| r.name != ROLE));
+}

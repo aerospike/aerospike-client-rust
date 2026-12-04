@@ -974,6 +974,13 @@ impl AdminCommand {
         Ok(())
     }
 
+    /// A count or a length that the admin protocol carries in one byte.
+    fn byte_of(count: usize, what: &str) -> Result<u8> {
+        u8::try_from(count).map_err(|_| {
+            Error::invalid_argument(format!("{what}: {count} (at most {})", u8::MAX))
+        })
+    }
+
     fn write_field_str(conn: &mut Connection, id: u8, s: &str) -> Result<()> {
         AdminCommand::write_field_header(conn, id, s.len())?;
         conn.buffer.write_str(s);
@@ -993,13 +1000,15 @@ impl AdminCommand {
     }
 
     fn write_roles(conn: &mut Connection, roles: &[&str]) -> Result<()> {
+        let count = AdminCommand::byte_of(roles.len(), "too many roles")?;
         let mut size = 1;
         for role in roles {
+            AdminCommand::byte_of(role.len(), "a role name is too long")?;
             size += role.len() + 1; // size + len
         }
 
         AdminCommand::write_field_header(conn, ROLES, size)?;
-        conn.buffer.write_u8(roles.len() as u8);
+        conn.buffer.write_u8(count);
         for role in roles {
             conn.buffer.write_u8(role.len() as u8);
             conn.buffer.write_str(role);
@@ -1008,6 +1017,7 @@ impl AdminCommand {
     }
 
     fn write_privileges(conn: &mut Connection, privileges: &[Privilege]) -> Result<()> {
+        let count = AdminCommand::byte_of(privileges.len(), "too many privileges")?;
         let mut size = 1; // privileges.len()
         for prev in privileges {
             let code = &prev.code;
@@ -1025,10 +1035,12 @@ impl AdminCommand {
                 // Always include both fields (even if empty) - server expects them
                 size += 1; // namespace length byte (always present)
                 if let Some(ref namespace) = prev.namespace {
+                    AdminCommand::byte_of(namespace.len(), "a privilege's namespace is too long")?;
                     size += namespace.len();
                 }
                 size += 1; // set_name length byte (always present)
                 if let Some(ref set_name) = prev.set_name {
+                    AdminCommand::byte_of(set_name.len(), "a privilege's set name is too long")?;
                     size += set_name.len();
                 }
             } else if prev.namespace.as_ref().map_or(0, std::string::String::len)
@@ -1042,7 +1054,7 @@ impl AdminCommand {
         }
 
         AdminCommand::write_field_header(conn, PRIVILEGES, size)?;
-        conn.buffer.write_u8(privileges.len() as u8);
+        conn.buffer.write_u8(count);
 
         for prev in privileges {
             let code = &prev.code;
@@ -1435,5 +1447,57 @@ mod tests {
 
         let fields = written(&conn);
         assert_eq!(fields[2], (super::CLEAR_PASSWORD, password.into_bytes()));
+    }
+
+    /// The admin protocol counts roles and privileges, and measures a role
+    /// name, a namespace and a set name, in one byte each. What does not
+    /// fit is refused, not sent with the number cut.
+    #[aerospike_macro::test]
+    async fn a_count_or_a_length_past_one_byte_is_refused() {
+        use crate::{Privilege, PrivilegeCode};
+
+        let invalid = |result: crate::errors::Result<()>| {
+            matches!(result, Err(err) if matches!(err.kind(), crate::ErrorKind::InvalidArgument))
+        };
+        let scoped = |namespace: usize, set: usize| Privilege {
+            code: PrivilegeCode::Read,
+            namespace: Some("n".repeat(namespace)),
+            set_name: Some("s".repeat(set)),
+        };
+        let long = "r".repeat(256);
+
+        for (count, fits) in [(255, true), (256, false), (300, false)] {
+            let mut conn = connection().await;
+            AdminCommand::write_header(&mut conn, super::GRANT_ROLES, 1).unwrap();
+            let roles = vec!["role"; count];
+            let result = AdminCommand::write_roles(&mut conn, &roles);
+            assert_eq!(result.is_ok(), fits, "{count} roles");
+            if fits {
+                assert_eq!(written(&conn)[0].1[0] as usize, count);
+            } else {
+                assert!(invalid(result), "{count} roles");
+            }
+
+            let mut conn = connection().await;
+            AdminCommand::write_header(&mut conn, super::GRANT_PRIVILEGES, 1).unwrap();
+            let privileges = vec![scoped(4, 3); count];
+            let result = AdminCommand::write_privileges(&mut conn, &privileges);
+            assert_eq!(result.is_ok(), fits, "{count} privileges");
+            if fits {
+                assert_eq!(written(&conn)[0].1[0] as usize, count);
+            } else {
+                assert!(invalid(result), "{count} privileges");
+            }
+        }
+
+        let mut conn = connection().await;
+        assert!(invalid(AdminCommand::write_roles(&mut conn, &[long.as_str()])));
+        assert!(invalid(AdminCommand::write_privileges(&mut conn, &[scoped(256, 1)])));
+        assert!(invalid(AdminCommand::write_privileges(&mut conn, &[scoped(1, 256)])));
+
+        let mut conn = connection().await;
+        AdminCommand::write_header(&mut conn, super::GRANT_PRIVILEGES, 1).unwrap();
+        AdminCommand::write_privileges(&mut conn, &[scoped(255, 255)]).unwrap();
+        assert_eq!(written(&conn)[0].1.len(), 1 + 1 + 1 + 255 + 1 + 255);
     }
 }
