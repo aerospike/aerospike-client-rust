@@ -27,11 +27,11 @@
 
 #[cfg(not(aerospike_loom))]
 #[allow(unused_imports)]
-pub use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+pub use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(aerospike_loom)]
 #[allow(unused_imports)]
-pub use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+pub use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(not(any(kani, aerospike_loom)))]
 mod imp {

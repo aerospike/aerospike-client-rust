@@ -2657,7 +2657,6 @@ impl Cluster {
         for node in &mut nodes_to_remove {
             debug!("Closing node {node}");
             node.close();
-            node.close_idle_connections();
         }
         if self.metrics_enabled() {
             for node in &nodes_to_remove {

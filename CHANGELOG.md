@@ -219,6 +219,11 @@
     its return, so a connection could expire behind a fresher one and stay in the pool past
     `ClientPolicy::idle_timeout` until the one in front of it expired too. The deadline is now set
     as the connection is returned to the pool, so the pool is in the order of its deadlines.
+  * [CLIENT-6111] A node removed from the cluster closed only the connections that were idle at
+    that moment. A connection out with a command, and one being opened in the background, went back
+    into the removed node's pool afterwards and stayed open there until the last reference to the
+    node was gone. A removed node's pool now keeps nothing: such a connection is closed as it comes
+    back, and no new one is opened.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

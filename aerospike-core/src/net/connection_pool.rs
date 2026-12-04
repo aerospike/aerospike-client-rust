@@ -20,7 +20,7 @@ use crate::commands::admin_command::SessionInfo;
 use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, OpenFailure};
 use crate::net::connection::{ConnectPhase, IdleStatus};
-use crate::net::sync::{self, AtomicUsize, Mutex, Ordering};
+use crate::net::sync::{self, AtomicBool, AtomicUsize, Mutex, Ordering};
 use crate::net::{Connection, ConnectionState, Host};
 use crate::policy::ClientPolicy;
 use aerospike_rt::time::Instant;
@@ -67,6 +67,10 @@ const PREALLOCATED: usize = 256;
 /// stands for it any more. [`Slot`] keeps the rules for the code that opens
 /// connections.
 ///
+/// A queue is closed once, when its node leaves the cluster. From then on it
+/// holds no idle item and gives out no slot: an item parked on a slot taken
+/// before is given back, for the caller to close.
+///
 /// Generic so that the proofs can hold a token in place of a connection: see
 /// `proofs/client/README.md` at the workspace root.
 #[derive(Debug)]
@@ -74,6 +78,9 @@ struct Slots<C> {
     idle: Mutex<VecDeque<C>>,
     reserved: AtomicUsize,
     capacity: usize,
+    /// Written with `idle` held, so that no item is parked after the items
+    /// were taken out at the close.
+    closed: AtomicBool,
 }
 
 impl<C> Slots<C> {
@@ -82,11 +89,19 @@ impl<C> Slots<C> {
             idle: Mutex::new(VecDeque::with_capacity(capacity.min(PREALLOCATED))),
             reserved: AtomicUsize::new(0),
             capacity,
+            closed: AtomicBool::new(false),
         }
     }
 
-    /// Takes one slot if one is free.
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Takes one slot if one is free and the queue is open.
     fn try_reserve(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
         let capacity = self.capacity;
         self.reserved
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
@@ -118,7 +133,8 @@ impl<C> Slots<C> {
     }
 
     /// Parks an item on the slot its caller holds. Gives the item back when
-    /// the queue is full, which the rules of a slot rule out.
+    /// the queue is closed, and when it is full, which the rules of a slot
+    /// rule out.
     #[cfg(any(kani, aerospike_loom))]
     fn park(&self, item: C) -> std::result::Result<(), C> {
         self.park_stamped(item, |_| {})
@@ -130,7 +146,7 @@ impl<C> Slots<C> {
     /// item parked first carries the earliest.
     fn park_stamped(&self, mut item: C, stamp: impl FnOnce(&mut C)) -> std::result::Result<(), C> {
         let mut idle = sync::lock(&self.idle);
-        if idle.len() < self.capacity {
+        if !self.is_closed() && idle.len() < self.capacity {
             stamp(&mut item);
             idle.push_back(item);
             Ok(())
@@ -139,10 +155,12 @@ impl<C> Slots<C> {
         }
     }
 
-    /// Takes every idle item, oldest first. Their slots stay reserved, now
-    /// the caller's.
-    fn drain(&self) -> Vec<C> {
-        sync::lock(&self.idle).drain(..).collect()
+    /// Closes the queue and takes every idle item, oldest first. Their slots
+    /// stay reserved, now the caller's. Nothing is parked from here on.
+    fn close(&self) -> Vec<C> {
+        let mut idle = sync::lock(&self.idle);
+        self.closed.store(true, Ordering::Release);
+        idle.drain(..).collect()
     }
 
     /// Takes the item parked first if `wanted` says so; its slot stays
@@ -502,19 +520,25 @@ impl Queue {
         // idle sweep can stop at the first connection that has time left.
         if let Err(conn) = self.0.slots.park_stamped(conn, Connection::refresh) {
             if let Some(metrics) = self.metrics() {
-                metrics.incr_connections_closed(CloseReason::PoolOverflow);
+                metrics.incr_connections_closed(if self.0.slots.is_closed() {
+                    CloseReason::NodeRemoved
+                } else {
+                    CloseReason::PoolOverflow
+                });
             }
             drop(conn);
             self.reduce_capacity();
         }
     }
 
-    /// Removes and closes every idle connection in the queue, releasing their
-    /// slots. Used when the node leaves the cluster: each close is counted as
-    /// `closed_connections` with the node-removed reason. Connections out on
-    /// loan are untouched; they settle through `PooledConnection::drop`.
-    pub fn clear(&self) {
-        for mut conn in self.0.slots.drain() {
+    /// Closes the queue: every idle connection is closed and its slot
+    /// released, and the queue keeps none from here on. Used when the node
+    /// leaves the cluster: each close is counted as `closed_connections`
+    /// with the node-removed reason. A connection out on loan is closed as
+    /// it comes back, through `PooledConnection::drop`, and so is one that
+    /// was being opened. Closing twice does nothing more.
+    pub fn close(&self) {
+        for mut conn in self.0.slots.close() {
             let slot = self.adopt_slot();
             conn.close();
             if let Some(metrics) = self.metrics() {
@@ -707,15 +731,6 @@ impl ConnectionPool {
         self.queues.iter().map(Queue::recovering_count).sum()
     }
 
-    /// Closes every idle connection in every queue without consuming the
-    /// pool (see [`Queue::clear`]). The pool stays usable; anything returned
-    /// afterwards is closed again by [`close`](Self::close) on drop.
-    pub fn clear_all(&self) {
-        for queue in &self.queues {
-            queue.clear();
-        }
-    }
-
     /// Get a connection from one of the internal pools.
     pub fn get(&self, hint: u8) -> Result<PooledConnection> {
         if self.num_queues == 1 {
@@ -781,11 +796,12 @@ impl ConnectionPool {
         None
     }
 
-    /// Closes the connection pool and clears all the internal queues from connection,
-    /// closing then in the process.
-    pub fn close(&mut self) {
-        for queue in self.queues.drain(..) {
-            queue.clear();
+    /// Closes the pool, when its node leaves the cluster: every idle
+    /// connection is closed, and the pool keeps and opens none from here on
+    /// (see [`Queue::close`]).
+    pub fn close(&self) {
+        for queue in &self.queues {
+            queue.close();
         }
     }
 
@@ -1501,7 +1517,7 @@ mod tests {
         q.reserve().expect("free").park(broken);
         assert_eq!((q.reserved(), q.num_conns()), (1, 1));
 
-        q.clear();
+        q.close();
         assert_eq!((q.reserved(), q.num_conns()), (0, 0));
     }
 
@@ -1697,11 +1713,12 @@ mod loom_tests {
         });
     }
 
-    /// One caller opens and parks, one takes and closes, one clears the
+    /// One caller opens and parks, one takes and closes, one closes the
     /// queue, as a node removed under load: no slot is lost and none is
-    /// given back twice, so the count ends at the number of idle items.
+    /// given back twice, and the closed queue ends with no idle item and no
+    /// slot in use, whenever the close came.
     #[test]
-    fn loom_parking_taking_and_clearing_keep_the_count() {
+    fn loom_parking_taking_and_closing_leave_nothing() {
         loom::model(|| {
             let slots = Arc::new(Slots::<usize>::new(2));
             assert!(slots.try_reserve());
@@ -1710,8 +1727,10 @@ mod loom_tests {
             let opener = {
                 let slots = slots.clone();
                 thread::spawn(move || {
-                    if slots.try_reserve() {
-                        assert!(slots.park(1).is_ok(), "a held slot has room");
+                    if slots.try_reserve() && slots.park(1).is_err() {
+                        // Closed since the slot was taken: the item is the
+                        // caller's to close, and so is the slot.
+                        slots.release();
                     }
                 })
             };
@@ -1723,18 +1742,48 @@ mod loom_tests {
                     }
                 })
             };
-            let clearer = {
+            let closer = {
                 let slots = slots.clone();
                 thread::spawn(move || {
-                    for _ in slots.drain() {
+                    for _ in slots.close() {
                         slots.release();
                     }
                 })
             };
             opener.join().unwrap();
             taker.join().unwrap();
-            clearer.join().unwrap();
-            assert_eq!(slots.reserved(), slots.len());
+            closer.join().unwrap();
+            assert_eq!((slots.reserved(), slots.len()), (0, 0));
+            assert!(!slots.try_reserve(), "a closed queue gives out no slot");
+        });
+    }
+
+    /// A connection out with a command comes back while its node is
+    /// removed: it is kept by neither order of the two.
+    #[test]
+    fn loom_an_item_returned_during_the_close_is_not_kept() {
+        loom::model(|| {
+            let slots = Arc::new(Slots::<usize>::new(1));
+            assert!(slots.try_reserve()); // out with a caller
+            let returning = {
+                let slots = slots.clone();
+                thread::spawn(move || {
+                    if slots.park(7).is_err() {
+                        slots.release();
+                    }
+                })
+            };
+            let closer = {
+                let slots = slots.clone();
+                thread::spawn(move || {
+                    for _ in slots.close() {
+                        slots.release();
+                    }
+                })
+            };
+            returning.join().unwrap();
+            closer.join().unwrap();
+            assert_eq!((slots.reserved(), slots.len()), (0, 0));
         });
     }
 
@@ -1788,7 +1837,7 @@ mod loom_tests {
             for thread in returning {
                 thread.join().unwrap();
             }
-            let marks = slots.drain();
+            let marks = slots.close();
             assert!(marks[0] < marks[1], "{marks:?}");
         });
     }
@@ -2033,9 +2082,9 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
-    fn clearing_takes_every_idle_item() {
+    fn closing_takes_every_idle_item() {
         let (slots, len, reserved) = any_slots();
-        let drained = slots.drain();
+        let drained = slots.close();
         assert_eq!(drained.len(), len);
         assert_eq!(slots.len(), 0);
         assert_eq!(slots.reserved(), reserved);
@@ -2045,6 +2094,33 @@ mod proofs {
         }
         assert_eq!(slots.reserved(), reserved - len);
         check_invariant(&slots);
+    }
+
+    /// A closed queue stays empty and gives out no slot, from any state
+    /// within the invariant: an item parked on a slot taken before the close
+    /// is given back, a release still counts down, and nothing is there to
+    /// take.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_closed_queue_keeps_nothing_and_gives_out_no_slot() {
+        let (slots, len, reserved) = any_slots();
+        for _ in slots.close() {
+            slots.release();
+        }
+        let held = reserved - len;
+        assert!(!slots.try_reserve());
+        let item = Token(kani::any());
+        assert_eq!(slots.park(item), Err(item));
+        assert_eq!(slots.take_newest(), None);
+        assert!(slots.try_take_oldest_if(|_| true) == Oldest::Left);
+        assert_eq!((slots.len(), slots.reserved()), (0, held));
+        if held > 0 {
+            slots.release();
+            assert_eq!(slots.reserved(), held - 1);
+        }
+        // Closing again changes nothing.
+        assert!(slots.close().is_empty());
+        assert!(!slots.try_reserve());
     }
 
     /// A queue looked at while another caller holds it is skipped, not waited

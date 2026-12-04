@@ -185,7 +185,6 @@ impl Drop for Node {
     fn drop(&mut self) {
         debug!("Node closed {self}");
         self.close();
-        self.connection_pool.close();
         // The tend socket (if any) is held inside `tend_connection` and
         // will be torn down by `Connection`'s own `Drop` impl when this
         // `Node` drops — no manual close needed here.
@@ -948,25 +947,14 @@ impl Node {
         }
     }
 
-    /// Closes every idle pooled connection, counting each as closed because
-    /// the node left the cluster. Called by the cluster when it removes the
-    /// node, before the node's final metrics drain, so the closes are not
-    /// lost to the deferred pool teardown in `Drop`.
-    pub(crate) fn close_idle_connections(&self) {
-        self.connection_pool.clear_all();
-    }
-
-    // Put a connection to the node back in the connection pool
+    /// Puts a connection to the node back in the connection pool. A node
+    /// that is not active keeps none: the connection is closed.
     pub(crate) fn put_connection(&self, mut pconn: PooledConnection) {
-        if self.is_active() {
-            if let Some(conn) = pconn.conn.take() {
-                pconn.queue.put_back(conn);
-            }
-        } else {
-            // Inactive: do not return a Ready connection to the pool — `PooledConnection`'s
-            // `Drop` would otherwise `put_back` it.
+        if !self.is_active() {
             pconn.invalidate();
         }
+        // The drop settles the connection's slot.
+        drop(pconn);
     }
 
     // Amount of failures
@@ -997,10 +985,14 @@ impl Node {
         self.aliases.load().to_vec()
     }
 
-    // Add an alias to the node
-    // Set the node inactive and close all connections in the pool
+    /// Sets the node inactive and closes its connection pool: the idle
+    /// connections are closed now, each counted as closed because the node
+    /// left the cluster, and one out with a command is closed as it comes
+    /// back. The cluster calls this when it removes the node, before the
+    /// node's final metrics drain.
     pub(crate) fn close(&self) {
         self.inactivate();
+        self.connection_pool.close();
     }
 
     /// Send info commands to this node and return the parsed key/value
@@ -1461,7 +1453,6 @@ mod node_tests {
     #[aerospike_macro::test]
     async fn get_connection_returns_invalid_node_when_inactive() {
         let node = create_node_with_connection().await;
-        let before = node.connection_pool.num_conns();
         node.close();
         assert!(!node.is_active());
 
@@ -1472,9 +1463,9 @@ mod node_tests {
         );
         assert!(err.to_string().contains("inactive"), "unexpected: {err}");
         assert_eq!(
-            node.connection_pool.num_conns(),
-            before,
-            "inactive node must not open or hand out pool connections"
+            (node.connection_pool.num_conns(), node.connection_pool.total_reserved()),
+            (0, 0),
+            "inactive node must not keep, open or hand out pool connections"
         );
     }
 
@@ -1674,6 +1665,49 @@ mod node_tests {
             crate::metrics::MetricsPolicy::default(),
         ));
         Node::new(policy, nv, metrics, opening, None)
+    }
+
+    /// A node that has left the cluster keeps no connection: one that was
+    /// out with a command when the node closed is closed as it comes back,
+    /// not parked in a pool no command will take it from.
+    #[aerospike_macro::test]
+    async fn a_connection_returned_to_a_closed_node_is_closed() {
+        let node = test_node();
+        let idle = node.connection_pool.make_conn(0).await.expect("open");
+        let on_loan = node.connection_pool.make_conn(0).await.expect("open");
+        drop(idle);
+        assert_eq!(node.connection_pool.num_conns(), 1);
+        assert_eq!(node.connection_pool.total_reserved(), 2);
+
+        node.close();
+        assert_eq!(node.connection_pool.num_conns(), 0, "the idle one is closed");
+        assert_eq!(node.connection_pool.total_reserved(), 1, "the one on loan is still out");
+
+        drop(on_loan);
+        assert_eq!(node.connection_pool.num_conns(), 0);
+        assert_eq!(node.connection_pool.total_reserved(), 0);
+        assert!(node.connection_pool.make_conn(0).await.is_err(), "a closed pool opens nothing");
+        assert!(node.connection_pool.reserve_queue(0).is_none());
+    }
+
+    /// An open under way in the background when the node closes is not
+    /// kept either.
+    #[aerospike_macro::test]
+    async fn an_open_that_ends_after_the_node_closed_is_not_kept() {
+        let node = test_node();
+        let err = node.get_connection(0).unwrap_err();
+        assert!(err.is_pool_empty());
+        assert_eq!(node.connection_pool.total_reserved(), 1, "the open holds a slot");
+
+        node.close();
+        for _ in 0..50 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if node.connection_pool.total_reserved() == 0 {
+                break;
+            }
+        }
+        assert_eq!(node.connection_pool.num_conns(), 0);
+        assert_eq!(node.connection_pool.total_reserved(), 0);
     }
 
     /// A background open that never gets to finish (its task is dropped with

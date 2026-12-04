@@ -75,11 +75,12 @@ dropping it releases the slot, putting a connection on it hands the slot on.
 | A connection is marked with the time of its return as it is parked, with the queue held: the idle items are in the order of their deadlines, so when the oldest has time left each has | `the_item_parked_first_expires_first_in_a_queue_of_*`, `an_item_given_back_is_not_marked`, `loom_the_marks_follow_the_order_of_parking`; on real connections, test `the_connection_returned_first_has_the_earliest_deadline` |
 | Commands take the newest connection, the idle sweep the oldest | `the_newest_is_taken_first_and_the_oldest_is_the_tail` |
 | The sweep takes the oldest only when it is wanted, and skips a queue in use instead of waiting | `the_oldest_is_taken_only_when_wanted`, `a_queue_in_use_is_skipped` |
-| Clearing takes every idle connection, and releasing each slot keeps the invariant | `clearing_takes_every_idle_item` |
+| Closing takes every idle connection, and releasing each slot keeps the invariant | `closing_takes_every_idle_item` |
+| A closed queue stays empty and gives out no slot: a connection parked on a slot taken before the close is given back | `a_closed_queue_keeps_nothing_and_gives_out_no_slot`; on a real node, tests `a_connection_returned_to_a_closed_node_is_closed`, `an_open_that_ends_after_the_node_closed_is_not_kept` |
 | The limit is shared out whole among the queues, no two shares more than one apart | `the_capacity_is_shared_out_whole`, `the_shares_of_up_to_four_queues_add_up` |
 | Going round the queues stays in bounds and looks at each queue once, from any hint | `the_next_queue_is_one_on_going_round`, `a_round_looks_at_every_queue_once` |
 | The sweep never closes the floor (`min_conns_per_node`), never touches a fresh connection, never keeps alive one it is waiting to retire | `the_idle_sweep_keeps_the_floor_and_leaves_the_fresh_alone` |
-| With threads racing: reservations never pass the capacity; a held slot always has room; opening, taking and clearing together lose no slot and release none twice; the same for a return during the sweep; a `Slot` dropped unused goes back once | `loom_*` in `connection_pool.rs` |
+| With threads racing: reservations never pass the capacity; a held slot always has room; opening, taking and closing together lose no slot, release none twice and leave the closed queue empty, and so does a return during the close; the same for a return during the sweep; a `Slot` dropped unused goes back once | `loom_*` in `connection_pool.rs` |
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
