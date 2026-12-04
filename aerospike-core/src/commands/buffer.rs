@@ -340,6 +340,15 @@ impl Buffer {
         }
     }
 
+    /// A buffer of `len` bytes with nothing written, for a proof of a
+    /// writer: built without a resize, which Kani does not finish on.
+    #[cfg(kani)]
+    pub(crate) fn for_proof(len: usize) -> Self {
+        let mut buffer = Buffer::new(usize::MAX);
+        buffer.data_buffer = vec![0; len];
+        buffer
+    }
+
     /// A buffer that leases its large allocations from the owning
     /// cluster's tiered buffer pool (used by connection buffers when
     /// `ClientPolicy::use_buffer_pool` is enabled).
@@ -3156,6 +3165,53 @@ mod proofs {
             Some(body) => assert!(body as u64 + header_length as u64 == size),
             None => assert!(size < header_length as u64),
         }
+    }
+
+    /// The first word of a request is its version, its type and the size
+    /// of what follows the word, for a request of any size a buffer holds,
+    /// with and without the room kept for compression.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn the_first_word_of_a_request_is_its_version_type_and_size() {
+        let compress: bool = kani::any();
+        let mut buffer = Buffer::for_proof(24);
+        buffer.set_compress(compress, 0);
+        let start = buffer.compress_offset;
+        let end: usize = kani::any();
+        kani::assume(end >= start + 8 && end <= MAX_BUFFER_SIZE);
+        buffer.data_offset = end;
+        buffer.end();
+        let mut word: u64 = 0;
+        let mut i = 0;
+        while i < 8 {
+            word = (word << 8) | buffer.data_buffer[start + i] as u64;
+            i += 1;
+        }
+        assert_eq!(word >> 56, CL_MSG_VERSION as u64);
+        assert_eq!((word >> 48) & 0xff, AS_MSG_TYPE as u64);
+        assert_eq!(word & 0xFFFF_FFFF_FFFF, (end - start - 8) as u64);
+    }
+
+    /// The header of a field declares the field's data and its type byte,
+    /// for data of any size a buffer holds.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_field_header_declares_its_data_and_its_type_byte() {
+        let mut buffer = Buffer::for_proof(5);
+        let size: usize = kani::any();
+        kani::assume(size <= MAX_BUFFER_SIZE);
+        buffer.write_field_header(size, FieldType::Namespace);
+        assert_eq!(buffer.data_offset, 5);
+        let declared = u32::from_be_bytes([
+            buffer.data_buffer[0],
+            buffer.data_buffer[1],
+            buffer.data_buffer[2],
+            buffer.data_buffer[3],
+        ]);
+        assert_eq!(declared as usize, size + 1);
+        assert_eq!(buffer.data_buffer[4], FieldType::Namespace as u8);
+        // And it is the header the reader of fields takes.
+        assert_eq!(field_at(&buffer.data_buffer, 0).is_some(), size == 0);
     }
 
     /// A field that is read is in the reply, all of it, and it is the field

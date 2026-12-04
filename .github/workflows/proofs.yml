@@ -17,6 +17,7 @@ on:
       - 'aerospike-core/src/net/**'
       - 'aerospike-core/src/cluster/**'
       - 'aerospike-core/src/commands/buffer.rs'
+      - 'aerospike-core/src/msgpack/**'
       - 'aerospike-core/Cargo.toml'
       - 'proofs/client/**'
       - '.github/workflows/proofs.yml'

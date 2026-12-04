@@ -58,22 +58,22 @@ pub fn mangled(sample: &[u8]) -> Vec<Vec<u8>> {
 
 /// A xorshift generator with a fixed seed: a test that fails must fail
 /// again on the next run.
-struct Random(u64);
+pub struct Random(pub u64);
 
 impl Random {
-    fn word(&mut self) -> u64 {
+    pub fn word(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
 
-    fn byte(&mut self) -> u8 {
+    pub fn byte(&mut self) -> u8 {
         self.word().to_le_bytes()[3]
     }
 
     /// A number under `limit`, which is not 0.
-    fn below(&mut self, limit: usize) -> usize {
+    pub fn below(&mut self, limit: usize) -> usize {
         usize::try_from(self.word() % limit as u64).expect("under a usize")
     }
 }

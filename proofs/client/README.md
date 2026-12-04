@@ -21,7 +21,7 @@ fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
 on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`commands/buffer.rs` or this directory. It is not a required check, and the pull-request gate does
+`aerospike-core/src/msgpack/`, `commands/buffer.rs` or this directory. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
@@ -136,6 +136,68 @@ never a good operation. The walk stays strict there for the error it gives. Thre
 that are now checked (`field_len - 1` and `data_size - 1` in the row parser, the length of a
 blob's type byte) have no mutant: a checked read before each fails first.
 
+### Wire encoding (`commands/buffer.rs`, `msgpack/encoder.rs`, `commands/admin_command.rs`, the `estimate_size` and `write_to` of values, operations and filters)
+
+A request is built in two passes: the first adds up its size, the second writes it into a buffer
+of that size, with writes that index the buffer. Nothing in the writer checks one pass against the
+other. A size counted too small is a panic; one counted too large sends stale bytes after the
+request, which the server reads as the start of the next one. Every length and count in a request
+is also a number the writer computed apart from the bytes it then wrote, and many are narrower
+than the `usize` they come from.
+
+The tests build requests and read them back the way the server does (`request_tests.rs`:
+`request_of`, and `rows_of` for the rows of a batch). The reader takes nothing on trust: the first
+word must be the version, the type and the size of what follows, the fields and the operations
+must be as many as the header counts, each of the length it declares, and the request must end
+where its buffer ends. The requests come from a generator with a fixed seed (`Gen`): keys, values
+of every type nested three deep with lengths on the edges of the msgpack headers, operations of
+every family with and without a context, filter expressions, policies with every field drawn, and
+a transaction in each state a command meets it in. A request the client refuses is fine; one it
+builds must add up.
+
+The msgpack numbers and headers, the header of a field and the first word of a request are small
+enough for Kani and are proved for every input. A harness writes into a buffer made without a
+resize (`Buffer::for_proof`) and reads the bytes back by the msgpack specification, which it
+spells out for itself.
+
+| Property | Harness or test |
+| --- | --- |
+| The size counted is the size written, and every length and count is the length and count of what follows: put, delete, touch, exists, get (all bins, named bins, header only), operate, UDF | test `every_single_record_request_adds_up` |
+| The same for a batch, and for its rows: reads, writes, deletes and UDF calls, rows that repeat the one before, with a filter on the batch, on a row or on neither, in and out of a transaction | test `every_batch_request_adds_up` |
+| The same for a query, foreground and background, with each kind of filter, with operations or bin names; the partitions a node is asked for are sent as two bytes for a whole one, a digest for one under way, and an index value beside the digest when a filter is set | tests `every_query_request_adds_up`, `a_query_carries_its_partitions` |
+| The same for the five commands of the transaction machinery, with and without the room kept for compression | test `every_transaction_command_adds_up` |
+| A read carries its strong-consistency read mode, its AP read mode and its request for a compressed reply; a batch carries the read mode in its rows and not in its header | tests `a_read_carries_its_strong_consistency_read_mode`, `a_read_carries_its_ap_read_mode_and_its_compression`, `a_batch_carries_its_read_mode_in_its_rows` |
+| The header of a write is what its policy says, bit by bit, with its generation and its time to live: checked against a table written apart from the writer. A command that only writes carries no read mode and asks for no compressed reply | test `a_write_carries_what_its_policy_says` |
+| A bin name of up to 15 bytes is sent whole and a longer one is refused, past 255 bytes too, where its length does not fit the byte it is sent in: in an operation, in the bin list of a batch read, in a query filter | tests `a_bin_name_over_15_bytes_is_refused`, `a_bin_name_of_15_bytes_is_sent_whole`, `a_filter_on_a_bin_name_over_15_bytes_is_refused` |
+| 65535 operations or bins are sent and counted; one more is refused, in a single-record command and in a batch row | tests `more_rows_operations_or_bins_than_a_count_holds_are_refused`, `the_most_operations_a_count_holds_are_sent` |
+| The generation a batch row expects is sent whole or refused | test `a_batch_generation_that_does_not_fit_16_bits_is_refused` |
+| A value that is no bin value (`Infinity`, `Wildcard`, a multi-result, a key-value list, an unknown particle inside a list) is refused, not written | test `a_value_that_is_no_bin_value_is_refused` |
+| An admin command of any size is written whole; a count or a length past one byte is refused | tests `an_admin_command_larger_than_its_first_buffer_is_written`, `a_login_with_a_long_password_is_written`, `a_count_or_a_length_past_one_byte_is_refused` |
+| Any integer is packed as that integer, in the bytes counted for it | `an_integer_is_packed_as_itself_in_the_bytes_counted`, test `every_integer_at_an_edge_of_a_width_unpacks_to_itself` |
+| The header of a list, a map, a string or a blob carries its count or length, for any that 32 bits hold | `a_list_header_carries_its_count`, `a_map_header_carries_its_count`, `a_string_header_carries_its_length`, test `a_string_a_blob_a_list_and_a_map_at_an_edge_of_a_header_unpack_to_themselves` |
+| The header of a field declares its data and its type byte, for data of any size a buffer holds, and the first word of a request is its version, its type and its size, with and without the room kept for compression | `a_field_header_declares_its_data_and_its_type_byte`, `the_first_word_of_a_request_is_its_version_type_and_size` |
+| What is packed unpacks to the same value, and a bin value is read back as itself, with the decoders of the replies: 4000 generated values each way | tests `a_packed_value_unpacks_to_itself`, `a_bin_value_is_read_back_as_itself` |
+
+The tests were checked against 45 mutants and none survived. Sixteen are the faults that were
+fixed, taken out again one check at a time: the read mode of a read, the length of a bin name in
+an operation, in the bins of a batch row and in a query filter, the three counts of a batch row,
+the generation of a batch write, the place of a transaction header, the room made for an admin
+field and the five counts and lengths of the admin commands. Twenty-nine are properties broken on
+purpose: an estimate one byte short or long, the limit of a bin name moved by one each way, a field or an operation count one off, a field of a
+header written at the wrong place, the edge of a msgpack width moved by one. The seven mutants of
+the properties that Kani states (the field header, the first word, the two edges of an integer,
+the three headers) were also run against their harnesses, and each harness fails on its own.
+
+Two things a request depends on are read twice, once in each pass, and nothing holds them still in
+between: whether a transaction has a monitor record (`Txn::monitor_exists`, a deadline field of 9
+bytes), and where a partition of a query resumes (`PartitionStatus::resume_position`, a digest of
+20 bytes). Neither changes in between in the flows the client runs: a write registers with the
+monitor before it is encoded, and a partition belongs to one command at a time. Both belong to the
+modules still to do, transactions and query.
+
+The builders of operations that panic say so in their documentation (`lists::append_items` on an
+empty list, and three more): they are not counted here.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -248,6 +310,13 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   at another address (a node on the loopback is never replaced), and the two checks that keep a
   moving node off an address another live node is on (they need one address to answer as two
   nodes).
+- The request encoder for every request. The numbers and the headers are proved for every input;
+  whole requests are checked on the ones the generator draws, a few thousand of each kind.
+  Requests the generator does not draw are not checked: an aggregation query, a Top-K query (its
+  own tests check its two fields), a query that resumes with a `WHERE` clause compiled by the
+  server, the vector expressions, and an expression deeper than the filters drawn.
+- That the server takes a request the reader here takes. The reader is the wire format as the
+  client and the protocol documents state it; the integration suite is what runs the requests.
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
 - The mutex and the clock. Under Kani they are replaced by `net/sync.rs`: a single-thread cell and
   an arbitrary clock value. Locking is checked by loom, not Kani.
