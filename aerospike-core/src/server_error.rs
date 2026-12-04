@@ -33,6 +33,8 @@
 
 use std::fmt;
 
+use crate::msgpack::decoder::MAX_DEPTH;
+
 /// Server error detail subcodes.
 ///
 /// When extended error detail is requested (see
@@ -589,6 +591,14 @@ impl<'a> Cursor<'a> {
     /// truncated or of an unhandled type, in which case the cursor is
     /// exhausted so the caller's walk terminates.
     fn skip_value(&mut self) -> bool {
+        self.skip_at(0)
+    }
+
+    /// Skips a value that sits inside `depth` arrays and maps. One nested
+    /// deeper than the value decoder allows is unhandled, like a truncated
+    /// one: this function calls itself once a level, and a detail nested
+    /// without limit would end the process with a stack overflow.
+    fn skip_at(&mut self, depth: usize) -> bool {
         let Some(b) = self.byte() else {
             return false;
         };
@@ -605,7 +615,7 @@ impl<'a> Cursor<'a> {
         if b & 0xF0 == 0x80 || b & 0xF0 == 0x90 {
             let mult = if b & 0xF0 == 0x80 { 2 } else { 1 };
             let count = usize::from(b & 0x0F) * mult;
-            return (0..count).all(|_| self.skip_value());
+            return self.skip_all(count, depth);
         }
 
         let skipped = match b {
@@ -625,7 +635,7 @@ impl<'a> Cursor<'a> {
                     self.pos = self.buf.len();
                     return false;
                 };
-                return (0..count as usize * mult).all(|_| self.skip_value());
+                return self.skip_all(count as usize * mult, depth);
             }
             _ => None, // ext / unknown: cannot size it
         };
@@ -636,6 +646,16 @@ impl<'a> Cursor<'a> {
             self.pos = self.buf.len();
             false
         }
+    }
+
+    /// Skips the `count` values of an array or a map that sits inside
+    /// `depth` others.
+    fn skip_all(&mut self, count: usize, depth: usize) -> bool {
+        if depth >= MAX_DEPTH {
+            self.pos = self.buf.len();
+            return false;
+        }
+        (0..count).all(|_| self.skip_at(depth + 1))
     }
 }
 
@@ -1056,6 +1076,25 @@ mod tests {
         // Go asserts an empty message; our parser reports None (no keys → no
         // detail worth surfacing), which the field-walk treats the same way.
         assert!(parse_error_detail(&[0x80]).is_none());
+    }
+
+    /// An unknown key whose value is `depth` arrays, each the only element
+    /// of the one before, around a nil; then the subcode 7.
+    fn detail_after_nested_arrays(depth: usize) -> Vec<u8> {
+        let mut detail = vec![0x82, 0x63];
+        detail.extend(std::iter::repeat_n(0x91, depth));
+        detail.extend([0xc0, 0x01, 0x07]);
+        detail
+    }
+
+    #[test]
+    fn a_value_nested_deeper_than_the_limit_ends_the_walk() {
+        let within = parse_error_detail(&detail_after_nested_arrays(MAX_DEPTH)).unwrap();
+        assert_eq!(within.sub_code, 7);
+        // One level more is not skipped, so what follows it is not read.
+        assert!(parse_error_detail(&detail_after_nested_arrays(MAX_DEPTH + 1)).is_none());
+        // Deep enough to run a thread out of stack, one frame a level.
+        assert!(parse_error_detail(&detail_after_nested_arrays(4_000_000)).is_none());
     }
 
     #[test]

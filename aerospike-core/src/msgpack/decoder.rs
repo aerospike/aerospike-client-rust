@@ -25,6 +25,24 @@ use crate::operations::MapOrder;
 use crate::value::Value;
 use crate::vector::Vector;
 
+/// How deep lists and maps may nest in a value the server sends. The server
+/// allows 64 today; twice that leaves room for it to grow, and is still far
+/// from what the stack of a thread holds.
+pub const MAX_DEPTH: usize = 128;
+
+/// The depth of what a list or a map at `depth` holds, or an error when that
+/// passes [`MAX_DEPTH`]. The decoder calls itself once a level, so a reply
+/// nested without limit would otherwise end the process with a stack overflow.
+fn deeper(depth: usize) -> Result<usize> {
+    if depth < MAX_DEPTH {
+        Ok(depth + 1)
+    } else {
+        Err(Error::bad_response(format!(
+            "lists and maps nested deeper than {MAX_DEPTH}"
+        )))
+    }
+}
+
 pub fn unpack_value_list(buf: &mut Buffer) -> Result<Value> {
     if buf.data_buffer.is_empty() {
         return Ok(Value::List(vec![]));
@@ -50,7 +68,7 @@ pub fn unpack_value_list(buf: &mut Buffer) -> Result<Value> {
         }
     };
 
-    unpack_list(buf, count)
+    unpack_list(buf, count, 0)
 }
 
 pub fn unpack_value_map(buf: &mut Buffer) -> Result<Value> {
@@ -78,7 +96,7 @@ pub fn unpack_value_map(buf: &mut Buffer) -> Result<Value> {
         }
     };
 
-    unpack_map(buf, count)
+    unpack_map(buf, count, 0)
 }
 
 /// A capacity hint that a hostile count cannot turn into a giant allocation:
@@ -88,15 +106,16 @@ fn capacity_hint(buf: &Buffer, count: usize) -> usize {
     count.min(buf.remaining())
 }
 
-fn unpack_list(buf: &mut Buffer, mut count: usize) -> Result<Value> {
+fn unpack_list(buf: &mut Buffer, mut count: usize, depth: usize) -> Result<Value> {
+    let depth = deeper(depth)?;
     if count > 0 && buf.remaining() > 0 && is_ext(buf.peek()?) {
-        unpack_value(buf)?;
+        unpack_at(buf, depth)?;
         count -= 1;
     }
 
     let mut list: Vec<Value> = Vec::with_capacity(capacity_hint(buf, count));
     for _ in 0..count {
-        let val = unpack_value(buf)?;
+        let val = unpack_at(buf, depth)?;
         list.push(val);
     }
 
@@ -138,13 +157,14 @@ fn check_map_key(key: &Value) -> Result<()> {
     }
 }
 
-fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
+fn unpack_map(buf: &mut Buffer, mut count: usize, depth: usize) -> Result<Value> {
+    let depth = deeper(depth)?;
     let mut order = MapOrder::Unordered;
     if count > 0 && buf.remaining() > 0 && is_ext(buf.peek()?) {
         order = map_order(buf)?;
 
-        unpack_value(buf)?;
-        unpack_value(buf)?;
+        unpack_at(buf, depth)?;
+        unpack_at(buf, depth)?;
         count -= 1;
     }
 
@@ -155,9 +175,9 @@ fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
             let mut map: IndexMap<Value, Value> =
                 IndexMap::with_capacity(capacity_hint(buf, count));
             for _ in 0..count {
-                let key = unpack_value(buf)?;
+                let key = unpack_at(buf, depth)?;
                 check_map_key(&key)?;
-                let val = unpack_value(buf)?;
+                let val = unpack_at(buf, depth)?;
                 map.insert(key, val);
             }
 
@@ -166,9 +186,9 @@ fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
         MapOrder::KeyOrdered => {
             let mut map: BTreeMap<Value, Value> = BTreeMap::new();
             for _ in 0..count {
-                let key = unpack_value(buf)?;
+                let key = unpack_at(buf, depth)?;
                 check_map_key(&key)?;
-                let val = unpack_value(buf)?;
+                let val = unpack_at(buf, depth)?;
                 map.insert(key, val);
             }
 
@@ -177,8 +197,8 @@ fn unpack_map(buf: &mut Buffer, mut count: usize) -> Result<Value> {
         MapOrder::KeyValueOrdered => {
             let mut list: Vec<(Value, Value)> = Vec::with_capacity(capacity_hint(buf, count));
             for _ in 0..count {
-                let key = unpack_value(buf)?;
-                let val = unpack_value(buf)?;
+                let key = unpack_at(buf, depth)?;
+                let val = unpack_at(buf, depth)?;
                 list.push((key, val));
             }
 
@@ -223,13 +243,18 @@ fn skip_ext(buf: &mut Buffer, len: usize) -> Result<Value> {
 }
 
 pub fn unpack_value(buf: &mut Buffer) -> Result<Value> {
+    unpack_at(buf, 0)
+}
+
+/// A value that sits inside `depth` lists and maps.
+fn unpack_at(buf: &mut Buffer, depth: usize) -> Result<Value> {
     buf.ensure(1)?;
     let obj_type = buf.read_u8(None)?;
 
     match obj_type {
         0x00..=0x7f => Ok(Value::from(obj_type)),
-        0x80..=0x8f => unpack_map(buf, (obj_type & 0x0f) as usize),
-        0x90..=0x9f => unpack_list(buf, (obj_type & 0x0f) as usize),
+        0x80..=0x8f => unpack_map(buf, (obj_type & 0x0f) as usize, depth),
+        0x90..=0x9f => unpack_list(buf, (obj_type & 0x0f) as usize, depth),
         0xa0..=0xbf => unpack_blob(buf, (obj_type & 0x1f) as usize),
         0xc0 => Ok(Value::Nil),
         0xc2 => Ok(Value::from(false)),
@@ -312,22 +337,22 @@ pub fn unpack_value(buf: &mut Buffer) -> Result<Value> {
         0xdc => {
             buf.ensure(2)?;
             let count = buf.read_u16(None)?;
-            unpack_list(buf, count as usize)
+            unpack_list(buf, count as usize, depth)
         }
         0xdd => {
             buf.ensure(4)?;
             let count = buf.read_u32(None)?;
-            unpack_list(buf, count as usize)
+            unpack_list(buf, count as usize, depth)
         }
         0xde => {
             buf.ensure(2)?;
             let count = buf.read_u16(None)?;
-            unpack_map(buf, count as usize)
+            unpack_map(buf, count as usize, depth)
         }
         0xdf => {
             buf.ensure(4)?;
             let count = buf.read_u32(None)?;
-            unpack_map(buf, count as usize)
+            unpack_map(buf, count as usize, depth)
         }
         0xe0..=0xff => {
             let value = i16::from(obj_type) - 0xe0 - 32;
@@ -430,6 +455,25 @@ mod tests {
         assert!(is_bad_response(&unpack_value(&mut buf(&[
             0x82, 0xc7, 0x01, 0x00, 0x01, 0xc0, 0xc3, 0x01
         ]))));
+    }
+
+    /// `depth` lists, each the only element of the one before, around a nil.
+    fn nested_lists(depth: usize) -> Vec<u8> {
+        let mut bytes = vec![0x91; depth];
+        bytes.push(0xc0);
+        bytes
+    }
+
+    #[test]
+    fn nesting_deeper_than_the_limit_is_an_error() {
+        assert!(unpack_value(&mut buf(&nested_lists(MAX_DEPTH))).is_ok());
+        assert!(is_bad_response(&unpack_value(&mut buf(&nested_lists(MAX_DEPTH + 1)))));
+        // Deep enough to run a thread out of stack, one frame a level.
+        assert!(is_bad_response(&unpack_value(&mut buf(&nested_lists(4_000_000)))));
+        // Maps nest the same way: fixmap(1) { 1 => ... }.
+        let mut maps = [0x81, 0x01].repeat(MAX_DEPTH + 1);
+        maps.push(0xc0);
+        assert!(is_bad_response(&unpack_value(&mut buf(&maps))));
     }
 
     #[test]

@@ -237,6 +237,11 @@
     shorter than its header. Every read of a reply is now checked, and a reply that is cut short
     or declares a wrong length fails its command with `BadResponse`. A value is also held to the
     length the reply declares for it, so one bad length no longer shifts the values after it.
+  * [CLIENT-6120] A reply with lists or maps nested a few hundred thousand deep ended the
+    process with a stack overflow, which no caller can catch: the value decoder and the parser of
+    the server's error detail call themselves once a level. Nesting deeper than 128
+    (`MAX_DEPTH`; the server allows 64) is now a `BadResponse`, and an error detail nested deeper
+    is read up to that point.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

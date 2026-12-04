@@ -99,6 +99,7 @@ error: no panic, no read outside the reply. Every fixed-width read goes through 
 | A read of 1, 2, 4 or 8 bytes at any place of any reply gives the bytes that are there exactly when all of them are, and nothing otherwise; no place overflows | `a_read_of_*_gives_the_byte*_that_*_there` |
 | A number shorter than its width and a GeoJSON value shorter than its header are errors | tests `a_number_shorter_than_its_width_is_an_error`, `a_geojson_particle_shorter_than_its_header_is_an_error` |
 | A value ends where the reply says it does: the cursor is moved by the declared length whatever the value took, and a value that took more is refused | test `a_particle_ends_where_its_length_says` |
+| Lists and maps nest to 128 and no deeper, in a value and in the server's error detail: one level more is an error, and four million levels do not touch the stack | tests `nesting_deeper_than_the_limit_is_an_error`, `a_value_nested_deeper_than_the_limit_ends_the_walk` |
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
