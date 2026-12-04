@@ -177,3 +177,50 @@ async fn role_management() {
     let role = roles.iter().find(|r| r.name == ROLE);
     assert!(role.is_none())
 }
+
+/// An admin command is written into a buffer that starts at 1024 bytes. A
+/// role with 30 scoped privileges and an allowlist of 20 addresses is a
+/// command of some 2300 bytes: it is sent whole and read back.
+#[aerospike_macro::test]
+async fn a_role_larger_than_the_first_admin_buffer_is_created() {
+    if !common::security_enabled().await {
+        return;
+    }
+
+    const ROLE: &str = "test-large-role";
+
+    let namespace: &str = common::namespace();
+    let admin_policy = AdminPolicy::default();
+    let client = common::client().await;
+
+    let privileges: Vec<Privilege> = (0..30)
+        .map(|i| {
+            Privilege::new(
+                PrivilegeCode::Read,
+                Some(namespace.into()),
+                Some(format!("{i:02}{}", "s".repeat(58))),
+            )
+        })
+        .collect();
+    let addresses: Vec<String> = (0..20).map(|i| format!("10.20.{i}.0/24")).collect();
+    let allowlist: Vec<&str> = addresses.iter().map(String::as_str).collect();
+
+    let _ = client.drop_role(&admin_policy, ROLE).await;
+    sleep(Duration::from_secs(1)).await;
+
+    client
+        .create_role(&admin_policy, ROLE, &privileges, &allowlist, 0, 0)
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(1)).await;
+
+    let roles = client.query_roles(&admin_policy, Some(ROLE)).await.unwrap();
+    let role = roles.iter().find(|r| r.name == ROLE).unwrap();
+    assert_eq!(role.privileges.len(), privileges.len());
+    for privilege in &privileges {
+        assert!(role.privileges.contains(privilege), "{privilege:?}");
+    }
+    assert_eq!(role.allowlist, addresses);
+
+    client.drop_role(&admin_policy, ROLE).await.unwrap();
+}

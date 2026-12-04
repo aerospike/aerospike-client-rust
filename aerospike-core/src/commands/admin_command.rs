@@ -461,18 +461,18 @@ impl AdminCommand {
         conn.buffer.reset_offset();
         match auth_mode {
             AuthMode::Internal(ref user, _) => {
-                AdminCommand::write_header(conn, LOGIN, 2);
-                AdminCommand::write_field_str(conn, USER, user);
-                AdminCommand::write_field_bytes(conn, CREDENTIAL, credential(hashed_pass)?.as_bytes());
+                AdminCommand::write_header(conn, LOGIN, 2)?;
+                AdminCommand::write_field_str(conn, USER, user)?;
+                AdminCommand::write_field_bytes(conn, CREDENTIAL, credential(hashed_pass)?.as_bytes())?;
             }
             AuthMode::External(ref user, ref password)
             | AuthMode::ExternalInsecure(ref user, ref password) => {
-                AdminCommand::write_header(conn, LOGIN, 3);
-                AdminCommand::write_field_str(conn, USER, user);
-                AdminCommand::write_field_bytes(conn, CREDENTIAL, credential(hashed_pass)?.as_bytes());
-                AdminCommand::write_field_str(conn, CLEAR_PASSWORD, password);
+                AdminCommand::write_header(conn, LOGIN, 3)?;
+                AdminCommand::write_field_str(conn, USER, user)?;
+                AdminCommand::write_field_bytes(conn, CREDENTIAL, credential(hashed_pass)?.as_bytes())?;
+                AdminCommand::write_field_str(conn, CLEAR_PASSWORD, password)?;
             }
-            AuthMode::Pki => AdminCommand::write_header(conn, LOGIN, 0),
+            AuthMode::Pki => AdminCommand::write_header(conn, LOGIN, 0)?,
             AuthMode::None => return Ok(None),
         }
 
@@ -581,13 +581,13 @@ impl AdminCommand {
             AuthMode::Internal(ref user, _)
             | AuthMode::External(ref user, _)
             | AuthMode::ExternalInsecure(ref user, _) => {
-                AdminCommand::write_header(conn, AUTHENTICATE, 2);
-                AdminCommand::write_field_str(conn, USER, user);
-                AdminCommand::write_field_bytes(conn, SESSION_TOKEN, token);
+                AdminCommand::write_header(conn, AUTHENTICATE, 2)?;
+                AdminCommand::write_field_str(conn, USER, user)?;
+                AdminCommand::write_field_bytes(conn, SESSION_TOKEN, token)?;
             }
             AuthMode::Pki => {
-                AdminCommand::write_header(conn, AUTHENTICATE, 1);
-                AdminCommand::write_field_bytes(conn, SESSION_TOKEN, token);
+                AdminCommand::write_header(conn, AUTHENTICATE, 1)?;
+                AdminCommand::write_field_bytes(conn, SESSION_TOKEN, token)?;
             }
             AuthMode::None => return Ok(true),
         }
@@ -635,10 +635,10 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, CREATE_USER, 3);
-        AdminCommand::write_field_str(&mut conn, USER, user);
-        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?);
-        AdminCommand::write_roles(&mut conn, roles);
+        AdminCommand::write_header(&mut conn, CREATE_USER, 3)?;
+        AdminCommand::write_field_str(&mut conn, USER, user)?;
+        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?)?;
+        AdminCommand::write_roles(&mut conn, roles)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -653,8 +653,8 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, DROP_USER, 1);
-        AdminCommand::write_field_str(&mut conn, USER, user);
+        AdminCommand::write_header(&mut conn, DROP_USER, 1)?;
+        AdminCommand::write_field_str(&mut conn, USER, user)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -670,9 +670,9 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, SET_PASSWORD, 2);
-        AdminCommand::write_field_str(&mut conn, USER, user);
-        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?);
+        AdminCommand::write_header(&mut conn, SET_PASSWORD, 2)?;
+        AdminCommand::write_field_str(&mut conn, USER, user)?;
+        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -688,8 +688,8 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, CHANGE_PASSWORD, 3);
-        AdminCommand::write_field_str(&mut conn, USER, user);
+        AdminCommand::write_header(&mut conn, CHANGE_PASSWORD, 3)?;
+        AdminCommand::write_field_str(&mut conn, USER, user)?;
         match cluster.client_policy().auth_mode {
             AuthMode::Internal(_, ref password)
             | AuthMode::External(_, ref password)
@@ -698,14 +698,14 @@ impl AdminCommand {
                     &mut conn,
                     OLD_PASSWORD,
                     &AdminCommand::hash_password(password)?,
-                );
+                )?;
             }
 
             AuthMode::Pki => return Err(Error::client_error("Can't change PKI user's password")),
-            AuthMode::None => AdminCommand::write_field_str(&mut conn, OLD_PASSWORD, ""),
+            AuthMode::None => AdminCommand::write_field_str(&mut conn, OLD_PASSWORD, "")?,
         }
 
-        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?);
+        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?)?;
 
         AdminCommand::execute(policy, conn).await?;
         cluster.update_password(user, password)
@@ -742,23 +742,23 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, CREATE_ROLE, field_count);
-        AdminCommand::write_field_str(&mut conn, ROLE, role_name);
+        AdminCommand::write_header(&mut conn, CREATE_ROLE, field_count)?;
+        AdminCommand::write_field_str(&mut conn, ROLE, role_name)?;
 
         if !privileges.is_empty() {
             AdminCommand::write_privileges(&mut conn, privileges)?;
         }
 
         if !allowlist.is_empty() {
-            AdminCommand::write_allowlist(&mut conn, allowlist);
+            AdminCommand::write_allowlist(&mut conn, allowlist)?;
         }
 
         if read_quota > 0 {
-            AdminCommand::write_field_u32(&mut conn, READ_QUOTA, read_quota);
+            AdminCommand::write_field_u32(&mut conn, READ_QUOTA, read_quota)?;
         }
 
         if write_quota > 0 {
-            AdminCommand::write_field_u32(&mut conn, WRITE_QUOTA, write_quota);
+            AdminCommand::write_field_u32(&mut conn, WRITE_QUOTA, write_quota)?;
         }
 
         AdminCommand::execute(policy, conn).await
@@ -774,8 +774,8 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, DROP_ROLE, 1);
-        AdminCommand::write_field_str(&mut conn, ROLE, role_name);
+        AdminCommand::write_header(&mut conn, DROP_ROLE, 1)?;
+        AdminCommand::write_field_str(&mut conn, ROLE, role_name)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -791,8 +791,8 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, GRANT_PRIVILEGES, 2);
-        AdminCommand::write_field_str(&mut conn, ROLE, role_name);
+        AdminCommand::write_header(&mut conn, GRANT_PRIVILEGES, 2)?;
+        AdminCommand::write_field_str(&mut conn, ROLE, role_name)?;
         AdminCommand::write_privileges(&mut conn, privileges)?;
 
         AdminCommand::execute(policy, conn).await
@@ -809,8 +809,8 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, REVOKE_PRIVILEGES, 2);
-        AdminCommand::write_field_str(&mut conn, ROLE, role_name);
+        AdminCommand::write_header(&mut conn, REVOKE_PRIVILEGES, 2)?;
+        AdminCommand::write_field_str(&mut conn, ROLE, role_name)?;
         AdminCommand::write_privileges(&mut conn, privileges)?;
 
         AdminCommand::execute(policy, conn).await
@@ -832,10 +832,10 @@ impl AdminCommand {
         // one field, not two with an empty second. Sending an empty allowlist field made the server
         // answer `InvalidAllowlist` (73), so a role's allowlist could be set and never removed.
         let field_count = if allowlist.is_empty() { 1 } else { 2 };
-        AdminCommand::write_header(&mut conn, SET_ALLOWLIST, field_count);
-        AdminCommand::write_field_str(&mut conn, ROLE, role_name);
+        AdminCommand::write_header(&mut conn, SET_ALLOWLIST, field_count)?;
+        AdminCommand::write_field_str(&mut conn, ROLE, role_name)?;
         if !allowlist.is_empty() {
-            AdminCommand::write_allowlist(&mut conn, allowlist);
+            AdminCommand::write_allowlist(&mut conn, allowlist)?;
         }
 
         AdminCommand::execute(policy, conn).await
@@ -853,10 +853,10 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, SET_QUOTAS, 3);
-        AdminCommand::write_field_str(&mut conn, ROLE, role_name);
-        AdminCommand::write_field_u32(&mut conn, READ_QUOTA, read_quota);
-        AdminCommand::write_field_u32(&mut conn, WRITE_QUOTA, write_quota);
+        AdminCommand::write_header(&mut conn, SET_QUOTAS, 3)?;
+        AdminCommand::write_field_str(&mut conn, ROLE, role_name)?;
+        AdminCommand::write_field_u32(&mut conn, READ_QUOTA, read_quota)?;
+        AdminCommand::write_field_u32(&mut conn, WRITE_QUOTA, write_quota)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -872,9 +872,9 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, GRANT_ROLES, 2);
-        AdminCommand::write_field_str(&mut conn, USER, user);
-        AdminCommand::write_roles(&mut conn, roles);
+        AdminCommand::write_header(&mut conn, GRANT_ROLES, 2)?;
+        AdminCommand::write_field_str(&mut conn, USER, user)?;
+        AdminCommand::write_roles(&mut conn, roles)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -890,9 +890,9 @@ impl AdminCommand {
 
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        AdminCommand::write_header(&mut conn, REVOKE_ROLES, 2);
-        AdminCommand::write_field_str(&mut conn, USER, user);
-        AdminCommand::write_roles(&mut conn, roles);
+        AdminCommand::write_header(&mut conn, REVOKE_ROLES, 2)?;
+        AdminCommand::write_field_str(&mut conn, USER, user)?;
+        AdminCommand::write_roles(&mut conn, roles)?;
 
         AdminCommand::execute(policy, conn).await
     }
@@ -909,10 +909,10 @@ impl AdminCommand {
         conn.buffer.reset_offset();
 
         if let Some(user) = user {
-            AdminCommand::write_header(&mut conn, QUERY_USERS, 1);
-            AdminCommand::write_field_str(&mut conn, USER, user);
+            AdminCommand::write_header(&mut conn, QUERY_USERS, 1)?;
+            AdminCommand::write_field_str(&mut conn, USER, user)?;
         } else {
-            AdminCommand::write_header(&mut conn, QUERY_USERS, 0);
+            AdminCommand::write_header(&mut conn, QUERY_USERS, 0)?;
         }
 
         AdminCommand::read_users(policy, conn).await
@@ -930,10 +930,10 @@ impl AdminCommand {
         conn.buffer.reset_offset();
 
         if let Some(role) = role {
-            AdminCommand::write_header(&mut conn, QUERY_ROLES, 1);
-            AdminCommand::write_field_str(&mut conn, ROLE, role);
+            AdminCommand::write_header(&mut conn, QUERY_ROLES, 1)?;
+            AdminCommand::write_field_str(&mut conn, ROLE, role)?;
         } else {
-            AdminCommand::write_header(&mut conn, QUERY_ROLES, 0);
+            AdminCommand::write_header(&mut conn, QUERY_ROLES, 0)?;
         }
 
         AdminCommand::read_roles(policy, conn).await
@@ -947,8 +947,9 @@ impl AdminCommand {
         conn.buffer.write_u64(size as u64);
     }
 
-    fn write_header(conn: &mut Connection, command: u8, field_count: u8) {
+    fn write_header(conn: &mut Connection, command: u8, field_count: u8) -> Result<()> {
         conn.buffer.data_offset = 8;
+        conn.buffer.reserve(HEADER_REMAINING)?;
         conn.buffer.write_u8(0);
         conn.buffer.write_u8(0);
         conn.buffer.write_u8(command);
@@ -958,40 +959,52 @@ impl AdminCommand {
         for _ in 0..(16 - 4) {
             conn.buffer.write_u8(0);
         }
+        Ok(())
     }
 
-    fn write_field_header(conn: &mut Connection, id: u8, size: usize) {
-        conn.buffer.write_u32(size as u32 + 1);
+    /// The header of a field of `size` bytes, after making room for the
+    /// whole field: an admin command is written in one pass into a buffer
+    /// nobody sized for it.
+    fn write_field_header(conn: &mut Connection, id: u8, size: usize) -> Result<()> {
+        let declared = u32::try_from(size + 1)
+            .map_err(|_| Error::invalid_argument(format!("An admin field of {size} bytes")))?;
+        conn.buffer.reserve(4 + size + 1)?;
+        conn.buffer.write_u32(declared);
         conn.buffer.write_u8(id);
+        Ok(())
     }
 
-    fn write_field_str(conn: &mut Connection, id: u8, s: &str) {
-        AdminCommand::write_field_header(conn, id, s.len());
+    fn write_field_str(conn: &mut Connection, id: u8, s: &str) -> Result<()> {
+        AdminCommand::write_field_header(conn, id, s.len())?;
         conn.buffer.write_str(s);
+        Ok(())
     }
 
-    fn write_field_u32(conn: &mut Connection, id: u8, v: u32) {
-        AdminCommand::write_field_header(conn, id, 4);
+    fn write_field_u32(conn: &mut Connection, id: u8, v: u32) -> Result<()> {
+        AdminCommand::write_field_header(conn, id, 4)?;
         conn.buffer.write_u32(v);
+        Ok(())
     }
 
-    fn write_field_bytes(conn: &mut Connection, id: u8, b: &[u8]) {
-        AdminCommand::write_field_header(conn, id, b.len());
+    fn write_field_bytes(conn: &mut Connection, id: u8, b: &[u8]) -> Result<()> {
+        AdminCommand::write_field_header(conn, id, b.len())?;
         conn.buffer.write_bytes(b);
+        Ok(())
     }
 
-    fn write_roles(conn: &mut Connection, roles: &[&str]) {
+    fn write_roles(conn: &mut Connection, roles: &[&str]) -> Result<()> {
         let mut size = 1;
         for role in roles {
             size += role.len() + 1; // size + len
         }
 
-        AdminCommand::write_field_header(conn, ROLES, size);
+        AdminCommand::write_field_header(conn, ROLES, size)?;
         conn.buffer.write_u8(roles.len() as u8);
         for role in roles {
             conn.buffer.write_u8(role.len() as u8);
             conn.buffer.write_str(role);
         }
+        Ok(())
     }
 
     fn write_privileges(conn: &mut Connection, privileges: &[Privilege]) -> Result<()> {
@@ -1028,7 +1041,7 @@ impl AdminCommand {
             }
         }
 
-        AdminCommand::write_field_header(conn, PRIVILEGES, size);
+        AdminCommand::write_field_header(conn, PRIVILEGES, size)?;
         conn.buffer.write_u8(privileges.len() as u8);
 
         for prev in privileges {
@@ -1063,12 +1076,12 @@ impl AdminCommand {
     ///   `READ_QUOTA`, so the addresses arrived where a quota was expected.
     /// - `comma` was left `true` by the size loop, so the write loop emitted a **leading** comma —
     ///   which the seeded `size = 1` then accounted for, hiding the mistake.
-    fn write_allowlist(conn: &mut Connection, allowlist: &[&str]) {
+    fn write_allowlist(conn: &mut Connection, allowlist: &[&str]) -> Result<()> {
         // The commas are the separators, so there is one fewer of them than there are addresses.
         let size: usize = allowlist.iter().map(|address| address.len()).sum::<usize>()
             + allowlist.len().saturating_sub(1);
 
-        AdminCommand::write_field_header(conn, WHITELIST, size);
+        AdminCommand::write_field_header(conn, WHITELIST, size)?;
 
         for (index, address) in allowlist.iter().enumerate() {
             if index > 0 {
@@ -1076,6 +1089,7 @@ impl AdminCommand {
             }
             conn.buffer.write_str(address);
         }
+        Ok(())
     }
 
     /// Hash and return the password.
@@ -1344,5 +1358,82 @@ mod tests {
         reply[count_at] = 3;
         let err = parse(reply).await.expect_err("a count past the field is refused");
         assert!(matches!(err.kind(), crate::ErrorKind::BadResponse), "{err}");
+    }
+
+    async fn connection() -> crate::net::Connection {
+        let mut conn = crate::net::Connection::new(
+            &crate::Host::new("127.0.0.1", 0),
+            &crate::ClientPolicy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        // As every admin command starts.
+        conn.buffer.resize_buffer(1024).unwrap();
+        conn.buffer.reset_offset();
+        conn
+    }
+
+    /// The fields of the admin request written into `conn`, read the way
+    /// the server reads them: as many as the header counts, each of the
+    /// length it declares, ending where the request ends.
+    fn written(conn: &crate::net::Connection) -> Vec<(u8, Vec<u8>)> {
+        let bytes = &conn.buffer.data_buffer[..conn.buffer.data_offset];
+        let count = bytes[11];
+        let mut at = super::HEADER_SIZE;
+        let mut fields = Vec::new();
+        for _ in 0..count {
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            assert!(size >= 1, "a field of size 0");
+            fields.push((bytes[at + 4], bytes[at + 5..at + 4 + size].to_vec()));
+            at += 4 + size;
+        }
+        assert_eq!(at, bytes.len(), "the fields end where the request ends");
+        fields
+    }
+
+    /// An admin command is written into a buffer of 1024 bytes that nobody
+    /// sized for it. One that needs more gets more.
+    #[aerospike_macro::test]
+    async fn an_admin_command_larger_than_its_first_buffer_is_written() {
+        use crate::{Privilege, PrivilegeCode};
+
+        let mut conn = connection().await;
+        let role = "r".repeat(200);
+        let privileges: Vec<Privilege> = (0..200)
+            .map(|_| Privilege {
+                code: PrivilegeCode::ReadWrite,
+                namespace: Some("n".repeat(30)),
+                set_name: Some("s".repeat(60)),
+            })
+            .collect();
+        let addresses: Vec<String> = (0..300).map(|i| format!("10.20.{i}.0/24")).collect();
+        let allowlist: Vec<&str> = addresses.iter().map(String::as_str).collect();
+
+        AdminCommand::write_header(&mut conn, super::CREATE_ROLE, 3).unwrap();
+        AdminCommand::write_field_str(&mut conn, super::ROLE, &role).unwrap();
+        AdminCommand::write_privileges(&mut conn, &privileges).unwrap();
+        AdminCommand::write_allowlist(&mut conn, &allowlist).unwrap();
+
+        let fields = written(&conn);
+        assert_eq!(fields[0], (super::ROLE, role.into_bytes()));
+        assert_eq!(fields[1].0, super::PRIVILEGES);
+        assert_eq!(fields[1].1.len(), 1 + 200 * (1 + 1 + 30 + 1 + 60));
+        assert_eq!(fields[2], (super::WHITELIST, addresses.join(",").into_bytes()));
+    }
+
+    /// The clear password of an external login is as long as its user made
+    /// it, a token of some kilobytes included.
+    #[aerospike_macro::test]
+    async fn a_login_with_a_long_password_is_written() {
+        let mut conn = connection().await;
+        let password = "p".repeat(5000);
+        AdminCommand::write_header(&mut conn, super::LOGIN, 3).unwrap();
+        AdminCommand::write_field_str(&mut conn, super::USER, "ann").unwrap();
+        AdminCommand::write_field_bytes(&mut conn, super::CREDENTIAL, &[7; 60]).unwrap();
+        AdminCommand::write_field_str(&mut conn, super::CLEAR_PASSWORD, &password).unwrap();
+
+        let fields = written(&conn);
+        assert_eq!(fields[2], (super::CLEAR_PASSWORD, password.into_bytes()));
     }
 }

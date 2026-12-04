@@ -447,6 +447,16 @@ impl Buffer {
         })
     }
 
+    /// Room for `more` bytes at the cursor, keeping what is written. For a
+    /// writer that does not add up the size of its request first.
+    pub(crate) fn reserve(&mut self, more: usize) -> Result<()> {
+        let end = self.data_offset.saturating_add(more);
+        if end > self.data_buffer.len() {
+            self.resize_buffer(end)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn resize_buffer(&mut self, size: usize) -> Result<()> {
         // Corrupted data streams can result in a huge length.
         // Do a sanity check here.

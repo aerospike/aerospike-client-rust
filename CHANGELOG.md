@@ -282,6 +282,10 @@
     commands that verify, roll forward, roll back and close a transaction and that add keys to its
     monitor were malformed: their header was written at a fixed place and not after the room kept
     for compression. They are now written like every other command.
+  * [CLIENT-6132] An admin command larger than 1024 bytes made the client panic with an
+    out-of-bounds write: a login with a long external password or token, a role with many
+    privileges or a long allowlist, a long user or role name. The command is now given the room
+    it needs.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
