@@ -1,0 +1,163 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! The rounds of a query or a scan, against nodes that answer each request
+//! the way a test scripted.
+//!
+//! The fake nodes are the ones of `retry_steps`. A fake holds records by
+//! partition and answers a query with the ones asked for, each partition
+//! from where the request resumes it; or it answers with the rows a test
+//! gives it, closes the connection in the middle, or says that it does not
+//! serve a partition. It keeps what every request asked for. No Aerospike
+//! server is needed.
+
+
+use aerospike::{Bins, Client, Error, PartitionFilter, QueryPolicy, Statement};
+use futures::StreamExt;
+
+use super::retry_steps::{client, split, Act, Asked, Fake, Row, Stream};
+
+const PARAMETER_ERROR: u8 = 4;
+
+/// A policy with this many rounds after the first and no sleep between them.
+fn rounds(max_retries: usize) -> QueryPolicy {
+    let mut policy = QueryPolicy::default();
+    policy.base_policy.max_retries = max_retries;
+    policy.base_policy.sleep_between_retries = 0;
+    policy.base_policy.socket_timeout = 1000;
+    policy
+}
+
+fn scan() -> Statement {
+    Statement::new("test", "s", Bins::All)
+}
+
+/// What a query gave its caller: the records by partition and number in the
+/// order they came, the errors, and the cursor it left.
+struct Outcome {
+    records: Vec<(u16, u8)>,
+    errors: Vec<Error>,
+    cursor: PartitionFilter,
+}
+
+/// Runs a query to its end and takes everything it gives.
+async fn run(client: &Client, policy: &QueryPolicy, filter: PartitionFilter) -> Outcome {
+    let recordset = client.query(policy, filter, scan()).await.expect("the query starts");
+    let mut stream = recordset.into_stream();
+    let (mut records, mut errors) = (Vec::new(), Vec::new());
+    while let Some(next) = stream.next().await {
+        match next {
+            Ok(record) => {
+                let digest = record.key.expect("a key").digest();
+                records.push((u16::from_le_bytes([digest[0], digest[1]]), digest[2]));
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    let cursor = stream.partition_filter().expect("the query is over");
+    Outcome { records, errors, cursor }
+}
+
+fn sorted(mut records: Vec<(u16, u8)>) -> Vec<(u16, u8)> {
+    records.sort_unstable();
+    records
+}
+
+// ---------------------------------------------------------------------------
+// A query that nothing disturbs
+// ---------------------------------------------------------------------------
+
+/// Every record a node holds comes once, and the cursor says the query is
+/// done.
+#[aerospike_macro::test]
+async fn a_scan_gives_every_record_once() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 3);
+    let client = client(&[&node]).await;
+    let outcome = run(&client, &rounds(0), PartitionFilter::all()).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(sorted(outcome.records), [(3, 1), (3, 2), (7, 1), (7, 2), (7, 3)]);
+    assert!(outcome.cursor.done());
+    let asked = node.queries();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].full.len(), asked[0].after.len(), asked[0].max), (4096, 0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// A node that fails for good
+// ---------------------------------------------------------------------------
+
+/// One node answers the query with an error that no other round gets past.
+/// The caller gets the error, and the cursor does not say the query is
+/// done: the partitions of that node were not read.
+#[aerospike_macro::test]
+async fn a_query_a_node_refused_is_not_done() {
+    let (most, one) = split(9).await;
+    most.hold(3, 2);
+    one.hold(9, 2);
+    one.stream(Stream::Rows(vec![Row::End(PARAMETER_ERROR)]));
+    let client = client(&[&most, &one]).await;
+    let outcome = run(&client, &rounds(2), PartitionFilter::all()).await;
+    assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+    assert_eq!(sorted(outcome.records), [(3, 1), (3, 2)]);
+    assert!(!outcome.cursor.done(), "the cursor of a query that failed on a node says done");
+
+    // A query from that cursor reads what the first did not.
+    let again = run(&client, &rounds(2), outcome.cursor).await;
+    assert!(again.errors.is_empty(), "{:?}", again.errors);
+    assert_eq!(sorted(again.records), [(9, 1), (9, 2)]);
+    assert!(again.cursor.done());
+}
+
+// ---------------------------------------------------------------------------
+// A node that fails and another round
+// ---------------------------------------------------------------------------
+
+/// A node's answer is cut off after some of its records. The next round
+/// asks for each partition after the last record that came, and every
+/// record comes once.
+#[aerospike_macro::test]
+async fn a_round_after_a_cut_resumes_after_the_last_record() {
+    for cut in 0..=5 {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        node.hold(3, 2).hold(7, 3);
+        node.stream(Stream::Held { cut: Some(cut), unavailable: Vec::new() });
+        let client = client(&[&node]).await;
+        let outcome = run(&client, &rounds(2), PartitionFilter::by_range(0, 16)).await;
+        assert!(outcome.errors.is_empty(), "cut {cut}: {:?}", outcome.errors);
+        assert_eq!(sorted(outcome.records), [(3, 1), (3, 2), (7, 1), (7, 2), (7, 3)], "cut {cut}");
+        assert!(outcome.cursor.done(), "cut {cut}");
+        assert_eq!(node.queries().len(), 2, "cut {cut}");
+    }
+}
+
+/// A partition a node does not serve is asked of the other node in the next
+/// round, and only that partition.
+#[aerospike_macro::test]
+async fn a_partition_a_node_does_not_serve_is_asked_of_the_next() {
+    let (master, replica) = super::retry_steps::pair().await;
+    master.hold(3, 2).hold(7, 3);
+    replica.hold(3, 2).hold(7, 3);
+    master.stream(Stream::Held { cut: None, unavailable: vec![7] });
+    let client = client(&[&master, &replica]).await;
+    let mut policy = rounds(2);
+    policy.base_policy.replica = aerospike::Replica::Sequence;
+    let outcome = run(&client, &policy, PartitionFilter::by_range(0, 16)).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(sorted(outcome.records), [(3, 1), (3, 2), (7, 1), (7, 2), (7, 3)]);
+    assert!(outcome.cursor.done());
+    assert_eq!(master.queries().len(), 1);
+    assert_eq!(replica.queries(), [Asked { full: vec![7], after: Vec::new(), max: 0 }]);
+}

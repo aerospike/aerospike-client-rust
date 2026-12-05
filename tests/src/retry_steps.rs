@@ -78,6 +78,127 @@ pub(super) enum Act {
     Versioned(u8, u8),
 }
 
+/// A row of a fake's answer to a query or a scan.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Row {
+    /// A record of this partition. The number tells the records of a
+    /// partition apart and gives their order.
+    Record(u16, u8),
+    /// The partition is done, with this result code: 0, or 11 when the node
+    /// cannot serve it.
+    Done(u16, u8),
+    /// The last message of the answer, with this result code.
+    End(u8),
+    /// The connection is closed here.
+    Cut,
+}
+
+/// How a fake answers one query or scan.
+#[derive(Clone, Debug)]
+pub(super) enum Stream {
+    /// These rows.
+    Rows(Vec<Row>),
+    /// The records the fake holds of the partitions asked for, each
+    /// partition from where the request resumes it, up to the number of
+    /// records the request allows. `cut`: the connection is closed after
+    /// this many records. `unavailable`: these partitions are answered as
+    /// not served by this node.
+    Held { cut: Option<usize>, unavailable: Vec<u16> },
+}
+
+/// The digest of record `n` of a partition.
+pub(super) fn digest_of(partition: u16, n: u8) -> [u8; 20] {
+    let mut digest = [0u8; 20];
+    digest[..2].copy_from_slice(&partition.to_le_bytes());
+    digest[2] = n;
+    digest
+}
+
+/// What a query or a scan asked a node for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Asked {
+    /// The partitions asked for from their start.
+    pub(super) full: Vec<u16>,
+    /// The partitions asked for after a record: the partition and the number
+    /// of that record.
+    pub(super) after: Vec<(u16, u8)>,
+    /// The most records the node may send; 0 is no limit.
+    pub(super) max: u64,
+}
+
+fn asked_of(payload: &[u8]) -> Asked {
+    let mut asked = Asked { full: Vec::new(), after: Vec::new(), max: 0 };
+    let fields = u16::from_be_bytes([payload[18], payload[19]]);
+    let mut at = 22;
+    for _ in 0..fields {
+        let len = u32::from_be_bytes(payload[at..at + 4].try_into().unwrap()) as usize;
+        let (kind, data) = (payload[at + 4], &payload[at + 5..at + 4 + len]);
+        match kind {
+            11 => asked.full = data.chunks(2).map(|id| u16::from_le_bytes([id[0], id[1]])).collect(),
+            12 => {
+                asked.after = data
+                    .chunks(20)
+                    .map(|digest| (u16::from_le_bytes([digest[0], digest[1]]) & 4095, digest[2]))
+                    .collect();
+            }
+            13 => asked.max = u64::from_be_bytes(data.try_into().unwrap()),
+            _ => {}
+        }
+        at += 4 + len;
+    }
+    asked
+}
+
+/// A record row: a header and the three fields of a key.
+fn record_row(partition: u16, n: u8) -> Vec<u8> {
+    let mut row = header(0, 0, 0);
+    row[19] = 3;
+    row.extend_from_slice(&[0, 0, 0, 21, 4]);
+    row.extend_from_slice(&digest_of(partition, n));
+    row.extend_from_slice(&[0, 0, 0, 5, 0]);
+    row.extend_from_slice(b"test");
+    row.extend_from_slice(&[0, 0, 0, 2, 1, b's']);
+    row
+}
+
+/// A partition-done row: the partition travels as the generation.
+fn done_row(partition: u16, code: u8) -> Vec<u8> {
+    let mut row = header(code, 4, 0);
+    row[6..10].copy_from_slice(&u32::from(partition).to_be_bytes());
+    row
+}
+
+/// The rows of an answer from what a fake holds.
+fn held_rows(held: &HashMap<u16, u8>, asked: &Asked, cut: Option<usize>, unavailable: &[u16]) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut sent = 0usize;
+    let parts = asked.full.iter().map(|id| (*id, 0u8)).chain(asked.after.iter().copied());
+    'parts: for (id, after) in parts {
+        if unavailable.contains(&id) {
+            rows.push(Row::Done(id, 11));
+            continue;
+        }
+        for n in after + 1..=held.get(&id).copied().unwrap_or(0) {
+            if cut == Some(sent) {
+                rows.push(Row::Cut);
+                return rows;
+            }
+            if asked.max > 0 && sent as u64 == asked.max {
+                break 'parts;
+            }
+            rows.push(Row::Record(id, n));
+            sent += 1;
+        }
+        rows.push(Row::Done(id, 0));
+    }
+    if cut.is_some_and(|cut| cut >= sent) {
+        rows.push(Row::Cut);
+        return rows;
+    }
+    rows.push(Row::End(0));
+    rows
+}
+
 /// A command as a fake received it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Seen {
@@ -93,7 +214,9 @@ pub(super) struct Seen {
 fn kind_of(payload: &[u8]) -> &'static str {
     let (info1, info2, info4) = (payload[1], payload[2], payload[4]);
     let holds = |text: &[u8]| payload.windows(text.len()).any(|w| w == text);
-    if info1 & 8 != 0 {
+    if payload[3] & 4 != 0 && info1 & 1 != 0 {
+        "query"
+    } else if info1 & 8 != 0 {
         "batch"
     } else if info4 & 1 != 0 {
         "verify"
@@ -122,6 +245,13 @@ struct Script {
     next: VecDeque<Act>,
     /// The answer once `next` is empty.
     then: Option<Act>,
+    /// The answers to the next queries and scans, in order. One with no
+    /// answer scripted gets what the fake holds.
+    streams: VecDeque<Stream>,
+    /// The records the fake holds: how many, by partition.
+    held: HashMap<u16, u8>,
+    /// What the queries and scans asked for, in order.
+    queries: Vec<Asked>,
 }
 
 /// A server on the loopback that answers the tend from a table and every
@@ -191,7 +321,7 @@ impl Fake {
             table.insert(command.to_string(), value);
         }
         let table = Arc::new(Mutex::new(table));
-        let script = Arc::new(Mutex::new(Script { next: VecDeque::new(), then: Some(then) }));
+        let script = Arc::new(Mutex::new(Script { then: Some(then), ..Script::default() }));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -239,6 +369,37 @@ impl Fake {
                         } else {
                             let timeout = u32::from_be_bytes(payload[14..18].try_into().unwrap());
                             seen.lock().unwrap().push(Seen { at: Instant::now(), timeout, kind: kind_of(&payload) });
+                            if kind_of(&payload) == "query" {
+                                let rows = {
+                                    let mut script = script.lock().unwrap();
+                                    let asked = asked_of(&payload);
+                                    script.queries.push(asked.clone());
+                                    match script.streams.pop_front() {
+                                        Some(Stream::Rows(rows)) => rows,
+                                        Some(Stream::Held { cut, unavailable }) => {
+                                            held_rows(&script.held, &asked, cut, &unavailable)
+                                        }
+                                        None => held_rows(&script.held, &asked, None, &[]),
+                                    }
+                                };
+                                let mut body = Vec::new();
+                                let mut cut = false;
+                                for row in rows {
+                                    match row {
+                                        Row::Record(partition, n) => body.extend_from_slice(&record_row(partition, n)),
+                                        Row::Done(partition, code) => body.extend_from_slice(&done_row(partition, code)),
+                                        Row::End(code) => body.extend_from_slice(&header(code, 1, 0)),
+                                        Row::Cut => {
+                                            cut = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !body.is_empty() && sock.write_all(&framed(&body)).await.is_err() || cut {
+                                    return;
+                                }
+                                continue;
+                            }
                             let act = {
                                 let mut script = script.lock().unwrap();
                                 script.next.pop_front().or(script.then).expect("an answer is scripted")
@@ -325,6 +486,23 @@ impl Fake {
     pub(super) fn next(&self, acts: &[Act]) -> &Self {
         self.script.lock().unwrap().next.extend(acts.iter().copied());
         self
+    }
+
+    /// The answer to the next query or scan that has none yet.
+    pub(super) fn stream(&self, stream: Stream) -> &Self {
+        self.script.lock().unwrap().streams.push_back(stream);
+        self
+    }
+
+    /// The fake holds `records` records of `partition`.
+    pub(super) fn hold(&self, partition: u16, records: u8) -> &Self {
+        self.script.lock().unwrap().held.insert(partition, records);
+        self
+    }
+
+    /// What the queries and scans asked this node for, in order.
+    pub(super) fn queries(&self) -> Vec<Asked> {
+        self.script.lock().unwrap().queries.clone()
     }
 
     pub(super) fn then(&self, act: Act) -> &Self {

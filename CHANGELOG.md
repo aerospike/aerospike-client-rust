@@ -366,6 +366,11 @@
     fail with `ClientResultCode::TxnFailed` and send nothing while a command of the transaction
     is running or another commit or abort is; a command fails while a commit or an abort is
     running. Call them once the commands of the transaction are over.
+  * [CLIENT-6165] A query or a scan that one node answered with an error no other round gets
+    past (a parameter error, for one) left a cursor that said done. `PartitionFilter::done()` was
+    true, and a query resumed from that cursor skipped the partitions of that node. The query now
+    ends with that error when the round is over, as in the Java client, and its cursor is not
+    done.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

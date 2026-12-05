@@ -2410,6 +2410,8 @@ impl Client {
             let mut timed_out = false;
             let mut faulted = false;
             let mut top_k_stopped = false;
+            // A node failed in a way no other round gets past.
+            let mut failed = false;
             {
                 if let Err(e) = tracker.assign_partitions_to_nodes(&cluster, &namespace) {
                     sink.fatal(e).await;
@@ -2526,7 +2528,11 @@ impl Client {
                                     tracker.partition_error();
                                     err_sink.err(e).await;
                                 }
+                                // The query ends here, with this error, and
+                                // its cursor is not done: the partitions of
+                                // this node were not read to their end.
                                 NodeFailure::Fatal => {
+                                    failed = true;
                                     tracker.partition_error();
                                     err_sink.err(e).await;
                                 }
@@ -2550,7 +2556,9 @@ impl Client {
             };
 
             // A stopped Top-K sends no partial rows and runs no next round.
-            if top_k_stopped {
+            // Neither does a query a node failed for good: asking whether
+            // the round is complete would mark the cursor done.
+            if top_k_stopped || failed {
                 return;
             }
 
