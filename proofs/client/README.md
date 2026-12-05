@@ -318,6 +318,50 @@ the server's answer as its cause; Java throws the server's answer. And a write t
 with a result code and whose next try never left the client is in doubt, as in Java, although
 the one request sent was refused.
 
+### Server versions and feature gates (`aerospike-core/src/cluster/version_parser.rs`)
+
+A node says which build it runs when the client lets it in, and the client keeps the four
+numbers the build begins with as the node's `Version`. Everything that depends on the server's
+age is decided from it: whether the node is let in at all, how the info commands for indexes and
+background jobs are spelled, whether the client names itself to the node, and whether a vector
+or an ordered query may be sent to the cluster. Each feature has a gate, `Version::supports_*`,
+that compares with the release the feature came with. The reader of the build is written by hand
+over bytes, so that Kani can check it; it takes exactly what the pattern it replaced took. The
+tests named `version_steps::` are in `tests/src/version_steps.rs`, on the fake nodes of
+`retry_steps`: a node reports the build a test gives it, or none, and keeps every info command
+it was sent. They need no server.
+
+| Property | Harness or test |
+| --- | --- |
+| Two versions compare number by number from the major down, as the Java client compares them, and are equal only when their four numbers are | `versions_are_ordered_number_by_number_from_the_major_down` |
+| The order is transitive, for every three versions | `the_order_of_versions_is_transitive` |
+| A feature a server has, every later server has: no gate shuts again | `a_newer_server_passes_every_gate_an_older_one_passes` (all 19 gates) |
+| A server that has a feature has every feature of an earlier release | `a_server_with_a_feature_has_every_feature_of_an_earlier_release` |
+| Each gate opens at the release its feature came with and is shut on the version just before | test `every_gate_opens_at_the_release_the_feature_came_with` |
+| No build of up to nine bytes makes the reader fail; a build that does not begin with four numbers and three dots between them has no version | `a_build_that_does_not_begin_with_four_numbers_has_no_version`, tests `parse`, `oversized_components_are_errors_not_panics` |
+| The four numbers a build begins with are its version, whatever follows the fourth | `the_four_numbers_a_build_begins_with_are_its_version`, test `version_steps::the_version_of_a_node_is_the_four_numbers_its_build_begins_with` |
+| The reader takes what the pattern it replaced took, and reads the same numbers | test `the_reader_takes_what_the_pattern_it_replaced_took` (every string of up to seven of six characters, and the largest numbers) |
+| A node is let in only when it reports a build that can be read and is 4.9.0.3 or later | tests `version_steps::a_node_that_does_not_report_its_build_is_not_let_in`, `version_steps::a_node_too_old_or_with_no_readable_build_is_not_let_in` |
+| An info command is spelled for the node it is sent to, in a cluster of servers before and after 8.1: index creation, index removal, index status, job status | tests `version_steps::an_index_command_has_the_form_of_the_node_it_is_sent_to`, `the_status_command_has_the_form_the_node_knows`, `the_exists_command_has_the_form_the_node_knows`, `the_job_status_command_has_the_form_the_node_knows` (`task/`) |
+| The client names itself only to a node from 8.1 on | test `version_steps::the_client_names_itself_only_to_a_node_that_knows_the_command` |
+| A vector and an ordered query are refused before any request when one node of the cluster predates them | test `version_steps::a_vector_and_a_query_in_order_need_every_node_to_know_them` |
+
+The proofs and the tests were checked against 68 mutants and none survived. Among them is the
+fault that was fixed, put back: a node with no build let in. Thirty-eight are of the gates, each opened
+one version late and one release early. The others break the order of the fields, a gate that
+shuts again, the reader (an empty number, a missing dot, the base, the count of numbers), the
+spelling of each info command, and the three checks made of every node.
+
+Four things are as they were, on purpose, and are listed in `PROOFS_TODO.md`. The version of a
+node is read once, when the node is let in, as in the Java client: a server upgraded in place
+keeps its old version in the client until the node leaves the cluster and comes back. The client
+lets in servers from 4.9.0.3 on, as the Java client does, although it is documented for 6.4 and
+later and speaks the batch and query protocols of 6.0 to every node; the Java client falls back
+to the older protocols there. `IndexType::Numeric` and `IndexType::Integer` are sent as the
+caller gave them, where the Java client turns one into the other by the server's version; the
+server takes both names. And most gates are not asked inside the client at all: they are there
+for the caller, and an operation a server does not know is refused by that server.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of

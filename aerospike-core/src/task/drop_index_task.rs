@@ -16,7 +16,7 @@
 use crate::cluster::{Cluster, Node};
 use crate::errors::{Error, Result};
 use crate::task::{Status, Task};
-use crate::{AdminPolicy, Version};
+use crate::AdminPolicy;
 use std::sync::Arc;
 
 /// Struct for querying index creation status
@@ -42,7 +42,7 @@ impl DropIndexTask {
     fn build_command(node: &Arc<Node>, namespace: &str, index_name: &str) -> String {
         let node_version = node.version();
 
-        if node_version >= &Version::new(8, 1, 0, 0) {
+        if node_version.takes_info_commands_of_8_1() {
             format!("sindex-exists:namespace={namespace};indexname={index_name}")
         } else {
             format!("sindex-exists:ns={namespace};indexname={index_name}")
@@ -85,5 +85,21 @@ impl Task for DropIndexTask {
             }
         }
         Ok(Status::Complete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DropIndexTask;
+    use crate::cluster::node::test_node_with_version;
+    use crate::Version;
+    use std::sync::Arc;
+
+    /// A node from 8.1 on is asked with `namespace=`, an older one with `ns=`.
+    #[test]
+    fn the_exists_command_has_the_form_the_node_knows() {
+        let command = |version| DropIndexTask::build_command(&Arc::new(test_node_with_version(version)), "ns", "idx");
+        assert_eq!(command(Version::new(8, 0, u64::MAX, u64::MAX)), "sindex-exists:ns=ns;indexname=idx");
+        assert_eq!(command(Version::new(8, 1, 0, 0)), "sindex-exists:namespace=ns;indexname=idx");
     }
 }

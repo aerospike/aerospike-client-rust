@@ -16,7 +16,7 @@
 use crate::cluster::{Cluster, Node};
 use crate::errors::{Error, Result};
 use crate::task::{Status, Task};
-use crate::{AdminPolicy, Version};
+use crate::AdminPolicy;
 use std::sync::Arc;
 
 /// Struct for querying index creation status
@@ -38,7 +38,7 @@ impl IndexTask {
     }
 
     fn build_command(node: &Arc<Node>, namespace: &str, index_name: &str) -> String {
-        if node.version() >= &Version::new(8, 1, 0, 0) {
+        if node.version().takes_info_commands_of_8_1() {
             format!("sindex-stat:namespace={namespace};indexname={index_name}")
         } else {
             format!("sindex/{namespace}/{index_name}")
@@ -120,5 +120,22 @@ impl Task for IndexTask {
             }
         }
         Ok(Status::Complete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IndexTask;
+    use crate::cluster::node::test_node_with_version;
+    use crate::Version;
+    use std::sync::Arc;
+
+    /// A node from 8.1 on is asked with `sindex-stat`, an older one with the
+    /// path form it knows.
+    #[test]
+    fn the_status_command_has_the_form_the_node_knows() {
+        let command = |version| IndexTask::build_command(&Arc::new(test_node_with_version(version)), "ns", "idx");
+        assert_eq!(command(Version::new(8, 0, u64::MAX, u64::MAX)), "sindex/ns/idx");
+        assert_eq!(command(Version::new(8, 1, 0, 0)), "sindex-stat:namespace=ns;indexname=idx");
     }
 }

@@ -52,7 +52,6 @@ use crate::query::{
 use crate::task::{DropIndexTask, ExecuteTask, IndexTask, RegisterTask, UdfRemoveTask};
 use crate::txn::{AbortStatus, CommitStatus, Txn, TxnState};
 use crate::txn_roll::TxnRoll;
-use crate::Version;
 use crate::{
     BatchRecord, Bin, Bins, CollectionIndexType, IndexType, Key, Privilege, Record, Recordset,
     ResultCode, Role, Statement, UdfLang, User, Value,
@@ -2999,7 +2998,7 @@ impl Client {
     /// no bin, type, context or expression. This asynchronous server call
     /// returns before the index is built; wait on the returned task.
     ///
-    /// Requires server 8.1.2+ ([`Version::supports_set_index`]). The server
+    /// Requires server 8.1.2+ ([`Version::supports_set_index`](crate::Version::supports_set_index)). The server
     /// builds it through the sindex framework, so the `sindex-admin` role is
     /// enough — the older `set-config … enable-index=true` route needs
     /// `set-config`. Dropped with [`drop_index`](Self::drop_index) like any
@@ -3072,7 +3071,7 @@ impl Client {
         let mut cmd = String::with_capacity(1024);
         let node = self.cluster.get_random_node()?;
         let node_version = node.version();
-        if node_version >= &Version::new(8, 1, 0, 0) {
+        if node_version.takes_info_commands_of_8_1() {
             cmd.push_str("sindex-create:namespace=");
         } else {
             cmd.push_str("sindex-create:ns=");
@@ -3130,7 +3129,7 @@ impl Client {
 
         if bin_name.is_empty() {
             cmd.push_str(";type=");
-        } else if node_version >= &Version::new(8, 1, 0, 0) {
+        } else if node_version.takes_info_commands_of_8_1() {
             cmd.push_str(";bin=");
             cmd.push_str(bin_name);
             cmd.push_str(";type=");
@@ -3198,7 +3197,7 @@ impl Client {
 
         let mut cmd = String::with_capacity(100);
 
-        if node_version >= &Version::new(8, 1, 0, 0) {
+        if node_version.takes_info_commands_of_8_1() {
             cmd.push_str("sindex-delete:namespace=");
         } else {
             cmd.push_str("sindex-delete:ns=");
