@@ -23,7 +23,7 @@ use crate::operations::lists::{self, ListOrderType, ListPolicy, ListWriteFlags};
 use crate::operations::scalar;
 use crate::operations::Operation;
 use crate::policy::{BasePolicy, Expiration, WritePolicy};
-use crate::txn::{get_txn_monitor_key, Txn};
+use crate::txn::{get_txn_monitor_key, Running, Txn};
 use crate::{Bin, Key, Value};
 
 const BIN_NAME_ID: &str = "id";
@@ -41,33 +41,35 @@ const fn txn_ordered_list_policy() -> ListPolicy {
     }
 }
 
-/// Add a single write key to the transaction monitor record.
+/// Add a single write key to the transaction monitor record. The command is
+/// counted as running in the transaction until the guard is dropped.
 pub async fn add_key(
     cluster: Arc<Cluster>,
     policy: &BasePolicy,
     txn: &Arc<Txn>,
     cmd_key: &Key,
-) -> Result<()> {
-    txn.verify_command()?;
-    txn.set_namespace(&cmd_key.namespace)?;
+) -> Result<Running> {
+    let running = txn.prepare_read(&cmd_key.namespace)?;
 
     if txn.write_exists_for_key(cmd_key) {
-        return Ok(());
+        return Ok(running);
     }
 
     let ops = get_txn_ops(txn, cmd_key);
-    add_write_keys(cluster, policy, txn, &ops).await
+    add_write_keys(cluster, policy, txn, &ops).await?;
+    Ok(running)
 }
 
 /// Add write keys from batch records to the transaction monitor record.
-/// Only tracks keys for write operations (writes, deletes, UDFs).
+/// Only tracks keys for write operations (writes, deletes, UDFs). The batch
+/// is counted as running in the transaction until the guard is dropped.
 pub async fn add_keys_from_records(
     cluster: Arc<Cluster>,
     policy: &BasePolicy,
     txn: &Arc<Txn>,
     batch_ops: &[crate::batch::BatchOperation],
-) -> Result<()> {
-    txn.verify_command()?;
+) -> Result<Running> {
+    let running = txn.enter_command()?;
 
     let list_policy = txn_ordered_list_policy();
     let mut digest_values: Vec<Value> = Vec::with_capacity(batch_ops.len());
@@ -82,11 +84,12 @@ pub async fn add_keys_from_records(
 
     if digest_values.is_empty() {
         // Read-only batch doesn't need to add key digests.
-        return Ok(());
+        return Ok(running);
     }
 
     let ops = get_txn_ops_from_value_list(txn, list_policy, digest_values);
-    add_write_keys(cluster, policy, txn, &ops).await
+    add_write_keys(cluster, policy, txn, &ops).await?;
+    Ok(running)
 }
 
 fn get_txn_ops(txn: &Arc<Txn>, cmd_key: &Key) -> Vec<Operation> {

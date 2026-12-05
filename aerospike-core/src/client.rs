@@ -50,8 +50,9 @@ use crate::query::{
     StreamEntry, TopKAccumulator,
 };
 use crate::task::{DropIndexTask, ExecuteTask, IndexTask, RegisterTask, UdfRemoveTask};
-use crate::txn::{AbortStatus, CommitStatus, Txn, TxnState};
+use crate::txn::{AbortStatus, CommitStatus, Txn};
 use crate::txn_roll::TxnRoll;
+use crate::txn_rules::{abort_plan, commit_plan, AbortPlan, CommitPlan};
 use crate::{
     BatchRecord, Bin, Bins, CollectionIndexType, IndexType, Key, Privilege, Record, Recordset,
     ResultCode, Role, Statement, UdfLang, User, Value,
@@ -755,9 +756,10 @@ impl Client {
     ) -> Result<Record> {
         let policy = self.cluster.resolve_read(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            txn.prepare_read(&key.namespace)?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(txn.prepare_read(&key.namespace)?),
+            None => None,
+        };
         let bins = bins.into();
         let mut command = ReadCommand::new(policy, self.cluster.clone(), key, bins);
         command.execute().await?;
@@ -846,15 +848,18 @@ impl Client {
     pub async fn batch(&self, policy: &BatchPolicy, ops: &mut [BatchOperation]) -> Result<()> {
         let policy = self.cluster.resolve_batch(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_keys_from_records(
-                self.cluster.clone(),
-                &policy.base_policy,
-                txn,
-                ops,
-            )
-            .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_keys_from_records(
+                    self.cluster.clone(),
+                    &policy.base_policy,
+                    txn,
+                    ops,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         let executor = BatchExecutor::new(self.cluster.clone());
         executor.execute(policy, ops).await
     }
@@ -903,15 +908,18 @@ impl Client {
 
         let policy = self.cluster.resolve_batch(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_keys_from_records(
-                self.cluster.clone(),
-                &policy.base_policy,
-                txn,
-                ops,
-            )
-            .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_keys_from_records(
+                    self.cluster.clone(),
+                    &policy.base_policy,
+                    txn,
+                    ops,
+                )
+                .await?,
+            ),
+            None => None,
+        };
 
         let hook = Arc::new(crate::batch::BatchHook::new(
             Box::new(move |idx, row| Box::pin(on_row(idx, row))),
@@ -988,10 +996,13 @@ impl Client {
     pub async fn put(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = WriteCommand::new(
             policy,
             self.cluster.clone(),
@@ -1048,10 +1059,13 @@ impl Client {
     pub async fn add(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command =
             WriteCommand::new(policy, self.cluster.clone(), key, bins, OperationType::Incr);
         command.execute().await
@@ -1098,10 +1112,13 @@ impl Client {
     pub async fn append(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = WriteCommand::new(
             policy,
             self.cluster.clone(),
@@ -1149,10 +1166,13 @@ impl Client {
     pub async fn prepend(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = WriteCommand::new(
             policy,
             self.cluster.clone(),
@@ -1207,10 +1227,13 @@ impl Client {
     pub async fn delete(&self, policy: &WritePolicy, key: &Key) -> Result<bool> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = DeleteCommand::new(policy, self.cluster.clone(), key);
         command.execute().await?;
         Ok(command.existed)
@@ -1255,10 +1278,13 @@ impl Client {
     pub async fn touch(&self, policy: &WritePolicy, key: &Key) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = TouchCommand::new(policy, self.cluster.clone(), key);
         command.execute().await
     }
@@ -1301,9 +1327,10 @@ impl Client {
     pub async fn exists(&self, policy: &ReadPolicy, key: &Key) -> Result<bool> {
         let policy = self.cluster.resolve_read(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            txn.prepare_read(&key.namespace)?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(txn.prepare_read(&key.namespace)?),
+            None => None,
+        };
         let mut command = ExistsCommand::new(policy, self.cluster.clone(), key);
         command.execute().await?;
         Ok(command.exists)
@@ -1377,17 +1404,17 @@ impl Client {
         }
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            // Only a write joins the transaction monitor; a read-only operate
-            // is prepared like a get, with no monitor round trip and no write
-            // intent recorded for a key that is not written. As in Java.
-            if ops.iter().any(Operation::is_write) {
+        // Only a write joins the transaction monitor; a read-only operate
+        // is prepared like a get, with no monitor round trip and no write
+        // intent recorded for a key that is not written. As in Java.
+        let _running = match &policy.base_policy.txn {
+            Some(txn) if ops.iter().any(Operation::is_write) => Some(
                 crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                    .await?;
-            } else {
-                txn.prepare_read(&key.namespace)?;
-            }
-        }
+                    .await?,
+            ),
+            Some(txn) => Some(txn.prepare_read(&key.namespace)?),
+            None => None,
+        };
         let mut command = OperateCommand::new(policy, self.cluster.clone(), key, ops);
         command.execute().await?;
         Ok(command.read_command.record.unwrap())
@@ -1657,10 +1684,13 @@ impl Client {
         let policy = policy.as_ref();
         // A UDF call is a write: its key joins the transaction monitor before
         // the call, as a put's does.
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = ExecuteUdfCommand::new(
             policy,
             self.cluster.clone(),
@@ -3896,6 +3926,8 @@ impl Client {
     /// to call `commit` again. If the retry finds the server already marked
     /// the transaction roll-forward, it completes the roll and returns
     /// `AlreadyCommitted`.
+    ///
+    /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn commit(&self, txn: &Arc<Txn>) -> Result<CommitStatus> {
         self.commit_with_policies(&TxnVerifyPolicy::default(), &TxnRollPolicy::default(), txn)
             .await
@@ -3914,19 +3946,23 @@ impl Client {
         let roll_policy = self.cluster.resolve_txn_roll(roll_policy);
         let roll_policy = roll_policy.as_ref();
 
+        // One commit or abort at a time, and none beside a command of the
+        // transaction: a write that is answered after the roll would be left
+        // as it is. Held until this call is over or its future is dropped.
+        let _ending = txn.enter_end()?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
-        match txn.state() {
-            TxnState::Open => {
+        match commit_plan(txn.state()) {
+            CommitPlan::Verify => {
                 tr.verify(verify_policy, roll_policy).await?;
                 tr.commit(roll_policy).await
             }
             // A verified transaction goes straight to the roll-forward mark.
             // That is also the only recovery path after an in-doubt commit
             // failure: the verify already passed, so the commit is retried.
-            TxnState::Verified | TxnState::CommitFailed => tr.commit(roll_policy).await,
-            TxnState::Committed => Ok(CommitStatus::AlreadyCommitted),
-            TxnState::Aborted => Err(Error::server_error_with_message(
+            CommitPlan::Mark => tr.commit(roll_policy).await,
+            CommitPlan::AlreadyCommitted => Ok(CommitStatus::AlreadyCommitted),
+            CommitPlan::RefuseAborted => Err(Error::server_error_with_message(
                 ResultCode::MrtAborted,
                 "Transaction already aborted",
             )),
@@ -3948,6 +3984,8 @@ impl Client {
     ///
     /// # Arguments
     /// * `txn` - The transaction to abort (wrapped in `Arc`).
+    ///
+    /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn abort(&self, txn: &Arc<Txn>) -> Result<AbortStatus> {
         self.abort_with_policy(&TxnRollPolicy::default(), txn).await
     }
@@ -3962,21 +4000,23 @@ impl Client {
         let roll_policy = self.cluster.resolve_txn_roll(roll_policy);
         let roll_policy = roll_policy.as_ref();
 
+        // As for a commit: one at a time, and none beside a command.
+        let _ending = txn.enter_end()?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
-        match txn.state() {
-            TxnState::Open | TxnState::Verified => tr.abort(roll_policy).await,
+        match abort_plan(txn.state()) {
+            AbortPlan::RollBack => tr.abort(roll_policy).await,
             // The roll-forward mark may have reached the server: rolling back
             // now could discard writes it is committing. Only a commit retry
             // can resolve the transaction from here.
-            TxnState::CommitFailed => {
+            AbortPlan::RefuseCommitFailed => {
                 Err(Error::txn_failed(crate::txn::COMMIT_FAILED_ABORT_MESSAGE))
             }
-            TxnState::Committed => Err(Error::server_error_with_message(
+            AbortPlan::RefuseCommitted => Err(Error::server_error_with_message(
                 ResultCode::MrtCommitted,
                 "Transaction already committed",
             )),
-            TxnState::Aborted => Ok(AbortStatus::AlreadyAborted),
+            AbortPlan::AlreadyAborted => Ok(AbortStatus::AlreadyAborted),
         }
     }
 }

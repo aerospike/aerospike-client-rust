@@ -12,10 +12,11 @@
 
 //! Multi-Record Transaction (MRT) support.
 
-use crate::locks::{read, write};
+use crate::locks::{lock, read, write};
+use crate::txn_rules::{Phase, Refusal};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use crate::errors::{Error, Result};
@@ -85,6 +86,48 @@ pub enum TxnState {
 /// returns for a transaction in [`TxnState::CommitFailed`].
 pub const COMMIT_FAILED_ABORT_MESSAGE: &str =
     "Abort not allowed because a commit already failed on this transaction with an in-doubt outcome";
+
+/// Message of the error [`Client::commit`](crate::Client::commit) and
+/// [`Client::abort`](crate::Client::abort) return while a command of the
+/// transaction is still running.
+pub const COMMANDS_RUNNING_MESSAGE: &str =
+    "Commit or abort not allowed while commands of this transaction are still running";
+
+/// Message of the error [`Client::commit`](crate::Client::commit) and
+/// [`Client::abort`](crate::Client::abort) return while another commit or
+/// abort of the transaction is running.
+pub const END_RUNNING_MESSAGE: &str = "A commit or an abort of this transaction is already running";
+
+fn command_refused(refusal: Refusal) -> Error {
+    Error::client_error(match refusal {
+        Refusal::Ended => "Issuing commands to this transaction is forbidden because it has been ended by a commit or abort",
+        Refusal::Ending => "Issuing commands to this transaction is forbidden because it is being committed or aborted",
+        Refusal::Running => "Issuing commands to this transaction is forbidden because too many of its commands are running",
+    })
+}
+
+/// A command of a transaction that is running. Dropped when the command is
+/// over, however it ended, and when its future is dropped.
+#[derive(Debug)]
+pub(crate) struct Running(Arc<Txn>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut phase = lock(&self.0.phase);
+        *phase = phase.leave_command();
+    }
+}
+
+/// The commit or the abort of a transaction that is running.
+#[derive(Debug)]
+pub(crate) struct Ending(Arc<Txn>);
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let mut phase = lock(&self.0.phase);
+        *phase = phase.leave_end();
+    }
+}
 
 /// Transaction commit status code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +217,10 @@ pub struct Txn {
     id: i64,
     reads: RwLock<HashMap<[u8; 20], TxnRead>>,
     writes: RwLock<HashMap<[u8; 20], Key>>,
-    state: RwLock<TxnState>,
+    /// The state, whether a commit or an abort is running, and how many
+    /// commands are: one lock, so that the three are read and changed
+    /// together. The rules are `txn_rules::Phase`.
+    phase: Mutex<Phase>,
     namespace: RwLock<Option<String>>,
     timeout: u32,
     pub(crate) deadline: AtomicI32,
@@ -186,7 +232,7 @@ impl std::fmt::Debug for Txn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Txn")
             .field("id", &self.id)
-            .field("state", &*read(&self.state))
+            .field("state", &self.state())
             .field("namespace", &*read(&self.namespace))
             .field("timeout", &self.timeout)
             .field("deadline", &self.deadline.load(Ordering::Relaxed))
@@ -210,7 +256,7 @@ impl Txn {
             id: create_txn_id(),
             reads: RwLock::new(HashMap::with_capacity(16)),
             writes: RwLock::new(HashMap::with_capacity(16)),
-            state: RwLock::new(TxnState::Open),
+            phase: Mutex::new(Phase::new()),
             namespace: RwLock::new(None),
             timeout: 0,
             deadline: AtomicI32::new(0),
@@ -228,7 +274,7 @@ impl Txn {
             id: create_txn_id(),
             reads: RwLock::new(HashMap::with_capacity(reads_capacity)),
             writes: RwLock::new(HashMap::with_capacity(writes_capacity)),
-            state: RwLock::new(TxnState::Open),
+            phase: Mutex::new(Phase::new()),
             namespace: RwLock::new(None),
             timeout: 0,
             deadline: AtomicI32::new(0),
@@ -244,7 +290,7 @@ impl Txn {
 
     /// Return the transaction state.
     pub fn state(&self) -> TxnState {
-        *read(&self.state)
+        lock(&self.phase).state
     }
 
     /// Set the transaction state.
@@ -254,18 +300,31 @@ impl Txn {
     /// transitions in real use.
     #[doc(hidden)]
     pub fn set_state(&self, state: TxnState) {
-        *write(&self.state) = state;
+        lock(&self.phase).state = state;
     }
 
-    /// Records that a commit attempt failed with an in-doubt outcome: the
-    /// state becomes [`TxnState::CommitFailed`] unless the transaction has
-    /// already reached a terminal state ([`Committed`](TxnState::Committed) or
-    /// [`Aborted`](TxnState::Aborted)), which are left untouched.
-    pub(crate) fn mark_commit_failed(&self) {
-        let mut state = write(&self.state);
-        if !matches!(*state, TxnState::Committed | TxnState::Aborted) {
-            *state = TxnState::CommitFailed;
-        }
+    /// A command of the transaction starts. It is counted as running until
+    /// the guard is dropped, and no commit and no abort starts before that.
+    /// Refused when the transaction is not open, or while a commit or an
+    /// abort of it is running.
+    pub(crate) fn enter_command(self: &Arc<Self>) -> Result<Running> {
+        let mut phase = lock(&self.phase);
+        *phase = phase.enter_command().map_err(command_refused)?;
+        drop(phase);
+        Ok(Running(self.clone()))
+    }
+
+    /// A commit or an abort starts, and is the one that runs until the guard
+    /// is dropped. Refused while a command of the transaction is running, or
+    /// another commit or abort is.
+    pub(crate) fn enter_end(self: &Arc<Self>) -> Result<Ending> {
+        let mut phase = lock(&self.phase);
+        *phase = phase.enter_end().map_err(|refusal| match refusal {
+            Refusal::Running => Error::txn_failed(COMMANDS_RUNNING_MESSAGE),
+            Refusal::Ending | Refusal::Ended => Error::txn_failed(END_RUNNING_MESSAGE),
+        })?;
+        drop(phase);
+        Ok(Ending(self.clone()))
     }
 
     /// Process the results of a record read. For internal use only.
@@ -331,20 +390,18 @@ impl Txn {
         read(&self.namespace).clone()
     }
 
-    /// Verify current transaction state and namespace for a future command.
-    pub(crate) fn prepare_read(&self, ns: &str) -> Result<()> {
-        self.verify_command()?;
-        self.set_namespace(ns)
+    /// Verify current transaction state and namespace for a future command,
+    /// and count the command as running until the guard is dropped.
+    pub(crate) fn prepare_read(self: &Arc<Self>, ns: &str) -> Result<Running> {
+        let running = self.enter_command()?;
+        self.set_namespace(ns)?;
+        Ok(running)
     }
 
     /// Verify that the transaction state allows future commands.
     pub fn verify_command(&self) -> Result<()> {
-        if *read(&self.state) != TxnState::Open {
-            return Err(Error::client_error(
-                "Issuing commands to this transaction is forbidden because it has been ended by a commit or abort".to_string(),
-            ));
-        }
-        Ok(())
+        let phase = *lock(&self.phase);
+        phase.enter_command().map(|_| ()).map_err(command_refused)
     }
 
     /// Set transaction namespace only if doesn't already exist.
@@ -462,41 +519,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mark_commit_failed_transitions_from_open_and_verified() {
-        let txn = Txn::new();
-        assert_eq!(txn.state(), TxnState::Open);
-        txn.mark_commit_failed();
-        assert_eq!(txn.state(), TxnState::CommitFailed);
-
-        let txn = Txn::new();
-        txn.set_state(TxnState::Verified);
-        txn.mark_commit_failed();
-        assert_eq!(txn.state(), TxnState::CommitFailed);
-
-        // Idempotent.
-        txn.mark_commit_failed();
-        assert_eq!(txn.state(), TxnState::CommitFailed);
-    }
-
-    #[test]
-    fn mark_commit_failed_preserves_terminal_states() {
-        for terminal in [TxnState::Committed, TxnState::Aborted] {
-            let txn = Txn::new();
-            txn.set_state(terminal);
-            txn.mark_commit_failed();
-            assert_eq!(txn.state(), terminal, "{terminal:?} must stay terminal");
-        }
-    }
-
-    #[test]
     fn commit_failed_rejects_further_commands() {
-        let txn = Txn::new();
-        txn.mark_commit_failed();
+        let txn = Arc::new(Txn::new());
+        txn.set_state(TxnState::CommitFailed);
         let err = txn
             .verify_command()
             .expect_err("a CommitFailed transaction must not accept commands");
         assert!(err.to_string().contains("ended by a commit or abort"));
         assert!(txn.prepare_read("test").is_err());
+    }
+
+    /// The guards count: a command holds a commit back until it is dropped,
+    /// a commit holds commands back, and a command that was refused for its
+    /// namespace is not left counted.
+    #[test]
+    fn the_guards_give_back_what_they_took() {
+        let txn = Arc::new(Txn::new());
+        let first = txn.prepare_read("test").expect("the transaction is open");
+        let second = txn.enter_command().expect("the transaction is open");
+        assert!(txn.prepare_read("other").is_err());
+        drop(first);
+        let err = txn.enter_end().expect_err("a command is running");
+        assert!(err.to_string().contains(COMMANDS_RUNNING_MESSAGE), "{err}");
+        drop(second);
+
+        let ending = txn.enter_end().expect("nothing is running");
+        let err = txn.enter_end().expect_err("an end is running");
+        assert!(err.to_string().contains(END_RUNNING_MESSAGE), "{err}");
+        let err = txn.verify_command().expect_err("an end is running");
+        assert!(err.to_string().contains("being committed or aborted"), "{err}");
+        assert!(txn.enter_command().is_err());
+        drop(ending);
+        drop(txn.enter_command().expect("the end is over"));
+        drop(txn.enter_end().expect("the command is over"));
     }
 
     #[test]

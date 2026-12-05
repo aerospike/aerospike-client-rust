@@ -1,0 +1,342 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! The decisions of a transaction, as functions of plain values: what a
+//! commit and an abort do in each state, which state follows each outcome of
+//! a step, and when a command, a commit or an abort may start.
+//!
+//! `Client::commit`, `Client::abort`, `TxnRoll` and `Txn` call these and do
+//! the I/O. The Kani harnesses at the end prove the rules for every state
+//! and every outcome; `proofs/client/README.md` lists them.
+
+use crate::txn::TxnState;
+
+/// What `Client::commit` does with a transaction in a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitPlan {
+    /// Verify the reads, then mark, roll forward and close.
+    Verify,
+    /// The reads were verified by an earlier commit: mark, roll forward and
+    /// close. Also the one way on after a commit in doubt.
+    Mark,
+    /// Nothing is sent: the transaction is committed.
+    AlreadyCommitted,
+    /// Nothing is sent: the transaction was aborted.
+    RefuseAborted,
+}
+
+/// What `Client::abort` does with a transaction in a state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortPlan {
+    /// Roll back and close.
+    RollBack,
+    /// Nothing is sent: the transaction is aborted.
+    AlreadyAborted,
+    /// Nothing is sent: the transaction was committed.
+    RefuseCommitted,
+    /// Nothing is sent: a commit failed in doubt, the server may be rolling
+    /// the transaction forward, and a roll back could undo writes it keeps.
+    RefuseCommitFailed,
+}
+
+pub const fn commit_plan(state: TxnState) -> CommitPlan {
+    match state {
+        TxnState::Open => CommitPlan::Verify,
+        TxnState::Verified | TxnState::CommitFailed => CommitPlan::Mark,
+        TxnState::Committed => CommitPlan::AlreadyCommitted,
+        TxnState::Aborted => CommitPlan::RefuseAborted,
+    }
+}
+
+pub const fn abort_plan(state: TxnState) -> AbortPlan {
+    match state {
+        TxnState::Open | TxnState::Verified => AbortPlan::RollBack,
+        TxnState::CommitFailed => AbortPlan::RefuseCommitFailed,
+        TxnState::Committed => AbortPlan::RefuseCommitted,
+        TxnState::Aborted => AbortPlan::AlreadyAborted,
+    }
+}
+
+/// The state after a verify: verified, or aborted when a read did not hold.
+pub const fn after_verify(passed: bool) -> TxnState {
+    if passed {
+        TxnState::Verified
+    } else {
+        TxnState::Aborted
+    }
+}
+
+/// The state once a commit failed in doubt. A transaction that ended stays
+/// as it ended.
+pub const fn commit_failed(state: TxnState) -> TxnState {
+    match state {
+        TxnState::Committed | TxnState::Aborted => state,
+        TxnState::Open | TxnState::Verified | TxnState::CommitFailed => TxnState::CommitFailed,
+    }
+}
+
+/// What the mark of a commit left behind when it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkFailure {
+    /// The state of the transaction.
+    pub state: TxnState,
+    /// Whether the transaction, and the error of this commit, are in doubt.
+    pub in_doubt: bool,
+}
+
+/// The mark failed. `server_aborted`: the server answered that it has
+/// aborted the transaction, which settles it. Otherwise the commit is in
+/// doubt when this failure is, or when an earlier one was: the mark of that
+/// try may have landed, so the transaction can only be committed again. A
+/// failure that is not in doubt leaves the transaction as it was, and it
+/// can be aborted.
+pub const fn after_mark_failure(
+    state: TxnState,
+    server_aborted: bool,
+    was_in_doubt: bool,
+    error_in_doubt: bool,
+) -> MarkFailure {
+    if server_aborted {
+        MarkFailure { state: TxnState::Aborted, in_doubt: false }
+    } else if was_in_doubt || error_in_doubt {
+        MarkFailure { state: commit_failed(state), in_doubt: true }
+    } else {
+        MarkFailure { state, in_doubt: false }
+    }
+}
+
+/// Where a transaction stands: its state, whether a commit or an abort of it
+/// is running, and how many of its commands are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Phase {
+    pub state: TxnState,
+    /// A commit or an abort is running.
+    pub ending: bool,
+    /// The commands that are running.
+    pub running: u32,
+}
+
+/// Why a command, a commit or an abort may not start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The transaction was committed or aborted, or a commit of it failed.
+    Ended,
+    /// A commit or an abort of the transaction is running.
+    Ending,
+    /// Commands of the transaction are running.
+    Running,
+}
+
+impl Phase {
+    pub const fn new() -> Self {
+        Self { state: TxnState::Open, ending: false, running: 0 }
+    }
+
+    /// A command starts: only in an open transaction that no commit and no
+    /// abort is working on. The command is counted until it leaves.
+    pub const fn enter_command(self) -> Result<Self, Refusal> {
+        if !matches!(self.state, TxnState::Open) {
+            return Err(Refusal::Ended);
+        }
+        if self.ending {
+            return Err(Refusal::Ending);
+        }
+        match self.running.checked_add(1) {
+            Some(running) => Ok(Self { running, ..self }),
+            None => Err(Refusal::Running),
+        }
+    }
+
+    /// A command that entered is over, however it ended.
+    pub const fn leave_command(self) -> Self {
+        Self { running: self.running.saturating_sub(1), ..self }
+    }
+
+    /// A commit or an abort starts: one at a time, and with no command
+    /// running. A command that is still running may register a write after
+    /// the writes were rolled, and that write would be left as it is.
+    pub const fn enter_end(self) -> Result<Self, Refusal> {
+        if self.ending {
+            return Err(Refusal::Ending);
+        }
+        if self.running > 0 {
+            return Err(Refusal::Running);
+        }
+        Ok(Self { ending: true, ..self })
+    }
+
+    /// The commit or the abort that entered is over, however it ended.
+    pub const fn leave_end(self) -> Self {
+        Self { ending: false, ..self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{abort_plan, after_mark_failure, commit_failed, commit_plan, AbortPlan, CommitPlan};
+    use super::{Phase, Refusal};
+    use crate::txn::TxnState::{self, Aborted, CommitFailed, Committed, Open, Verified};
+
+    /// What a commit and an abort do in each state, as the Java client does
+    /// (`AerospikeClient.commit`, `abort`), with the one state the abort is
+    /// refused in that Java has too (`COMMIT_FAILED`).
+    #[test]
+    fn the_plans_are_the_java_clients() {
+        let table: [(TxnState, CommitPlan, AbortPlan); 5] = [
+            (Open, CommitPlan::Verify, AbortPlan::RollBack),
+            (Verified, CommitPlan::Mark, AbortPlan::RollBack),
+            (CommitFailed, CommitPlan::Mark, AbortPlan::RefuseCommitFailed),
+            (Committed, CommitPlan::AlreadyCommitted, AbortPlan::RefuseCommitted),
+            (Aborted, CommitPlan::RefuseAborted, AbortPlan::AlreadyAborted),
+        ];
+        for (state, commit, abort) in table {
+            assert_eq!(commit_plan(state), commit, "{state:?}");
+            assert_eq!(abort_plan(state), abort, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_mark_leaves_the_state_the_java_client_leaves() {
+        // (state, server aborted, was in doubt, error in doubt) -> (state, in doubt)
+        let table = [
+            ((Verified, false, false, false), (Verified, false)),
+            ((Verified, false, false, true), (CommitFailed, true)),
+            ((Verified, false, true, false), (CommitFailed, true)),
+            ((CommitFailed, false, true, false), (CommitFailed, true)),
+            ((CommitFailed, false, true, true), (CommitFailed, true)),
+            ((Verified, true, false, false), (Aborted, false)),
+            ((Verified, true, true, true), (Aborted, false)),
+            ((CommitFailed, true, true, true), (Aborted, false)),
+        ];
+        for ((state, aborted, was, error), (after, in_doubt)) in table {
+            let left = after_mark_failure(state, aborted, was, error);
+            assert_eq!((left.state, left.in_doubt), (after, in_doubt), "{state:?} {aborted} {was} {error}");
+        }
+        for state in [Committed, Aborted] {
+            assert_eq!(commit_failed(state), state);
+        }
+    }
+
+    #[test]
+    fn a_command_and_an_end_keep_each_other_out() {
+        let open = Phase::new();
+        let one = open.enter_command().unwrap();
+        assert_eq!(one.running, 1);
+        assert_eq!(one.enter_end(), Err(Refusal::Running));
+        assert_eq!(one.leave_command(), open);
+
+        let ending = open.enter_end().unwrap();
+        assert_eq!(ending.enter_command(), Err(Refusal::Ending));
+        assert_eq!(ending.enter_end(), Err(Refusal::Ending));
+        assert_eq!(ending.leave_end(), open);
+
+        for state in [Verified, CommitFailed, Committed, Aborted] {
+            assert_eq!(Phase { state, ..open }.enter_command(), Err(Refusal::Ended), "{state:?}");
+        }
+        let full = Phase { running: u32::MAX, ..open };
+        assert_eq!(full.enter_command(), Err(Refusal::Running));
+        assert_eq!(open.leave_command(), open);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{Phase, Refusal};
+    use crate::txn::TxnState;
+
+    fn any_state() -> TxnState {
+        match kani::any::<u8>() % 5 {
+            0 => TxnState::Open,
+            1 => TxnState::Verified,
+            2 => TxnState::Committed,
+            3 => TxnState::Aborted,
+            _ => TxnState::CommitFailed,
+        }
+    }
+
+    fn any_phase() -> Phase {
+        Phase { state: any_state(), ending: kani::any(), running: kani::any() }
+    }
+
+    /// A command starts only in an open transaction that no commit and no
+    /// abort is working on, and a commit or an abort only when none is
+    /// running and no command is. Neither changes the state.
+    #[kani::proof]
+    fn a_command_and_an_end_start_only_when_they_may() {
+        let phase = any_phase();
+        match phase.enter_command() {
+            Ok(after) => {
+                assert!(matches!(phase.state, TxnState::Open) && !phase.ending);
+                assert!(after.running == phase.running + 1);
+                assert!(after.state == phase.state && after.ending == phase.ending);
+            }
+            Err(refusal) => {
+                let full = phase.running == u32::MAX;
+                assert!(!matches!(phase.state, TxnState::Open) || phase.ending || full);
+                assert!(matches!(refusal, Refusal::Ended) == !matches!(phase.state, TxnState::Open));
+            }
+        }
+        match phase.enter_end() {
+            Ok(after) => {
+                assert!(!phase.ending && phase.running == 0);
+                assert!(after.ending && after.running == 0 && after.state == phase.state);
+            }
+            Err(_) => assert!(phase.ending || phase.running > 0),
+        }
+    }
+
+    /// Commands and ends that start and leave in any order never overlap: no
+    /// commit or abort is running while a command is. Over any six steps on
+    /// a new transaction, where only what entered leaves.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn no_end_runs_beside_a_command() {
+        let mut phase = Phase::new();
+        let (mut commands, mut ends) = (0u32, 0u32);
+        let mut step = 0;
+        while step < 6 {
+            match kani::any::<u8>() % 4 {
+                0 => {
+                    if let Ok(after) = phase.enter_command() {
+                        phase = after;
+                        commands += 1;
+                    }
+                }
+                1 => {
+                    if commands > 0 {
+                        phase = phase.leave_command();
+                        commands -= 1;
+                    }
+                }
+                2 => {
+                    if let Ok(after) = phase.enter_end() {
+                        phase = after;
+                        ends += 1;
+                    }
+                }
+                _ => {
+                    if ends > 0 {
+                        phase = phase.leave_end();
+                        ends -= 1;
+                    }
+                }
+            }
+            assert!(ends <= 1);
+            assert!(!(ends == 1 && commands > 0));
+            assert!(phase.running == commands && phase.ending == (ends == 1));
+            step += 1;
+        }
+    }
+}

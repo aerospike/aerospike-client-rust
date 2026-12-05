@@ -31,6 +31,7 @@ use crate::commands::txn_verify_command::TxnVerifyCommand;
 use crate::errors::{Error, Result};
 use crate::policy::{BatchPolicy, TxnRollPolicy, TxnVerifyPolicy, WritePolicy};
 use crate::txn::{get_txn_monitor_key, AbortStatus, CommitErrorType, CommitStatus, Txn, TxnState};
+use crate::txn_rules::{after_mark_failure, after_verify};
 use crate::{Key, ResultCode};
 
 pub struct TxnRoll {
@@ -62,7 +63,7 @@ impl TxnRoll {
         let roll_policy = &roll_policy.batch_policy;
         if let Err(err) = self.verify_record_versions(verify_policy).await {
             // Verification failed — roll back the transaction.
-            self.txn.set_state(TxnState::Aborted);
+            self.txn.set_state(after_verify(false));
 
             if let Err(_roll_err) = self.roll(roll_policy, INFO4_MRT_ROLL_BACK).await {
                 return Err(self.make_commit_error(
@@ -92,7 +93,7 @@ impl TxnRoll {
             ));
         }
 
-        self.txn.set_state(TxnState::Verified);
+        self.txn.set_state(after_verify(true));
         Ok(())
     }
 
@@ -114,44 +115,27 @@ impl TxnRoll {
                     Ok(_) => (),
                     Err(err) => {
                         // MRT_ABORTED from the server means it already aborted
-                        // this transaction. Flip the client state to Aborted and
-                        // clear the in-doubt flag so callers don't treat the
-                        // failure as ambiguous.
-                        let is_aborted = err.server_result_code() == Some(ResultCode::MrtAborted);
-
-                        if is_aborted {
-                            self.txn.set_in_doubt(false);
-                            self.txn.set_state(TxnState::Aborted);
-                            return Err(self.make_commit_error(
-                                CommitErrorType::MarkRollForwardAbandoned,
-                                false,
-                                Some(err),
-                            ));
-                        }
-
-                        // Propagate in-doubt: if the txn or this attempt was
-                        // already in doubt, keep that flag on the commit failure.
-                        let in_doubt = if self.txn.in_doubt() {
-                            true
-                        } else if err.in_doubt() {
-                            self.txn.set_in_doubt(true);
-                            true
-                        } else {
-                            false
-                        };
-
-                        // In doubt means the server may still roll this
-                        // transaction forward: lock the state so `abort` is
-                        // refused and only a commit retry can resolve it. A
-                        // clean failure stays Verified — abortable, releasing
-                        // its record locks right away.
-                        if in_doubt {
-                            self.txn.mark_commit_failed();
-                        }
+                        // this transaction: that settles it, and nothing is in
+                        // doubt. Otherwise the commit is in doubt when this
+                        // failure is or an earlier one was; the server may
+                        // still roll the transaction forward then, so the state
+                        // is locked: `abort` is refused and only a commit retry
+                        // can resolve it. A clean failure leaves the state as
+                        // it was, abortable. The rule is `after_mark_failure`.
+                        let server_aborted =
+                            err.server_result_code() == Some(ResultCode::MrtAborted);
+                        let left = after_mark_failure(
+                            self.txn.state(),
+                            server_aborted,
+                            self.txn.in_doubt(),
+                            err.in_doubt(),
+                        );
+                        self.txn.set_in_doubt(left.in_doubt);
+                        self.txn.set_state(left.state);
 
                         return Err(self.make_commit_error(
                             CommitErrorType::MarkRollForwardAbandoned,
-                            in_doubt,
+                            left.in_doubt,
                             Some(err),
                         ));
                     }
@@ -170,8 +154,7 @@ impl TxnRoll {
         //
         // The state stays Committed here — the commit point (the roll-forward
         // mark) is behind us and the server will finish the roll — so `abort`
-        // is already refused as "already committed"; `mark_commit_failed`
-        // would be a no-op on a terminal state and is not called.
+        // is already refused as "already committed".
         if let Err(err) = self.roll(roll_policy, INFO4_MRT_ROLL_FORWARD).await {
             // The roll is in doubt when a row of it is: when a roll was sent
             // and not answered. The error made for the whole roll does not

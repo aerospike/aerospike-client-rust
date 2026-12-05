@@ -258,6 +258,7 @@ pub mod task;
 pub mod txn;
 pub(crate) mod txn_monitor;
 pub(crate) mod txn_roll;
+pub(crate) mod txn_rules;
 mod user;
 mod vector;
 #[cfg(test)]

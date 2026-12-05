@@ -359,6 +359,13 @@
     error of the commit (`RollForwardAbandoned`). A roll that timed out before anything was sent
     was reported in doubt. A roll is now in doubt when it was sent and not answered, and the
     error of a commit whose roll forward failed is in doubt when a row of the roll is.
+  * [CLIENT-6163] A commit or an abort called while a command of the transaction was still
+    running rolled the writes it knew of and closed the transaction; a write answered after that
+    was never rolled and stayed locked until the server gave the transaction up. Two commits, or
+    a commit and an abort, could also run side by side. `Client::commit` and `Client::abort` now
+    fail with `ClientResultCode::TxnFailed` and send nothing while a command of the transaction
+    is running or another commit or abort is; a command fails while a commit or an abort is
+    running. Call them once the commands of the transaction are over.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -292,3 +292,108 @@ async fn a_commit_whose_roll_was_never_sent_is_not_in_doubt() {
     assert!(!error.in_doubt(), "a roll that was not sent is in doubt: {error:?}");
     assert!(!txn.in_doubt() && !txn.write_in_doubt());
 }
+
+// ---------------------------------------------------------------------------
+// A commit or an abort beside a command
+// ---------------------------------------------------------------------------
+
+/// A write of the transaction that is still waiting for its answer when the
+/// commit is called. Had the commit gone on, it would have rolled the writes
+/// it knew of and closed the transaction, and the write that lands after it
+/// would be left as it is: never rolled, and locked until the server gives
+/// the transaction up. The commit is refused, nothing of it is sent, the
+/// transaction stays open, and once the write is answered the commit rolls
+/// both writes. The same for an abort.
+#[aerospike_macro::test]
+async fn a_commit_or_an_abort_waits_for_the_commands_that_are_running() {
+    for committing in [true, false] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = client(&[&node]).await;
+        let txn = one_write(&client, &node).await;
+
+        // The key is registered at once; the write is answered after 300 ms.
+        node.next(&[Act::Code(0), Act::Late(300, 0)]);
+        let late = {
+            let (client, mut write) = (client.clone(), budget(0, 0, 0, 0));
+            write.base_policy.txn = Some(txn.clone());
+            tokio::spawn(async move { client.put(&write, &key(2), &[as_bin!("a", 1)]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(node.kinds(), ["add-keys", "write"]);
+
+        let refused = if committing {
+            commit(&client, &txn).await.map(|_| ())
+        } else {
+            abort(&client, &txn).await.map(|_| ())
+        };
+        let refused = refused.expect_err("a command of the transaction is running");
+        assert!(refused.to_string().contains("still running"), "{refused}");
+        assert_eq!(txn.state(), TxnState::Open);
+        assert_eq!(node.kinds(), ["add-keys", "write"], "a step was sent");
+
+        late.await.expect("the task ends").expect("the write is answered");
+        node.forget();
+        if committing {
+            node.next(&[Act::Code(0), Act::Refused(2, 0), Act::Code(0)]);
+            assert_eq!(commit(&client, &txn).await.expect("every step is answered"), CommitStatus::Ok);
+            assert_eq!(node.kinds(), ["mark", "batch", "close"]);
+        } else {
+            node.next(&[Act::Refused(2, 0), Act::Code(0)]);
+            assert_eq!(abort(&client, &txn).await.expect("every step is answered"), AbortStatus::Ok);
+            assert_eq!(node.kinds(), ["batch", "close"]);
+        }
+    }
+}
+
+/// While a commit is running, a command of the transaction is refused, and
+/// so are a second commit and an abort: the verify of the first is waiting
+/// for its answer, and the transaction is still open then. Once the commit
+/// is over, a second commit finds the transaction committed.
+#[aerospike_macro::test]
+async fn nothing_starts_in_a_transaction_that_is_being_committed() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let (txn, read, write) = begin();
+    node.next(&[Act::Versioned(0, 7), Act::Deadline, Act::Code(0)]);
+    client.get(&read, &key(2), Bins::None).await.expect("the read is answered");
+    client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
+    node.forget();
+
+    // The verify is answered after 200 ms.
+    node.next(&[Act::Late(200, 0)]);
+    let first = {
+        let (client, txn) = (client.clone(), txn.clone());
+        tokio::spawn(async move { commit(&client, &txn).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(node.kinds(), ["verify"]);
+    assert_eq!(txn.state(), TxnState::Open);
+
+    let error = client.put(&write, &key(3), &[as_bin!("a", 1)]).await.expect_err("a commit is running");
+    assert!(error.to_string().contains("being committed or aborted"), "{error}");
+    let error = client.get(&read, &key(4), Bins::None).await.expect_err("a commit is running");
+    assert!(error.to_string().contains("being committed or aborted"), "{error}");
+    let error = commit(&client, &txn).await.expect_err("a commit is running");
+    assert!(error.to_string().contains("already running"), "{error}");
+    let error = abort(&client, &txn).await.expect_err("a commit is running");
+    assert!(error.to_string().contains("already running"), "{error}");
+    assert_eq!(node.kinds(), ["verify"], "a step was sent");
+
+    assert_eq!(first.await.expect("the task ends").expect("every step is answered"), CommitStatus::Ok);
+    assert_eq!(node.kinds(), ["verify", "mark", "roll-forward", "close"]);
+    assert_eq!(commit(&client, &txn).await.expect("nothing to do"), CommitStatus::AlreadyCommitted);
+}
+
+/// A command that was given up (its future dropped) no longer holds the
+/// commit back.
+#[aerospike_macro::test]
+async fn a_command_that_was_dropped_does_not_hold_the_commit_back() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let (txn, read, _) = begin();
+    node.next(&[Act::Late(300, 0)]);
+    let given_up = tokio::time::timeout(std::time::Duration::from_millis(50), client.get(&read, &key(2), Bins::None)).await;
+    assert!(given_up.is_err(), "the read was answered");
+    node.forget();
+    assert_eq!(commit(&client, &txn).await.expect("nothing to verify"), CommitStatus::Ok);
+}
