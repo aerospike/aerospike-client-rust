@@ -385,23 +385,30 @@ impl NodeValidator {
 
         self.address = alias.address();
 
-        if let Some(build) = info_map.get("build") {
-            let version = VersionParser::new(build).parse()?;
-            // Mirror Java `setFeatures`: reject servers older than 4.9.0.3,
-            // which is the minimum required for partition scans. Newer
-            // features (query-show, batch-any, partition-query, app-id,
-            // …) gracefully degrade — they're checked lazily through
-            // `Version::supports_*()` at call time, so no separate feature
-            // bitset is maintained.
-            if !version.supports_partition_scan() {
-                return Err(Error::invalid_node(format!(
-                    "Node {} {} version {build} < 4.9.0.3. \
-                     This client requires server version >= 4.9.0.3",
-                    self.name, alias
-                )));
-            }
-            self.version = version;
+        // A node that does not say which build it runs is not let in: its
+        // version would read as 0.0.0.0, which is below the minimum and is
+        // sent the commands of servers before 8.1.
+        let Some(build) = info_map.get("build") else {
+            return Err(Error::invalid_node(format!(
+                "Node {} {} did not report its build",
+                self.name, alias
+            )));
+        };
+        let version = VersionParser::new(build).parse()?;
+        // Mirror Java `setFeatures`: reject servers older than 4.9.0.3,
+        // which is the minimum required for partition scans. Newer
+        // features (query-show, batch-any, partition-query, app-id,
+        // …) gracefully degrade — they're checked lazily through
+        // `Version::supports_*()` at call time, so no separate feature
+        // bitset is maintained.
+        if !version.supports_partition_scan() {
+            return Err(Error::invalid_node(format!(
+                "Node {} {} version {build} < 4.9.0.3. \
+                 This client requires server version >= 4.9.0.3",
+                self.name, alias
+            )));
         }
+        self.version = version;
 
         let service_response = address_command
             .and_then(|cmd| info_map.get(cmd))

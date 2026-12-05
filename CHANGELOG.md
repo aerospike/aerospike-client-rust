@@ -341,6 +341,10 @@
     sent and not answered, returned an error that was not in doubt. And a `commit` whose mark
     the server refused with `DEVICE_OVERLOAD` or `KEY_BUSY`, with no retry left, was reported in
     doubt and the transaction could no longer be aborted. Both follow the in-doubt rule now.
+  * [CLIENT-6158] A node whose answer to the client's first questions held no `build` was let
+    into the cluster with version 0.0.0.0: the check for the oldest supported server (4.9.0.3)
+    was skipped, and the node was sent the info commands of servers before 8.1. Such a node is
+    now refused, like a node whose build cannot be read.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

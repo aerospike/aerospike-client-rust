@@ -100,6 +100,8 @@ pub(super) struct Fake {
     table: Arc<Mutex<HashMap<String, String>>>,
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// The info commands received, in order.
+    asked: Arc<Mutex<Vec<String>>>,
     /// The connections accepted so far.
     accepted: Arc<AtomicUsize>,
     accepting: tokio::task::JoinHandle<()>,
@@ -159,8 +161,10 @@ impl Fake {
         let table = Arc::new(Mutex::new(table));
         let script = Arc::new(Mutex::new(Script { next: VecDeque::new(), then: Some(then) }));
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
         let (tables, scripts, seens, accepts) = (table.clone(), script.clone(), seen.clone(), accepted.clone());
+        let askeds = asked.clone();
         let accepting = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -168,6 +172,7 @@ impl Fake {
                 };
                 accepts.fetch_add(1, Ordering::SeqCst);
                 let (table, script, seen) = (tables.clone(), scripts.clone(), seens.clone());
+                let asked = askeds.clone();
                 tokio::spawn(async move {
                     loop {
                         let mut proto = [0u8; 8];
@@ -184,7 +189,11 @@ impl Fake {
                             let text = String::from_utf8_lossy(&payload).into_owned();
                             let mut body = String::new();
                             for command in text.lines().filter(|l| !l.is_empty()) {
-                                if let Some(value) = table.lock().unwrap().get(command) {
+                                asked.lock().unwrap().push(command.to_string());
+                                let table = table.lock().unwrap();
+                                // A command with arguments is answered from `*`, when set.
+                                let any = table.get("*").filter(|_| command.contains(':'));
+                                if let Some(value) = table.get(command).or(any) {
                                     body.push_str(command);
                                     body.push('\t');
                                     body.push_str(value);
@@ -251,7 +260,7 @@ impl Fake {
                 });
             }
         });
-        Fake { name: name.to_string(), addr, table, script, seen, accepted, accepting }
+        Fake { name: name.to_string(), addr, table, script, seen, asked, accepted, accepting }
     }
 
     pub(super) fn host(&self) -> Host {
@@ -261,6 +270,17 @@ impl Fake {
     pub(super) fn set(&self, command: &str, value: &str) -> &Self {
         self.table.lock().unwrap().insert(command.to_string(), value.to_string());
         self
+    }
+
+    /// Stops answering an info command.
+    pub(super) fn unset(&self, command: &str) -> &Self {
+        self.table.lock().unwrap().remove(command);
+        self
+    }
+
+    /// The info commands received that begin with `prefix`.
+    pub(super) fn asked(&self, prefix: &str) -> Vec<String> {
+        self.asked.lock().unwrap().iter().filter(|c| c.starts_with(prefix)).cloned().collect()
     }
 
     /// Answers the next commands with `acts`, then goes back to its usual answer.
@@ -317,6 +337,15 @@ async fn client_with(policy: &ClientPolicy, seeds: &[&Fake]) -> Client {
     let client = Client::new_untended(policy, &hosts).expect("the policy validates");
     client.tend_once().await.expect("the tend returns");
     client.tend_once().await.expect("the tend returns");
+    client
+}
+
+/// The same, whether or not a seed lets the client in.
+pub(super) async fn client_of(seeds: &[&Fake]) -> Client {
+    let hosts: Vec<Host> = seeds.iter().map(|s| s.host()).collect();
+    let client = Client::new_untended(&client_policy(), &hosts).expect("the policy validates");
+    let _ = client.tend_once().await;
+    let _ = client.tend_once().await;
     client
 }
 
