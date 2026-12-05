@@ -158,12 +158,20 @@ impl StreamCommand {
         _size: usize,
     ) -> Result<(Option<Record>, Option<u64>, u64, bool)> {
         let result_code = ResultCode::from(conn.buffer().read_u8(Some(5))?);
+        let info3 = conn.buffer().read_u8(Some(3))?;
         if result_code != ResultCode::Ok {
             match result_code {
                 ResultCode::KeyNotFoundError | ResultCode::FilteredOut => {
                     return Ok((None, None, 0, false))
                 }
-                ResultCode::PartitionUnavailable => (),
+                // The node does not serve one partition: the row that ends
+                // that partition says so, and the next round asks another
+                // node. On any other row, the last one included, it is the
+                // failure of the whole request, as in the Java client; taken
+                // for the end of the answer it left the query done with the
+                // rest of the node's records unread.
+                ResultCode::PartitionUnavailable
+                    if info3 & buffer::INFO3_PARTITION_DONE != 0 => {}
                 _ => {
                     // A start failure's explanation (field 45) rides in this
                     // same record-shaped message, so walk the field section
@@ -191,7 +199,6 @@ impl StreamCommand {
         }
 
         // if cmd is the end marker of the response, do not proceed further
-        let info3 = conn.buffer().read_u8(Some(3))?;
         if info3 & buffer::INFO3_LAST == buffer::INFO3_LAST {
             return Ok((None, None, 0, false));
         }

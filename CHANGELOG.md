@@ -380,6 +380,10 @@
     that said done. Such a query now ends with that error, as in the Java client when a callback
     throws: `QueryHandle::wait` returns it, a record stream ends with it, and the cursor is not
     done.
+  * [CLIENT-6168] A node's answer to a query or a scan whose last message carried
+    `PARTITION_UNAVAILABLE` was taken for a complete answer: the records the node had not sent
+    were never asked for again, and the cursor said done. It is now the failure of that request,
+    and another round asks the next replica.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

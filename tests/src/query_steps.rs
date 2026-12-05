@@ -32,6 +32,7 @@ use futures::StreamExt;
 use super::retry_steps::{client, split, Act, Asked, Fake, Row, Stream};
 
 const PARAMETER_ERROR: u8 = 4;
+const PARTITION_UNAVAILABLE: u8 = 11;
 
 /// A policy with this many rounds after the first and no sleep between them.
 fn rounds(max_retries: usize) -> QueryPolicy {
@@ -217,4 +218,29 @@ async fn a_query_whose_node_task_died_ends_and_is_not_done() {
     assert_eq!(node.queries().len(), 1, "the node was asked again");
     let cursor = handle.partition_filter().expect("the query is over");
     assert!(!cursor.done(), "one record of five was read and the cursor says done");
+}
+
+// ---------------------------------------------------------------------------
+// A query that writes in the background
+// ---------------------------------------------------------------------------
+
+/// The last message of a node's answer carries an error. It is the failure
+/// of that request, not the end of the answer: the records the node did not
+/// send are still to read, and the cursor does not say done.
+#[aerospike_macro::test]
+async fn an_answer_that_ends_with_an_error_is_not_complete() {
+    for code in [PARTITION_UNAVAILABLE, PARAMETER_ERROR] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        node.hold(3, 2);
+        node.stream(Stream::Rows(vec![Row::Record(3, 1), Row::End(code)]));
+        let client = client(&[&node]).await;
+        let outcome = run(&client, &rounds(0), PartitionFilter::by_range(0, 16)).await;
+        assert_eq!(outcome.records, [(3, 1)], "code {code}");
+        assert_eq!(outcome.errors.len(), 1, "code {code}: {:?}", outcome.errors);
+        assert!(!outcome.cursor.done(), "code {code}: one record of two came and the cursor says done");
+
+        let again = run(&client, &rounds(0), outcome.cursor).await;
+        assert_eq!(again.records, [(3, 2)], "code {code}");
+        assert!(again.cursor.done(), "code {code}");
+    }
 }
