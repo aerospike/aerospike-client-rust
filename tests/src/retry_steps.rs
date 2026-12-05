@@ -588,6 +588,23 @@ async fn no_sleep_is_started_that_would_end_after_the_deadline() {
     assert_eq!(error.iteration(), Some(1), "{error}");
 }
 
+/// A batch that runs out of time while a node is silent says how many tries
+/// it made and what the last one failed with, as a single command does.
+#[aerospike_macro::test]
+async fn a_call_that_runs_out_of_time_says_what_its_tries_failed_with() {
+    let node = Fake::start("A1", Act::Stall).await;
+    let client = client(&[&node]).await;
+    let (result, _) = put(&client, &budget(10, 350, 100, 0)).await;
+    let error = result.expect_err("the node never answers");
+    assert!(error.iteration().is_some_and(|tries| tries >= 3), "{error}: {:?}", error.iteration());
+
+    node.forget();
+    let (error, _) = batch(&client, &batch_budget(10, 350, 100, 0)).await;
+    let error = error.expect("the node never answers");
+    assert!(error.iteration().is_some_and(|tries| tries >= 3), "{error}: {:?}", error.iteration());
+    assert!(error.cause().is_some(), "{error} names no cause");
+}
+
 /// The sleep between two tries starts at the policy's and grows by its
 /// multiplier.
 #[aerospike_macro::test]

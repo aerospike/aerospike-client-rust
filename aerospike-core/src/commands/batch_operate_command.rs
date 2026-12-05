@@ -73,6 +73,12 @@ pub struct BatchOperateCommand {
     /// not the loop, so the whole-command deadline can mark the rows with the
     /// same in-doubt rule as every other terminal failure.
     commands_sent: u32,
+    /// The tries made so far and what the last one failed with, each try's
+    /// failure chained on the one before. On the command for the same
+    /// reason: when the whole-command deadline ends the loop from outside,
+    /// the error still says how many tries were made and why they failed.
+    tries: u32,
+    last_err: Option<Error>,
     /// `batch_foreach`'s per-row hook, fired as each row's result lands.
     hook: Option<Arc<crate::batch::BatchHook>>,
 }
@@ -89,6 +95,8 @@ impl BatchOperateCommand {
             batch_ops,
             terminal_error: None,
             commands_sent: 0,
+            tries: 0,
+            last_err: None,
             hook: None,
         }
     }
@@ -124,8 +132,12 @@ impl BatchOperateCommand {
                 cluster.incr_total_timeout_exceeded();
                 let is_write = self.is_write();
                 let commands_sent = self.commands_sent;
+                let node_addr = self.node.to_string();
+                let last_err = self.last_err.take();
                 self.set_terminal_error(
-                    Error::timeout(format!("Command timed out after {total_ms} ms")),
+                    Error::timeout(format!("Command timed out after {total_ms} ms"))
+                        .chain_cause(last_err)
+                        .with_retry_context(self.tries, Some(&node_addr), Vec::new()),
                     is_write,
                     commands_sent,
                 );
@@ -148,7 +160,6 @@ impl BatchOperateCommand {
     /// returns `Ok`, so the rows survive for the executor; an `Err` here means
     /// the command could not be prepared at all.
     pub async fn execute_command(&mut self, cluster: Arc<Cluster>) -> Result<()> {
-        let mut last_err: Option<Error> = None;
         let node_addr = self.node.to_string();
 
         // set timeout outside the loop
@@ -231,6 +242,7 @@ impl BatchOperateCommand {
                     cluster.incr_total_timeout_exceeded();
                     Error::timeout(format!("Command timed out after {tries} tries"))
                 };
+                let last_err = self.last_err.take();
                 self.set_terminal_error(
                     err.chain_cause(last_err)
                         .with_retry_context(budget.tries_u32(), Some(&node_addr), Vec::new()),
@@ -239,6 +251,8 @@ impl BatchOperateCommand {
                 );
                 return Ok(());
             }
+            self.tries = budget.tries_u32();
+
             let retry_err = if budget.tries() == 1 || same_node_retry {
                 // First attempt, and every retry for non-sequence replicas:
                 // the whole group goes to the originally selected node.
@@ -366,6 +380,7 @@ impl BatchOperateCommand {
                 // (thousands of waits must not build a thousand-deep chain).
                 // Bounded by the deadline and the wait cap.
                 if e.is_pool_empty() && budget.wait_for_connection() {
+                    self.tries = budget.tries_u32();
                     sleep(commands::POOL_EMPTY_WAIT).await;
                     continue;
                 }
@@ -382,7 +397,7 @@ impl BatchOperateCommand {
                 {
                     sequence_sc += 1;
                 }
-                last_err = Some(e.chain_cause(last_err));
+                self.last_err = Some(e.chain_cause(self.last_err.take()));
                 if sampled.unwrap_or(false) {
                     self.node.metrics().incr_transaction_retry();
                 }
