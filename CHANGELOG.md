@@ -318,6 +318,9 @@
     single-record command and the cause chain of a batch grew with the number of tries, and
     a batch tried many times could overflow the stack when its error was dropped. A call now
     keeps the failures of its last 32 tries; `iteration()` is still the number of tries made.
+  * [CLIENT-6148] A call that is retried with no `sleep_between_retries` and whose tries fail
+    without I/O (its node is refused for its error rate) kept its runtime thread until the call
+    ended. A retry with no sleep now yields to the runtime first.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

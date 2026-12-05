@@ -216,8 +216,10 @@ impl BatchOperateCommand {
             let stop = match budget.next(true, Left::now(deadline)) {
                 Next::Try => None,
                 Next::Retry { sleep: interval } => {
-                    if let Some(interval) = interval {
-                        sleep(interval).await;
+                    // With no sleep, other tasks still get the thread.
+                    match interval {
+                        Some(interval) => sleep(interval).await,
+                        None => aerospike_rt::task::yield_now().await,
                     }
                     None
                 }

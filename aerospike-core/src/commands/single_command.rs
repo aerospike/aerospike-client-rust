@@ -198,8 +198,13 @@ impl<'a> SingleCommand<'a> {
                         .is_some_and(|e| matches!(e.kind(), crate::ErrorKind::Timeout));
                     cmd.prepare_retry(is_client_timeout);
 
-                    if let Some(interval) = interval {
-                        sleep(interval).await;
+                    // A retry with no sleep still lets other tasks run: a
+                    // try that fails with no I/O (a node refused for its
+                    // errors, an empty pool) would otherwise keep the thread
+                    // until the call ends.
+                    match interval {
+                        Some(interval) => sleep(interval).await,
+                        None => aerospike_rt::task::yield_now().await,
                     }
                 }
                 Next::Stop(Stop::Deadline) => break,

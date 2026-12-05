@@ -483,6 +483,54 @@ async fn a_call_with_many_tries_keeps_the_failures_of_the_last_ones() {
     assert_eq!(causes(&error), MOST_FAILURES, "{error}");
 }
 
+/// Calls that are tried until their deadline with no sleep, against a node
+/// that is refused for its errors: every try fails at once, with no I/O. On a
+/// runtime of one thread, the calls end at their deadline with an error like
+/// any other, and a task that ticks beside them keeps ticking.
+#[test]
+fn tries_that_fail_at_once_leave_the_thread_to_other_tasks() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let node = Fake::start("A1", Act::Close).await;
+        let policy = ClientPolicy { max_error_rate: 1, error_rate_window: 1, ..client_policy() };
+        let client = client_with(&policy, &[&node]).await;
+        for _ in 0..2 {
+            put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the node closes");
+        }
+        node.forget();
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticking = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                ticking.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let (result, elapsed) = put(&client, &budget(usize::MAX, 400, 0, 0)).await;
+        let error = result.expect_err("the node is refused");
+        assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
+        assert!(is(&error, ClientResultCode::MaxErrorRate), "{error}");
+        assert!(elapsed <= Duration::from_millis(400) + SLACK, "{elapsed:?}");
+        assert!(error.sub_errors().len() <= MOST_FAILURES);
+        let during_the_put = ticks.swap(0, Ordering::Relaxed);
+        assert!(during_the_put >= 20, "{during_the_put} ticks in {elapsed:?}");
+
+        let (error, elapsed) = batch(&client, &batch_budget(usize::MAX, 400, 0, 0)).await;
+        let error = error.expect("the node is refused");
+        assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
+        assert!(is(&error, ClientResultCode::MaxErrorRate), "{error}");
+        assert!(elapsed <= Duration::from_millis(400) + SLACK, "{elapsed:?}");
+        assert!(causes(&error) <= MOST_FAILURES, "{} causes", causes(&error));
+        let during_the_batch = ticks.load(Ordering::Relaxed);
+        assert!(during_the_batch >= 20, "{during_the_batch} ticks in {elapsed:?}");
+
+        assert_eq!(node.tries(), 0);
+        ticker.abort();
+    });
+}
+
 // ---------------------------------------------------------------------------
 // The first retry of a command that waited for a connection
 // ---------------------------------------------------------------------------
