@@ -70,6 +70,8 @@ pub(super) enum Act {
     Late(u64, u8),
     /// Answers a batch with a row the batch does not have.
     Stray,
+    /// Answers a batch: every row has this result code.
+    Refused(usize, u8),
     /// Answers a transaction's first write with success and a deadline.
     Deadline,
 }
@@ -212,6 +214,14 @@ impl Fake {
                                 }
                                 Act::Stray => {
                                     let mut body = header(2, 0, 9);
+                                    body.extend_from_slice(&header(0, 1, 0));
+                                    framed(&body)
+                                }
+                                Act::Refused(rows, code) => {
+                                    let mut body = Vec::new();
+                                    for row in 0..rows {
+                                        body.extend_from_slice(&header(code, 0, row as u32));
+                                    }
                                     body.extend_from_slice(&header(0, 1, 0));
                                     framed(&body)
                                 }

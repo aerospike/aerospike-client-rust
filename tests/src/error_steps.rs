@@ -197,6 +197,28 @@ async fn a_transaction_is_told_of_a_write_in_doubt() {
     assert!(!txn.write_exists_for_key(&key()));
 }
 
+/// The same for the rows of a batch that were sent twice and then answered
+/// with a result code.
+#[aerospike_macro::test]
+async fn a_transaction_is_told_of_a_row_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for refusal in [Act::Rows(2), Act::Refused(2, KEY_EXISTS)] {
+        let txn = Arc::new(Txn::new());
+        let mut policy = batch_budget(1, 0, 0, 0);
+        policy.base_policy.txn = Some(txn.clone());
+        let mut ops = deletes();
+        node.next(&[Act::Code(0), Act::Close, refusal]);
+        client.batch(&policy, &mut ops).await.expect("the rows are answered");
+        for (row, op) in ops.iter().enumerate() {
+            assert!(op.in_doubt(), "{refusal:?}: {:?}", op.error());
+            let key = as_key!("test", "retry", row as i64);
+            assert!(txn.write_exists_for_key(&key), "{refusal:?}: the transaction was not told");
+        }
+        assert!(txn.write_in_doubt());
+    }
+}
+
 /// A commit whose mark was sent and not answered may have been applied: the
 /// error says so, and the transaction can no longer be aborted.
 #[aerospike_macro::test]
@@ -217,6 +239,40 @@ async fn a_commit_that_was_sent_and_not_answered_is_in_doubt() {
     assert!(txn.in_doubt(), "the transaction is not in doubt");
     node.then(Act::Code(0));
     client.abort(&txn).await.expect_err("a commit in doubt was aborted");
+}
+
+/// A row of a batch that is answered with a result code on the second try
+/// may have been applied by the first. Answered at the first try, it was not.
+#[aerospike_macro::test]
+async fn a_row_of_a_batch_sent_twice_is_in_doubt_whatever_its_answer() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    // "Not found" and "key exists" come back in two forms of row.
+    for refusal in [Act::Rows(2), Act::Refused(2, KEY_EXISTS)] {
+        let mut ops = deletes();
+        node.forget();
+        node.next(&[Act::Close, refusal]);
+        client.batch(&batch_budget(1, 0, 0, 0), &mut ops).await.expect("the rows are answered");
+        assert_eq!(node.tries(), 2);
+        for op in &ops {
+            assert!(op.error().is_some(), "the row did not fail");
+            assert!(op.in_doubt(), "{refusal:?}: {:?}", op.error());
+        }
+
+        node.next(&[refusal]);
+        client.batch(&batch_budget(1, 0, 0, 0), &mut ops).await.expect("the rows are answered");
+        for op in &ops {
+            assert!(op.error().is_some() && !op.in_doubt(), "{refusal:?}: {:?}", op.error());
+        }
+
+        // Rows that read are not in doubt after any number of tries.
+        let mut reads = reads();
+        node.next(&[Act::Close, refusal]);
+        client.batch(&batch_budget(1, 0, 0, 0), &mut reads).await.expect("the rows are answered");
+        for op in &reads {
+            assert!(op.error().is_some() && !op.in_doubt(), "{refusal:?}: {:?}", op.error());
+        }
+    }
 }
 
 /// The rows of a batch that was sent and not answered: the ones that write

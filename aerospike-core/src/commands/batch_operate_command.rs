@@ -770,11 +770,21 @@ impl BatchOperateCommand {
                         // failed, with the server's explanation and the node
                         // that answered on its error, and whatever record came
                         // with it (a UDF's FAILURE bin) kept beside it.
-                        batch_op.0.set_error(Error::server_error(
+                        // The answer is to this request: a write that an
+                        // earlier request of the batch carried too may have
+                        // been applied by that one.
+                        let mut row_error = Error::server_error(
                             batch_record.result_code,
                             node_label,
                             batch_record.error_detail,
-                        ));
+                        );
+                        if error_rules::row_in_doubt(batch_op.0.has_write(), commands_sent) {
+                            row_error.force_in_doubt();
+                            if let Some(txn) = txn {
+                                txn.on_write_in_doubt(batch_op.0.key());
+                            }
+                        }
+                        batch_op.0.set_error(row_error);
                         batch_op.0.record_mut().record = batch_record.record;
                     }
                     // Fire as the row lands; `false` (or a cancelled batch)
@@ -805,6 +815,9 @@ impl BatchOperateCommand {
                     let mut row_error = Error::server_error(rc, node_label, detail);
                     if error_rules::row_in_doubt(batch_op.0.has_write(), commands_sent) {
                         row_error.force_in_doubt();
+                        if let Some(txn) = txn {
+                            txn.on_write_in_doubt(batch_op.0.key());
+                        }
                     }
                     batch_op.0.set_error(row_error);
                     if let Some(hook) = hook {

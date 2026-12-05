@@ -333,6 +333,10 @@
   * [CLIENT-6153] A put, delete, touch, operate or UDF in a transaction that ended in doubt did
     not add its key to the transaction's writes, so neither `commit` nor `abort` settled a
     record the server may have written. The transaction is now told, as it is for batch rows.
+  * [CLIENT-6154] A write row of a batch that was sent twice and then answered with
+    `KEY_NOT_FOUND`, `FILTERED_OUT` or a UDF failure was not in doubt, although the first request
+    may have applied it. It is now, like rows answered with any other code, and a row in doubt
+    is added to the writes of the batch's transaction.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
