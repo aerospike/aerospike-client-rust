@@ -2545,7 +2545,7 @@ impl Client {
 
             if let Some(interval) = sleep_interval {
                 sleep(interval).await;
-                sleep_interval = Some(crate::policy::next_retry_interval(
+                sleep_interval = Some(crate::commands::retry_rules::next_retry_interval(
                     interval,
                     sleep_multiplier,
                 ));

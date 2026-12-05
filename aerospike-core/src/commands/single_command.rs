@@ -16,10 +16,11 @@ use std::sync::Arc;
 
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
+use crate::commands::retry_rules::{Budget, Left, Next, Stop};
 use crate::commands::{self};
 use crate::errors::{Error, Result};
 use crate::net::Connection;
-use crate::policy::{next_retry_interval, Policy};
+use crate::policy::Policy;
 use crate::{Key, ResultCode};
 use aerospike_rt::sleep;
 use aerospike_rt::time::Instant;
@@ -109,17 +110,9 @@ impl<'a> SingleCommand<'a> {
         policy: &(dyn Policy + Send + Sync),
         cmd: &'a mut (dyn commands::Command + Send),
     ) -> Result<()> {
-        let mut iterations: usize = 0;
         // Number of times the command was actually sent on the wire (matches
         // Java's `commandSentCounter`). Used to compute `in_doubt` on failure.
         let mut commands_sent: u32 = 0;
-        let iterations_as_u32 = |n: usize| {
-            if n > u32::MAX as usize {
-                u32::MAX
-            } else {
-                n as u32
-            }
-        };
         let mut last_err: Option<Error> = None;
         let mut sub_errors: Vec<Error> = Vec::new();
         let mut last_node_addr: Option<String> = None;
@@ -148,19 +141,15 @@ impl<'a> SingleCommand<'a> {
 
         // set timeout outside the loop
         let deadline = policy.deadline();
-        let effective_attempt = policy.max_retries() + 1;
-        // Retry backoff: the sleep interval starts at `sleep_between_retries`
-        // and is multiplied by `sleep_multiplier` after each retry sleep
-        // (matching the Go client). A multiplier <= 1.0 keeps it constant.
-        let sleep_multiplier = policy.sleep_multiplier();
-        let mut sleep_interval = policy.sleep_between_retries();
-        // Consecutive waits spent on an empty connection pool while a
-        // background task opens a connection (not part of the retry budget).
-        let mut pool_empty_waits: usize = 0;
-        // The last pass ended in a pool-empty wait: the attempt it began was
-        // rolled back, so the next pass starts that same attempt again and
-        // does not prepare a retry for it a second time.
-        let mut paced = false;
+        // The tries, the sleeps between them and the waits for a connection:
+        // `retry_rules` decides what each pass of the loop does. The sleep
+        // starts at `sleep_between_retries` and grows by `sleep_multiplier`
+        // (matching the Go client).
+        let mut budget = Budget::new(
+            policy.max_retries(),
+            policy.sleep_between_retries(),
+            policy.sleep_multiplier(),
+        );
 
         // Finalizes an error before returning to the caller: applies `in_doubt`
         // per Java's rule and attaches retry context (iteration count, last
@@ -177,9 +166,9 @@ impl<'a> SingleCommand<'a> {
 
         // Execute command until successful, timed out or maximum iterations have been reached.
         //
-        // `iterations` counts attempts *made so far* and is bumped only once
-        // the loop commits to another attempt (below, after the budget and
-        // deadline checks). Every error built at the top of the loop therefore
+        // The budget counts the tries *made so far*: a try is counted only
+        // once the loop commits to it (below, after the budget and deadline
+        // checks). Every error built at the top of the loop therefore
         // reports the true number of tries; a budget check that finds the
         // budget spent is not itself a try. Java stamps its exception the
         // same way, so `iteration` agrees with the reference: one attempt
@@ -192,87 +181,66 @@ impl<'a> SingleCommand<'a> {
             // budget this loop never spent). The attempt's own error goes
             // back under a timeout wrapper, the executor's cue for another
             // round; the executor keeps the cause.
-            if iterations > 0 && !cmd.can_retry() {
-                if metrics_on {
-                    if let Some(n) = &last_node {
-                        n.metrics().incr_transaction_error();
+            let retried = budget.tries() == 0 || cmd.can_retry();
+            match budget.next(retried, Left::now(deadline)) {
+                // The first try, or one that waited for a connection. A try
+                // that waited is not a new retry: the retry was prepared
+                // before the wait, and preparing it again would find no
+                // previous error, take the failure for one that is not a
+                // client timeout and move a write to the next replica.
+                Next::Try => (),
+                Next::Retry { sleep: interval } => {
+                    // Advance the partition sequence for the retry. Only treat a
+                    // client-side timeout as a timeout for partition sequencing —
+                    // a server-reported TIMEOUT should still advance the sequence.
+                    let is_client_timeout = last_err
+                        .as_ref()
+                        .is_some_and(|e| matches!(e.kind(), crate::ErrorKind::Timeout));
+                    cmd.prepare_retry(is_client_timeout);
+
+                    if let Some(interval) = interval {
+                        sleep(interval).await;
                     }
                 }
-                let err = Error::timeout("Timeout".to_string());
-                let tail = match last_err.take() {
-                    Some(e) => e.wrap(err),
-                    None => err,
-                };
-                return Err(finalize(
-                    tail,
-                    iterations_as_u32(iterations),
-                    commands_sent,
-                    last_node_addr,
-                    sub_errors,
-                ));
-            }
-
-            // check for max retries
-            if iterations >= effective_attempt {
-                // first attempt isn't a retry
-                if metrics_on {
-                    if let Some(n) = &last_node {
-                        n.metrics().incr_transaction_error();
-                    }
-                    if let Some(cluster) = cmd.cluster() {
-                        cluster.incr_max_retries_exceeded();
-                    }
-                }
-                let err = Error::max_retries_exceeded(format!("Timeout after {iterations} tries"));
-                let tail = match last_err.take() {
-                    Some(e) => e.wrap(err),
-                    None => err,
-                };
-                return Err(finalize(
-                    tail,
-                    iterations_as_u32(iterations),
-                    commands_sent,
-                    last_node_addr,
-                    sub_errors,
-                ));
-            }
-
-            // Sleep before trying again, after the first iteration. A pass
-            // that only resumes after a pool-empty wait is not a new retry:
-            // the retry was prepared before the wait, and preparing it again
-            // would find no previous error, take the failure for one that is
-            // not a client timeout and move a write to the next replica.
-            if iterations > 0 && !std::mem::take(&mut paced) {
-                // Advance the partition sequence for the retry. Only treat a
-                // client-side timeout as a timeout for partition sequencing —
-                // a server-reported TIMEOUT should still advance the sequence.
-                let is_client_timeout = last_err
-                    .as_ref()
-                    .is_some_and(|e| matches!(e.kind(), crate::ErrorKind::Timeout));
-                cmd.prepare_retry(is_client_timeout);
-
-                if let Some(interval) = sleep_interval {
-                    if let Some(deadline) = deadline {
-                        if Instant::now() + interval > deadline {
-                            // We will timeout anyway after sleep. break immediately.
-                            break;
+                Next::Stop(Stop::Deadline) => break,
+                Next::Stop(stop) => {
+                    if metrics_on {
+                        if let Some(n) = &last_node {
+                            n.metrics().incr_transaction_error();
                         }
                     }
-                    sleep(interval).await;
-                    sleep_interval = Some(next_retry_interval(interval, sleep_multiplier));
+                    let err = if stop == Stop::Retries {
+                        if metrics_on {
+                            if let Some(cluster) = cmd.cluster() {
+                                cluster.incr_max_retries_exceeded();
+                            }
+                        }
+                        Error::max_retries_exceeded(format!(
+                            "Timeout after {} tries",
+                            budget.tries()
+                        ))
+                    } else {
+                        Error::timeout("Timeout".to_string())
+                    };
+                    let tail = match last_err.take() {
+                        Some(e) => e.wrap(err),
+                        None => err,
+                    };
+                    return Err(finalize(
+                        tail,
+                        budget.tries_u32(),
+                        commands_sent,
+                        last_node_addr,
+                        sub_errors,
+                    ));
                 }
             }
 
-            // check for command timeout
-            if let Some(deadline) = deadline {
-                if Instant::now() > deadline {
-                    break;
-                }
+            // Committing to another attempt, unless the deadline has passed:
+            // count it, and file the previous attempt's error as a sub-error.
+            if !budget.begin(Left::now(deadline)) {
+                break;
             }
-
-            // Committing to another attempt: count it, and file the previous
-            // attempt's error as a sub-error.
-            iterations += 1;
             if let Some(prev) = last_err.take() {
                 sub_errors.push(prev);
             }
@@ -321,12 +289,10 @@ impl<'a> SingleCommand<'a> {
             let aq_start = Instant::now();
             let mut conn = match node.get_connection(cmd.hint()) {
                 Ok(conn) => conn,
-                Err(err)
-                    if err.is_pool_empty() && pool_empty_waits < commands::POOL_EMPTY_MAX_WAITS =>
-                {
+                Err(err) if err.is_pool_empty() && budget.wait_for_connection() => {
                     // A background task is opening a connection. This is a
                     // pacing wait, not a failure: it consumes neither the
-                    // retry budget (`iterations` is rolled back, so writes
+                    // retry budget (the try is given back, so writes
                     // with `max_retries == 0` still succeed on a cold pool)
                     // nor the node's error-rate breaker. Bounded by the
                     // command deadline (checked at the loop top) and by
@@ -335,9 +301,6 @@ impl<'a> SingleCommand<'a> {
                     // top drains `last_err` into `sub_errors` every pass, and
                     // thousands of waits must not produce thousands of
                     // sub-error entries.)
-                    iterations -= 1;
-                    pool_empty_waits += 1;
-                    paced = true;
                     sleep(commands::POOL_EMPTY_WAIT).await;
                     continue;
                 }
@@ -464,7 +427,7 @@ impl<'a> SingleCommand<'a> {
                 }
                 return Err(finalize(
                     err,
-                    iterations_as_u32(iterations),
+                    budget.tries_u32(),
                     commands_sent,
                     last_node_addr,
                     sub_errors,
@@ -503,14 +466,14 @@ impl<'a> SingleCommand<'a> {
                 cluster.incr_total_timeout_exceeded();
             }
         }
-        let err = Error::timeout(format!("Command timed out after {iterations} tries"));
+        let err = Error::timeout(format!("Command timed out after {} tries", budget.tries()));
         let tail = match last_err.take() {
             Some(e) => e.wrap(err),
             None => err,
         };
         Err(finalize(
             tail,
-            iterations_as_u32(iterations),
+            budget.tries_u32(),
             commands_sent,
             last_node_addr,
             sub_errors,

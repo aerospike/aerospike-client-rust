@@ -1,0 +1,437 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! The retry budget of a command, as functions of plain values: how many
+//! tries a call makes, when it sleeps and for how long, and when it stops.
+//! The retry loop reads the clock and does the work; what it does next is
+//! decided here, where it can be read in one place and checked for every
+//! input. See `proofs/client/README.md` at the workspace root.
+
+use aerospike_rt::time::{Duration, Instant};
+
+use super::POOL_EMPTY_MAX_WAITS;
+
+/// The longest a retry sleep grows to, whatever the multiplier.
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The time a call has left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// The call has no deadline.
+    Unbounded,
+    /// This long. At the deadline itself it is no time, and not yet late.
+    For(Duration),
+    /// The deadline has passed.
+    Nothing,
+}
+
+impl Left {
+    pub fn at(deadline: Option<Instant>, now: Instant) -> Self {
+        deadline.map_or(Self::Unbounded, |deadline| {
+            deadline
+                .checked_duration_since(now)
+                .map_or(Self::Nothing, Self::For)
+        })
+    }
+
+    /// The time left to `deadline` now.
+    pub fn now(deadline: Option<Instant>) -> Self {
+        Self::at(deadline, Instant::now())
+    }
+}
+
+/// Why a call stops trying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The command is not one this loop tries again (a stream of a query).
+    NotRetried,
+    /// Every retry has been made.
+    Retries,
+    /// The deadline has passed, or would pass during the sleep before the
+    /// next try.
+    Deadline,
+}
+
+/// What a retry loop does at the top of a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Start a try: the first one, or one that waited for a connection.
+    Try,
+    /// The last try failed and there is another: prepare it, and sleep
+    /// first for `sleep` if it is set.
+    Retry { sleep: Option<Duration> },
+    Stop(Stop),
+}
+
+/// The tries and sleeps of one call.
+///
+/// A pass of the loop asks [`next`](Self::next), sleeps if told to, and
+/// starts a try with [`begin`](Self::begin). A try that found no connection
+/// in the pool is given back with
+/// [`wait_for_connection`](Self::wait_for_connection).
+#[derive(Debug, Clone)]
+pub struct Budget {
+    max_retries: usize,
+    /// Tries begun and not given back.
+    tries: usize,
+    /// The sleep before the next retry.
+    sleep: Option<Duration>,
+    multiplier: f64,
+    /// Waits for a connection so far.
+    waits: usize,
+    /// The last pass gave its try back: the next pass starts that try
+    /// again, and is no retry.
+    resumed: bool,
+}
+
+impl Budget {
+    pub const fn new(max_retries: usize, sleep: Option<Duration>, multiplier: f64) -> Self {
+        Self {
+            max_retries,
+            tries: 0,
+            sleep,
+            multiplier,
+            waits: 0,
+            resumed: false,
+        }
+    }
+
+    /// The tries made.
+    pub const fn tries(&self) -> usize {
+        self.tries
+    }
+
+    /// The tries made, as an error reports them.
+    pub fn tries_u32(&self) -> u32 {
+        u32::try_from(self.tries).unwrap_or(u32::MAX)
+    }
+
+    /// What the loop does now. `retried` is whether the command may be
+    /// tried again after a failed try; `left` is the time left now.
+    ///
+    /// A call makes one try and then at most `max_retries` more. A sleep
+    /// that would end after the deadline is not started: the call would
+    /// time out anyway.
+    pub fn next(&mut self, retried: bool, left: Left) -> Next {
+        if self.tries == 0 {
+            return Next::Try;
+        }
+        let resumed = std::mem::take(&mut self.resumed);
+        if !retried {
+            return Next::Stop(Stop::NotRetried);
+        }
+        if self.tries > self.max_retries {
+            return Next::Stop(Stop::Retries);
+        }
+        if resumed {
+            return Next::Try;
+        }
+        let Some(interval) = self.sleep else {
+            return Next::Retry { sleep: None };
+        };
+        match left {
+            Left::Nothing => return Next::Stop(Stop::Deadline),
+            Left::For(left) if interval > left => return Next::Stop(Stop::Deadline),
+            Left::For(_) | Left::Unbounded => (),
+        }
+        self.sleep = Some(next_retry_interval(interval, self.multiplier));
+        Next::Retry { sleep: Some(interval) }
+    }
+
+    /// Starts a try, unless the deadline has passed: `left` is the time
+    /// left now, after any sleep. A try that starts is counted.
+    pub const fn begin(&mut self, left: Left) -> bool {
+        if matches!(left, Left::Nothing) {
+            return false;
+        }
+        self.tries = self.tries.saturating_add(1);
+        true
+    }
+
+    /// The try just begun found no connection in the pool while one is
+    /// being opened. Whether the loop waits and starts the same try again:
+    /// then the try is given back, so the wait spends no retry. After
+    /// [`POOL_EMPTY_MAX_WAITS`] waits the try stands and has failed.
+    pub const fn wait_for_connection(&mut self) -> bool {
+        if self.waits >= POOL_EMPTY_MAX_WAITS {
+            return false;
+        }
+        self.waits += 1;
+        self.tries = self.tries.saturating_sub(1);
+        self.resumed = true;
+        true
+    }
+}
+
+/// The sleep after a sleep of `current`: `current` times `multiplier` when
+/// that is a finite number above 1, and `current` otherwise. It grows up to
+/// [`MAX_RETRY_INTERVAL`], so a large multiplier and no total timeout cannot
+/// stall a call for hours.
+#[must_use]
+pub fn next_retry_interval(current: Duration, multiplier: f64) -> Duration {
+    if multiplier <= 1.0 || !multiplier.is_finite() {
+        return current;
+    }
+    grown(Duration::try_from_secs_f64(current.as_secs_f64() * multiplier).ok())
+}
+
+/// `product`, or the longest sleep when it is `None` (too long to count),
+/// held under the longest sleep.
+fn grown(product: Option<Duration>) -> Duration {
+    product.map_or(MAX_RETRY_INTERVAL, |product| product.min(MAX_RETRY_INTERVAL))
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any budget a call can be in, with a multiplier of 1.
+    fn any_budget() -> Budget {
+        let budget = Budget {
+            max_retries: kani::any(),
+            tries: kani::any(),
+            sleep: if kani::any() { Some(any_millis()) } else { None },
+            multiplier: 1.0,
+            waits: kani::any(),
+            resumed: kani::any(),
+        };
+        kani::assume(budget.waits <= POOL_EMPTY_MAX_WAITS);
+        budget
+    }
+
+    fn any_millis() -> Duration {
+        Duration::from_millis(u64::from(kani::any::<u32>()))
+    }
+
+    fn any_left() -> Left {
+        match kani::any::<u8>() % 3 {
+            0 => Left::Unbounded,
+            1 => Left::For(any_millis()),
+            _ => Left::Nothing,
+        }
+    }
+
+    #[kani::proof]
+    fn a_call_makes_at_most_one_try_more_than_its_retries() {
+        let mut budget = any_budget();
+        let before = budget.tries;
+        kani::assume(before < usize::MAX);
+        if matches!(budget.next(kani::any(), any_left()), Next::Stop(_)) {
+            assert_eq!(budget.tries, before);
+            return;
+        }
+        if budget.begin(any_left()) {
+            assert_eq!(budget.tries, before + 1);
+            assert!(budget.tries as u128 <= budget.max_retries as u128 + 1);
+        } else {
+            assert_eq!(budget.tries, before);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a try of a simulated call does.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Try {
+        Fails,
+        /// Finds no connection in the pool.
+        Waits,
+        Succeeds,
+    }
+
+    /// A call as the loops run it, on a clock that only sleeps move.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Call {
+        /// The tries that ran: not the ones given back for a wait.
+        tries: usize,
+        /// Passes that prepared a retry.
+        retries: usize,
+        sleeps: Vec<Duration>,
+        stop: Option<Stop>,
+        reported: u32,
+        /// The time the call took.
+        took: Duration,
+    }
+
+    const WAIT: Duration = Duration::from_millis(1);
+
+    /// Runs a call whose tries do what `script` says, then `rest` for ever.
+    fn run(mut budget: Budget, deadline: Option<Duration>, retried: bool, script: &[Try], rest: Try) -> Call {
+        let mut call = Call::default();
+        let mut script = script.iter().copied();
+        let left = |now: Duration| match deadline {
+            None => Left::Unbounded,
+            Some(deadline) => deadline.checked_sub(now).map_or(Left::Nothing, Left::For),
+        };
+        for _pass in 0..100_000 {
+            match budget.next(retried, left(call.took)) {
+                Next::Try => (),
+                Next::Retry { sleep } => {
+                    call.retries += 1;
+                    if let Some(sleep) = sleep {
+                        call.sleeps.push(sleep);
+                        call.took += sleep;
+                    }
+                }
+                Next::Stop(stop) => {
+                    call.stop = Some(stop);
+                    break;
+                }
+            }
+            if !budget.begin(left(call.took)) {
+                call.stop = Some(Stop::Deadline);
+                break;
+            }
+            match script.next().unwrap_or(rest) {
+                Try::Succeeds => {
+                    call.tries += 1;
+                    break;
+                }
+                Try::Fails => call.tries += 1,
+                Try::Waits => {
+                    if budget.wait_for_connection() {
+                        call.took += WAIT;
+                    } else {
+                        call.tries += 1;
+                    }
+                }
+            }
+        }
+        call.reported = budget.tries_u32();
+        call
+    }
+
+    fn plain(max_retries: usize) -> Budget {
+        Budget::new(max_retries, None, 1.0)
+    }
+
+    fn sleeping(max_retries: usize, millis: u64, multiplier: f64) -> Budget {
+        Budget::new(max_retries, Some(Duration::from_millis(millis)), multiplier)
+    }
+
+    const fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_call_whose_tries_all_fail_makes_one_more_than_its_retries() {
+        for max_retries in 0..20 {
+            let call = run(plain(max_retries), None, true, &[], Try::Fails);
+            assert_eq!(call.tries, max_retries + 1);
+            assert_eq!(call.retries, max_retries);
+            assert_eq!(call.reported as usize, max_retries + 1);
+            assert_eq!(call.stop, Some(Stop::Retries));
+        }
+    }
+
+    #[test]
+    fn a_try_that_succeeds_ends_the_call() {
+        let call = run(plain(5), None, true, &[Try::Fails, Try::Fails, Try::Succeeds], Try::Fails);
+        assert_eq!((call.tries, call.retries, call.stop), (3, 2, None));
+    }
+
+    #[test]
+    fn a_command_that_is_not_retried_is_tried_once() {
+        for max_retries in [0, 1, 5] {
+            let call = run(plain(max_retries), None, false, &[], Try::Fails);
+            assert_eq!((call.tries, call.retries), (1, 0));
+            assert_eq!(call.stop, Some(Stop::NotRetried));
+        }
+        // A wait for a connection is not its one try.
+        let call = run(plain(0), None, false, &[Try::Waits, Try::Waits], Try::Fails);
+        assert_eq!((call.tries, call.stop), (1, Some(Stop::NotRetried)));
+    }
+
+    #[test]
+    fn the_largest_retry_count_is_no_limit_on_the_tries() {
+        let call = run(sleeping(usize::MAX, 10, 1.0), Some(ms(1000)), true, &[], Try::Fails);
+        assert_eq!(call.stop, Some(Stop::Deadline));
+        assert_eq!(call.tries, 101);
+
+        let mut budget = plain(usize::MAX);
+        budget.tries = usize::MAX;
+        assert!(budget.begin(Left::Unbounded));
+        assert_eq!(budget.tries(), usize::MAX);
+        assert_eq!(budget.tries_u32(), u32::MAX);
+        // More tries than an error can count are reported as the most it can.
+        #[cfg(target_pointer_width = "64")]
+        {
+            budget.tries = 1 << 32;
+            assert_eq!(budget.tries_u32(), u32::MAX);
+        }
+        budget.tries = 7;
+        assert_eq!(budget.tries_u32(), 7);
+        budget.tries = usize::MAX;
+        assert_eq!(budget.next(true, Left::Unbounded), Next::Retry { sleep: None });
+    }
+
+    #[test]
+    fn the_sleeps_grow_by_the_multiplier_up_to_the_cap() {
+        let call = run(sleeping(4, 500, 2.0), None, true, &[], Try::Fails);
+        assert_eq!(call.sleeps, [ms(500), ms(1000), ms(2000), ms(4000)]);
+
+        let call = run(sleeping(4, 10_000, 3.0), None, true, &[], Try::Fails);
+        assert_eq!(call.sleeps, [ms(10_000), ms(30_000), ms(60_000), ms(60_000)]);
+
+        for multiplier in [1.0, 0.5, 0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let call = run(sleeping(3, 500, multiplier), None, true, &[], Try::Fails);
+            assert_eq!(call.sleeps, [ms(500); 3], "multiplier {multiplier}");
+        }
+
+        let call = run(plain(3), None, true, &[], Try::Fails);
+        assert_eq!(call.sleeps, []);
+    }
+
+    #[test]
+    fn a_call_makes_no_try_and_starts_no_sleep_past_its_deadline() {
+        // Tries at 0, 100, 200 and 300 ms; the sleep to 400 would end on the
+        // deadline and is taken, the one after it is not.
+        let call = run(sleeping(100, 100, 1.0), Some(ms(400)), true, &[], Try::Fails);
+        assert_eq!((call.tries, call.stop), (5, Some(Stop::Deadline)));
+        assert_eq!(call.took, ms(400));
+
+        let call = run(sleeping(100, 100, 1.0), Some(ms(399)), true, &[], Try::Fails);
+        assert_eq!((call.tries, call.took), (4, ms(300)));
+
+        // A sleep longer than the whole timeout: one try.
+        let call = run(sleeping(5, 5000, 1.0), Some(ms(800)), true, &[], Try::Fails);
+        assert_eq!((call.tries, call.sleeps.len(), call.stop), (1, 0, Some(Stop::Deadline)));
+
+        let mut budget = plain(5);
+        assert!(budget.begin(Left::For(Duration::ZERO)));
+        assert!(!budget.begin(Left::Nothing));
+        assert_eq!(budget.tries(), 1);
+        // With no sleep, the deadline is the try's to find.
+        assert_eq!(budget.next(true, Left::Nothing), Next::Retry { sleep: None });
+        // With one, no sleep starts after the deadline.
+        let mut budget = sleeping(5, 1, 1.0);
+        assert!(budget.begin(Left::Unbounded));
+        assert_eq!(budget.next(true, Left::Nothing), Next::Stop(Stop::Deadline));
+    }
+
+    #[test]
+    fn the_time_left_is_measured_to_the_deadline() {
+        let now = Instant::now();
+        assert_eq!(Left::at(None, now), Left::Unbounded);
+        assert_eq!(Left::at(Some(now), now), Left::For(Duration::ZERO));
+        assert_eq!(Left::at(Some(now + ms(7)), now), Left::For(ms(7)));
+        assert_eq!(Left::at(Some(now), now + Duration::from_nanos(1)), Left::Nothing);
+        assert_eq!(Left::now(None), Left::Unbounded);
+        assert!(matches!(Left::now(Some(now + ms(60_000))), Left::For(left) if left > ms(59_000)));
+    }
+}

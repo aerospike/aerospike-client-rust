@@ -1,0 +1,612 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! The retry and timeout budget of a command, against nodes that fail on
+//! purpose.
+//!
+//! Each test points a client with no tend task at fake nodes on the loopback.
+//! A fake answers the tend from a table, and answers each command the way
+//! the test scripted: with a result code, by closing the connection, or not
+//! at all. It keeps the time of every command it received and the timeout
+//! the command carried, so a test counts the tries of a call and measures
+//! the pauses between them. No Aerospike server is needed.
+//!
+//! `aerospike-core/src/commands/retry_rules.rs` proves the decisions of the
+//! retry loop; these tests check that the single-record loop and the batch
+//! loop spend the budget those decisions describe.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use aerospike::{
+    as_bin, as_key, BatchOperation, BatchPolicy, BatchReadPolicy, Bins, Client, ClientPolicy,
+    ClientResultCode, Error, ErrorKind, Host, Key, WritePolicy,
+};
+
+const PARTITIONS: usize = 4096;
+/// Server result codes a command is tried again after.
+const DEVICE_OVERLOAD: u8 = 18;
+/// What a timing may be off by on a loaded machine.
+const SLACK: Duration = Duration::from_millis(250);
+
+// ---------------------------------------------------------------------------
+// A fake node
+// ---------------------------------------------------------------------------
+
+/// What a fake does with a command.
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    /// Answers a single-record command with this result code.
+    Code(u8),
+    /// Answers a batch: every row is not found.
+    Rows(usize),
+    /// Closes the connection without an answer.
+    Close,
+    /// Keeps the connection and never answers.
+    Stall,
+}
+
+/// A command as a fake received it.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    at: Instant,
+    /// The timeout in the command's header, in milliseconds.
+    timeout: u32,
+}
+
+#[derive(Default)]
+struct Script {
+    /// The answers to the next commands, in order.
+    next: VecDeque<Act>,
+    /// The answer once `next` is empty.
+    then: Option<Act>,
+}
+
+/// A server on the loopback that answers the tend from a table and every
+/// command from a script.
+struct Fake {
+    addr: SocketAddr,
+    script: Arc<Mutex<Script>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    /// The connections accepted so far.
+    accepted: Arc<AtomicUsize>,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+fn bitmap(owned: Range<usize>) -> String {
+    let mut bitmap = vec![0u8; PARTITIONS / 8];
+    for id in owned {
+        bitmap[id >> 3] |= 0x80 >> (id & 7);
+    }
+    BASE64.encode(&bitmap)
+}
+
+/// A reply of single-record form: a header with a result code and nothing else.
+fn header(result_code: u8, info3: u8, batch_index: u32) -> Vec<u8> {
+    let mut out = vec![0u8; 22];
+    out[0] = 22;
+    out[3] = info3;
+    out[5] = result_code;
+    out[14..18].copy_from_slice(&batch_index.to_be_bytes());
+    out
+}
+
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut out = vec![2, 3];
+    out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
+    out.extend_from_slice(body);
+    out
+}
+
+impl Fake {
+    /// A node that lists no peer, owns every partition of `test` as its
+    /// master, and answers every command with `then`.
+    async fn start(name: &str, then: Act) -> Fake {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut table = HashMap::new();
+        for (command, value) in [
+            ("node", name.to_string()),
+            ("build", "8.1.0.0".to_string()),
+            ("cluster-name", "null".to_string()),
+            ("partition-generation", "1".to_string()),
+            ("peers-generation", "5".to_string()),
+            ("rebalance-generation", "0".to_string()),
+            ("peers-clear-std", "5,3000,[]".to_string()),
+            ("service-clear-std", format!("127.0.0.1:{}", addr.port())),
+            ("replicas", format!("test:0,1,{}", bitmap(0..PARTITIONS))),
+        ] {
+            table.insert(command.to_string(), value);
+        }
+        let table = Arc::new(Mutex::new(table));
+        let script = Arc::new(Mutex::new(Script { next: VecDeque::new(), then: Some(then) }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (tables, scripts, seens, accepts) = (table.clone(), script.clone(), seen.clone(), accepted.clone());
+        let accepting = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts.fetch_add(1, Ordering::SeqCst);
+                let (table, script, seen) = (tables.clone(), scripts.clone(), seens.clone());
+                tokio::spawn(async move {
+                    loop {
+                        let mut proto = [0u8; 8];
+                        if sock.read_exact(&mut proto).await.is_err() {
+                            return;
+                        }
+                        let mut len8 = [0u8; 8];
+                        len8[2..8].copy_from_slice(&proto[2..8]);
+                        let mut payload = vec![0u8; u64::from_be_bytes(len8) as usize];
+                        if sock.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        let out = if proto[1] == 1 {
+                            let text = String::from_utf8_lossy(&payload).into_owned();
+                            let mut body = String::new();
+                            for command in text.lines().filter(|l| !l.is_empty()) {
+                                if let Some(value) = table.lock().unwrap().get(command) {
+                                    body.push_str(command);
+                                    body.push('\t');
+                                    body.push_str(value);
+                                    body.push('\n');
+                                }
+                            }
+                            let mut out = vec![2, 1];
+                            out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
+                            out.extend_from_slice(body.as_bytes());
+                            out
+                        } else {
+                            let timeout = u32::from_be_bytes(payload[14..18].try_into().unwrap());
+                            seen.lock().unwrap().push(Seen { at: Instant::now(), timeout });
+                            let act = {
+                                let mut script = script.lock().unwrap();
+                                script.next.pop_front().or(script.then).expect("an answer is scripted")
+                            };
+                            match act {
+                                Act::Code(code) => framed(&header(code, 0, 0)),
+                                Act::Rows(rows) => {
+                                    let mut body = Vec::new();
+                                    for row in 0..rows {
+                                        body.extend_from_slice(&header(2, 0, row as u32));
+                                    }
+                                    body.extend_from_slice(&header(0, 1, 0));
+                                    framed(&body)
+                                }
+                                Act::Close => return,
+                                Act::Stall => {
+                                    // Until the client gives the connection up.
+                                    let _ = sock.read(&mut [0u8; 1]).await;
+                                    return;
+                                }
+                            }
+                        };
+                        if sock.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Fake { addr, script, seen, accepted, accepting }
+    }
+
+    fn host(&self) -> Host {
+        Host::new("127.0.0.1", self.addr.port())
+    }
+
+    /// Answers the next commands with `acts`, then goes back to its usual answer.
+    fn next(&self, acts: &[Act]) -> &Self {
+        self.script.lock().unwrap().next.extend(acts.iter().copied());
+        self
+    }
+
+    fn then(&self, act: Act) -> &Self {
+        self.script.lock().unwrap().then = Some(act);
+        self
+    }
+
+    /// The commands received since the last [`forget`](Self::forget).
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn tries(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// The pauses between the commands received.
+    fn pauses(&self) -> Vec<Duration> {
+        self.seen().windows(2).map(|pair| pair[1].at - pair[0].at).collect()
+    }
+
+    fn forget(&self) {
+        self.seen.lock().unwrap().clear();
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn client_policy() -> ClientPolicy {
+    ClientPolicy {
+        fail_if_not_connected: false,
+        timeout: 1000,
+        tend_interval: 250,
+        ..ClientPolicy::default()
+    }
+}
+
+/// A client that has tended and has no tend task. The tend leaves its
+/// connections in the pools.
+async fn client_with(policy: &ClientPolicy, seeds: &[&Fake]) -> Client {
+    let hosts: Vec<Host> = seeds.iter().map(|s| s.host()).collect();
+    let client = Client::new_untended(policy, &hosts).expect("the policy validates");
+    client.tend_once().await.expect("the tend returns");
+    client.tend_once().await.expect("the tend returns");
+    client
+}
+
+async fn client(seeds: &[&Fake]) -> Client {
+    client_with(&client_policy(), seeds).await
+}
+
+/// Leaves no connection to `node` in its pool: the next command waits while
+/// one is opened. Every connection a command takes is closed under it, until
+/// a command had to wait for a new one: then the pool was empty, and the one
+/// connection opened since is closed too.
+async fn cold(client: &Client, node: &Fake) {
+    for _ in 0..20 {
+        let accepted = node.accepted();
+        node.next(&[Act::Close]);
+        put(client, &budget(0, 0, 0, 0)).await.0.expect_err("the node closes");
+        if node.accepted() > accepted {
+            break;
+        }
+    }
+    node.script.lock().unwrap().next.clear();
+    node.forget();
+}
+
+/// The same with batches.
+async fn cold_for_a_batch(client: &Client, node: &Fake) {
+    for _ in 0..20 {
+        let accepted = node.accepted();
+        node.next(&[Act::Close]);
+        batch(client, &batch_budget(0, 0, 0, 0)).await.0.expect("the node closes");
+        if node.accepted() > accepted {
+            break;
+        }
+    }
+    node.script.lock().unwrap().next.clear();
+    node.forget();
+}
+
+fn key() -> Key {
+    as_key!("test", "retry", 1)
+}
+
+/// A write policy with this budget and nothing else that could end a call.
+fn budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u32) -> WritePolicy {
+    let mut policy = WritePolicy::default();
+    policy.base_policy.max_retries = max_retries;
+    policy.base_policy.total_timeout = total_timeout;
+    policy.base_policy.socket_timeout = socket_timeout;
+    policy.base_policy.sleep_between_retries = sleep;
+    policy
+}
+
+fn batch_budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u32) -> BatchPolicy {
+    let mut policy = BatchPolicy::default();
+    policy.base_policy.max_retries = max_retries;
+    policy.base_policy.total_timeout = total_timeout;
+    policy.base_policy.socket_timeout = socket_timeout;
+    policy.base_policy.sleep_between_retries = sleep;
+    policy
+}
+
+async fn put(client: &Client, policy: &WritePolicy) -> (Result<(), Error>, Duration) {
+    let start = Instant::now();
+    let result = client.put(policy, &key(), &[as_bin!("a", 1)]).await;
+    (result, start.elapsed())
+}
+
+/// A batch of two reads; its error is the call's, or else the first row's.
+async fn batch(client: &Client, policy: &BatchPolicy) -> (Option<Error>, Duration) {
+    let mut ops: Vec<BatchOperation> = (0..2i64)
+        .map(|i| BatchOperation::read(&BatchReadPolicy::default(), as_key!("test", "retry", i), Bins::All))
+        .collect();
+    let start = Instant::now();
+    let result = client.batch(policy, &mut ops).await;
+    let elapsed = start.elapsed();
+    let error = match result {
+        Err(error) => Some(error),
+        Ok(()) => ops.iter_mut().find_map(|op| op.error().cloned()),
+    };
+    (error, elapsed)
+}
+
+fn is(error: &Error, code: ClientResultCode) -> bool {
+    error.matches_client(&[code])
+}
+
+// ---------------------------------------------------------------------------
+// The retry budget
+// ---------------------------------------------------------------------------
+
+/// A command whose every try fails is tried once and then once more for each
+/// retry, and the error says how many tries were made.
+#[aerospike_macro::test]
+async fn a_command_is_tried_once_more_than_its_retries() {
+    let node = Fake::start("A1", Act::Code(DEVICE_OVERLOAD)).await;
+    let client = client(&[&node]).await;
+    for max_retries in [0usize, 1, 3] {
+        node.forget();
+        let (result, _) = put(&client, &budget(max_retries, 0, 0, 0)).await;
+        let error = result.expect_err("every try fails");
+        assert_eq!(node.tries(), max_retries + 1, "tries with {max_retries} retries");
+        assert!(is(&error, ClientResultCode::MaxRetriesExceeded), "{error}");
+        assert_eq!(error.iteration(), Some(max_retries as u32 + 1), "{error}");
+    }
+}
+
+/// The same for a batch.
+#[aerospike_macro::test]
+async fn a_batch_is_tried_once_more_than_its_retries() {
+    let node = Fake::start("A1", Act::Close).await;
+    let client = client(&[&node]).await;
+    for max_retries in [0usize, 1, 3] {
+        node.forget();
+        let (error, _) = batch(&client, &batch_budget(max_retries, 0, 0, 0)).await;
+        let error = error.expect("every try fails");
+        assert_eq!(node.tries(), max_retries + 1, "tries with {max_retries} retries");
+        assert!(is(&error, ClientResultCode::MaxRetriesExceeded), "{error}");
+        assert_eq!(error.iteration(), Some(max_retries as u32 + 1), "{error}");
+    }
+}
+
+/// A command and a batch that fail once and then succeed are sent twice.
+#[aerospike_macro::test]
+async fn a_try_that_succeeds_ends_the_call() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    node.next(&[Act::Code(DEVICE_OVERLOAD)]);
+    put(&client, &budget(5, 0, 0, 0)).await.0.expect("the second try succeeds");
+    assert_eq!(node.tries(), 2);
+
+    node.forget();
+    node.then(Act::Rows(2)).next(&[Act::Close]);
+    let (error, _) = batch(&client, &batch_budget(5, 0, 0, 0)).await;
+    let error = error.expect("the rows are not found");
+    assert_eq!(error.result_code(), 2, "{error}");
+    assert_eq!(node.tries(), 2);
+}
+
+/// The largest retry count means retries until the deadline, not a call
+/// that fails before its first try.
+#[aerospike_macro::test]
+async fn the_largest_retry_count_retries_until_the_deadline() {
+    let node = Fake::start("A1", Act::Code(DEVICE_OVERLOAD)).await;
+    let client = client(&[&node]).await;
+    let (result, elapsed) = put(&client, &budget(usize::MAX, 300, 0, 20)).await;
+    let error = result.expect_err("every try fails");
+    assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
+    assert!(node.tries() > 2, "{} tries", node.tries());
+    assert!(elapsed <= Duration::from_millis(300) + SLACK, "{elapsed:?}");
+
+    node.forget();
+    node.then(Act::Close);
+    let (error, elapsed) = batch(&client, &batch_budget(usize::MAX, 300, 0, 20)).await;
+    let error = error.expect("every try fails");
+    assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
+    assert!(node.tries() > 2, "{} tries", node.tries());
+    assert!(elapsed <= Duration::from_millis(300) + SLACK, "{elapsed:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The first retry of a command that waited for a connection
+// ---------------------------------------------------------------------------
+
+/// A command that finds no connection in the pool waits while one is opened,
+/// and the wait is none of its tries: with no retry at all it still succeeds.
+#[aerospike_macro::test]
+async fn a_wait_for_a_connection_spends_no_retry() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    cold(&client, &node).await;
+    let accepted = node.accepted();
+    put(&client, &budget(0, 0, 0, 0)).await.0.expect("the one try succeeds");
+    assert_eq!((node.tries(), node.accepted()), (1, accepted + 1), "one try, on a new connection");
+
+    cold_for_a_batch(&client, &node).await;
+    let accepted = node.accepted();
+    node.then(Act::Rows(2));
+    let (error, _) = batch(&client, &batch_budget(0, 0, 0, 0)).await;
+    assert_eq!(error.expect("the rows are not found").result_code(), 2);
+    assert_eq!((node.tries(), node.accepted()), (1, accepted + 1), "one try, on a new connection");
+}
+
+// ---------------------------------------------------------------------------
+// The deadline
+// ---------------------------------------------------------------------------
+
+/// A call with a total timeout returns by it, whatever the node does, and no
+/// read waits longer than the socket timeout.
+#[aerospike_macro::test]
+async fn a_call_returns_by_its_total_timeout() {
+    let node = Fake::start("A1", Act::Stall).await;
+    let client = client(&[&node]).await;
+    for (socket, retries, most_tries) in [(0u32, 0usize, 1usize), (0, 10, 1), (1000, 10, 1), (100, 10, 4)] {
+        node.forget();
+        let (result, elapsed) = put(&client, &budget(retries, 350, socket, 0)).await;
+        let error = result.expect_err("the node never answers");
+        assert!(error.is_client_timeout() || is(&error, ClientResultCode::MaxRetriesExceeded), "{error}");
+        assert!(elapsed <= Duration::from_millis(350) + SLACK, "socket {socket}: {elapsed:?}");
+        assert!(node.tries() <= most_tries, "socket {socket}: {} tries", node.tries());
+        if socket == 100 {
+            assert!(node.tries() >= 3, "{} tries", node.tries());
+            for pause in node.pauses() {
+                assert!(pause <= Duration::from_millis(100) + SLACK, "a read waited {pause:?}");
+            }
+        } else if retries > 0 {
+            assert!(elapsed >= Duration::from_millis(330), "socket {socket}: {elapsed:?}");
+        }
+
+        node.forget();
+        let (error, elapsed) = batch(&client, &batch_budget(retries, 350, socket, 0)).await;
+        let error = error.expect("the node never answers");
+        assert!(error.is_client_timeout() || is(&error, ClientResultCode::MaxRetriesExceeded), "{error}");
+        assert!(elapsed <= Duration::from_millis(350) + SLACK, "batch, socket {socket}: {elapsed:?}");
+        assert!(node.tries() <= most_tries, "batch, socket {socket}: {} tries", node.tries());
+    }
+}
+
+/// A call with no total timeout ends with its retries, each read waiting
+/// the socket timeout.
+#[aerospike_macro::test]
+async fn a_call_with_no_deadline_ends_with_its_retries() {
+    let node = Fake::start("A1", Act::Stall).await;
+    let client = client(&[&node]).await;
+    let (result, elapsed) = put(&client, &budget(2, 0, 80, 0)).await;
+    let error = result.expect_err("the node never answers");
+    assert!(is(&error, ClientResultCode::MaxRetriesExceeded), "{error}");
+    assert_eq!(node.tries(), 3);
+    assert!(elapsed <= Duration::from_millis(240) + SLACK, "{elapsed:?}");
+
+    node.forget();
+    let (error, elapsed) = batch(&client, &batch_budget(2, 0, 80, 0)).await;
+    let error = error.expect("the node never answers");
+    assert!(is(&error, ClientResultCode::MaxRetriesExceeded), "{error}");
+    assert_eq!(node.tries(), 3);
+    assert!(elapsed <= Duration::from_millis(240) + SLACK, "{elapsed:?}");
+}
+
+/// The sleep between two tries starts at the policy's and grows by its
+/// multiplier.
+#[aerospike_macro::test]
+async fn the_sleep_between_tries_grows_by_the_multiplier() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    put(&client, &budget(0, 0, 0, 0)).await.0.expect("the pool is warm after this");
+
+    node.forget();
+    node.then(Act::Code(DEVICE_OVERLOAD));
+    let mut policy = budget(3, 0, 0, 60);
+    policy.base_policy.sleep_multiplier = 2.0;
+    put(&client, &policy).await.0.expect_err("every try fails");
+    let pauses = node.pauses();
+    assert_eq!(pauses.len(), 3);
+    for (pause, sleep) in pauses.iter().zip([60u64, 120, 240]) {
+        let sleep = Duration::from_millis(sleep);
+        assert!(*pause >= sleep - Duration::from_millis(5) && *pause <= sleep + SLACK, "{pause:?} for {sleep:?}");
+    }
+
+    node.forget();
+    node.then(Act::Close);
+    let mut policy = batch_budget(3, 0, 0, 60);
+    policy.base_policy.sleep_multiplier = 2.0;
+    batch(&client, &policy).await.0.expect("every try fails");
+    let pauses = node.pauses();
+    assert_eq!(pauses.len(), 3);
+    for (pause, sleep) in pauses.iter().zip([60u64, 120, 240]) {
+        let sleep = Duration::from_millis(sleep);
+        assert!(*pause >= sleep - Duration::from_millis(5) && *pause <= sleep + SLACK, "{pause:?} for {sleep:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the server is told
+// ---------------------------------------------------------------------------
+
+/// Every try carries the smaller of the socket and the total timeout when
+/// the call has a total timeout, and none when it has not.
+#[aerospike_macro::test]
+async fn every_try_carries_the_timeout_of_the_policy() {
+    let node = Fake::start("A1", Act::Code(DEVICE_OVERLOAD)).await;
+    let client = client(&[&node]).await;
+    for (socket, total, sent) in [(0u32, 0u32, 0u32), (100, 0, 0), (0, 700, 700), (200, 700, 200), (900, 700, 700)] {
+        node.forget();
+        node.then(Act::Code(DEVICE_OVERLOAD));
+        put(&client, &budget(2, total, socket, 0)).await.0.expect_err("every try fails");
+        let seen = node.seen();
+        assert_eq!(seen.len(), 3);
+        for command in seen {
+            assert_eq!(command.timeout, sent, "socket {socket}, total {total}");
+        }
+
+        node.forget();
+        node.then(Act::Close);
+        batch(&client, &batch_budget(2, total, socket, 0)).await.0.expect("every try fails");
+        let seen = node.seen();
+        assert_eq!(seen.len(), 3);
+        for command in seen {
+            assert_eq!(command.timeout, sent, "batch, socket {socket}, total {total}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The circuit breaker
+// ---------------------------------------------------------------------------
+
+/// A node over its error limit is sent nothing, a refusal is not one more
+/// error, and the node is asked again once the window has ended.
+#[aerospike_macro::test]
+async fn a_node_over_its_error_limit_is_sent_nothing_until_the_window_ends() {
+    let node = Fake::start("A1", Act::Close).await;
+    let policy = ClientPolicy { max_error_rate: 2, error_rate_window: 1, ..client_policy() };
+    let client = client_with(&policy, &[&node]).await;
+    let errors = || client.nodes()[0].error_rate_count();
+
+    for sent in 1..=3 {
+        put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the node closes");
+        assert_eq!((node.tries(), errors()), (sent, sent));
+    }
+
+    // Over the limit: a single command and a batch are refused, with retries
+    // too, and nothing is counted.
+    let (result, _) = put(&client, &budget(3, 0, 0, 0)).await;
+    let error = result.expect_err("the node is refused");
+    assert!(is(&error, ClientResultCode::MaxErrorRate), "{error}");
+    let (error, _) = batch(&client, &batch_budget(3, 0, 0, 0)).await;
+    assert!(is(&error.expect("the node is refused"), ClientResultCode::MaxErrorRate));
+    assert_eq!((node.tries(), errors()), (3, 3));
+
+    client.tend_once().await.expect("the tend returns");
+    assert_eq!(errors(), 0);
+    node.then(Act::Code(0));
+    put(&client, &budget(0, 0, 0, 0)).await.0.expect("the node is asked again");
+    assert_eq!(node.tries(), 4);
+}
