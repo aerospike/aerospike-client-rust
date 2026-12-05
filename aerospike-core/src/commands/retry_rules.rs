@@ -125,10 +125,10 @@ impl Budget {
     /// that would end after the deadline is not started: the call would
     /// time out anyway.
     pub fn next(&mut self, retried: bool, left: Left) -> Next {
+        let resumed = std::mem::take(&mut self.resumed);
         if self.tries == 0 {
             return Next::Try;
         }
-        let resumed = std::mem::take(&mut self.resumed);
         if !retried {
             return Next::Stop(Stop::NotRetried);
         }
@@ -237,6 +237,26 @@ mod proofs {
             assert!(budget.tries as u128 <= budget.max_retries as u128 + 1);
         } else {
             assert_eq!(budget.tries, before);
+        }
+    }
+
+    /// After a try that failed, the next pass is a retry with the sleep of
+    /// the policy, whatever happened before that try: a wait for a
+    /// connection before it does not make it a first try again.
+    #[kani::proof]
+    fn a_try_that_failed_is_followed_by_a_retry() {
+        let mut budget = any_budget();
+        kani::assume(budget.tries < usize::MAX);
+        if matches!(budget.next(true, any_left()), Next::Stop(_)) || !budget.begin(any_left()) {
+            return;
+        }
+        // The try ran and failed.
+        let sleep = budget.sleep;
+        let next = budget.next(true, Left::Unbounded);
+        if budget.tries > budget.max_retries {
+            assert_eq!(next, Next::Stop(Stop::Retries));
+        } else {
+            assert_eq!(next, Next::Retry { sleep });
         }
     }
 }
@@ -378,6 +398,51 @@ mod tests {
         assert_eq!(budget.tries_u32(), 7);
         budget.tries = usize::MAX;
         assert_eq!(budget.next(true, Left::Unbounded), Next::Retry { sleep: None });
+    }
+
+    #[test]
+    fn a_wait_for_a_connection_spends_no_retry() {
+        // With no retry at all, a call still waits for its connection.
+        let call = run(plain(0), None, true, &[Try::Waits, Try::Waits, Try::Waits, Try::Succeeds], Try::Fails);
+        assert_eq!((call.tries, call.retries, call.stop, call.reported), (1, 0, None, 1));
+
+        let script = [Try::Waits, Try::Fails, Try::Waits, Try::Waits, Try::Fails, Try::Waits];
+        let call = run(sleeping(2, 50, 1.0), None, true, &script, Try::Fails);
+        assert_eq!((call.tries, call.retries, call.reported), (3, 2, 3));
+        assert_eq!(call.sleeps, [ms(50), ms(50)]);
+        assert_eq!(call.took, ms(100) + 4 * WAIT);
+    }
+
+    /// The try after a wait is not a retry, and the pass after that try is.
+    #[test]
+    fn a_retry_after_a_wait_for_a_connection_is_prepared_and_sleeps() {
+        for waits in 1..4 {
+            let mut script = vec![Try::Waits; waits];
+            script.extend([Try::Fails, Try::Succeeds]);
+            let call = run(sleeping(3, 50, 1.0), None, true, &script, Try::Fails);
+            assert_eq!((call.tries, call.retries), (2, 1), "{waits} waits");
+            assert_eq!(call.sleeps, [ms(50)], "{waits} waits");
+        }
+        // A wait in the middle of a retry does not prepare it twice.
+        let script = [Try::Fails, Try::Waits, Try::Waits, Try::Fails, Try::Succeeds];
+        let call = run(sleeping(3, 50, 1.0), None, true, &script, Try::Fails);
+        assert_eq!((call.tries, call.retries), (3, 2));
+        assert_eq!(call.sleeps, [ms(50), ms(50)]);
+    }
+
+    #[test]
+    fn a_call_stops_waiting_for_a_connection_after_the_most_waits() {
+        let call = run(plain(0), None, true, &[], Try::Waits);
+        assert_eq!((call.tries, call.stop), (1, Some(Stop::Retries)));
+        assert_eq!(call.took, WAIT * POOL_EMPTY_MAX_WAITS as u32);
+
+        let call = run(plain(3), None, true, &[], Try::Waits);
+        assert_eq!((call.tries, call.retries, call.stop), (4, 3, Some(Stop::Retries)));
+
+        // With a deadline the waits end with it.
+        let call = run(plain(3), Some(ms(20)), true, &[], Try::Waits);
+        assert_eq!((call.tries, call.stop), (0, Some(Stop::Deadline)));
+        assert_eq!(call.took, ms(21));
     }
 
     #[test]

@@ -40,7 +40,7 @@ use tokio::net::TcpListener;
 
 use aerospike::{
     as_bin, as_key, BatchOperation, BatchPolicy, BatchReadPolicy, Bins, Client, ClientPolicy,
-    ClientResultCode, Error, ErrorKind, Host, Key, WritePolicy,
+    ClientResultCode, Error, ErrorKind, Host, Key, Replica, WritePolicy,
 };
 
 const PARTITIONS: usize = 4096;
@@ -85,7 +85,9 @@ struct Script {
 /// A server on the loopback that answers the tend from a table and every
 /// command from a script.
 struct Fake {
+    name: String,
     addr: SocketAddr,
+    table: Arc<Mutex<HashMap<String, String>>>,
     script: Arc<Mutex<Script>>,
     seen: Arc<Mutex<Vec<Seen>>>,
     /// The connections accepted so far.
@@ -215,11 +217,16 @@ impl Fake {
                 });
             }
         });
-        Fake { addr, script, seen, accepted, accepting }
+        Fake { name: name.to_string(), addr, table, script, seen, accepted, accepting }
     }
 
     fn host(&self) -> Host {
         Host::new("127.0.0.1", self.addr.port())
+    }
+
+    fn set(&self, command: &str, value: &str) -> &Self {
+        self.table.lock().unwrap().insert(command.to_string(), value.to_string());
+        self
     }
 
     /// Answers the next commands with `acts`, then goes back to its usual answer.
@@ -312,6 +319,19 @@ async fn cold_for_a_batch(client: &Client, node: &Fake) {
     }
     node.script.lock().unwrap().next.clear();
     node.forget();
+}
+
+/// A master and a replica of every partition of `test`.
+async fn pair() -> (Fake, Fake) {
+    let master = Fake::start("A1", Act::Code(0)).await;
+    let replica = Fake::start("B2", Act::Code(0)).await;
+    let (all, none) = (bitmap(0..PARTITIONS), bitmap(0..0));
+    master.set("replicas", &format!("test:0,2,{all},{none}"));
+    replica.set("replicas", &format!("test:0,2,{none},{all}"));
+    let list = |peer: &Fake| format!("5,3000,[[{},,[127.0.0.1:{}]]]", peer.name, peer.addr.port());
+    master.set("peers-clear-std", &list(&replica));
+    replica.set("peers-clear-std", &list(&master));
+    (master, replica)
 }
 
 fn key() -> Key {
@@ -456,6 +476,37 @@ async fn a_wait_for_a_connection_spends_no_retry() {
     let (error, _) = batch(&client, &batch_budget(0, 0, 0, 0)).await;
     assert_eq!(error.expect("the rows are not found").result_code(), 2);
     assert_eq!((node.tries(), node.accepted()), (1, accepted + 1), "one try, on a new connection");
+}
+
+/// A command that finds no connection in the pool waits while one is opened.
+/// Its first retry is a retry like any other: it sleeps first.
+#[aerospike_macro::test]
+async fn the_first_retry_after_a_wait_for_a_connection_sleeps() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    cold(&client, &node).await;
+    node.next(&[Act::Code(DEVICE_OVERLOAD), Act::Code(DEVICE_OVERLOAD)]);
+    put(&client, &budget(5, 0, 0, 300)).await.0.expect("the third try succeeds");
+    let pauses = node.pauses();
+    assert_eq!(pauses.len(), 2);
+    for pause in pauses {
+        assert!(pause >= Duration::from_millis(290), "a retry came after {pause:?}");
+    }
+}
+
+/// And it goes where a retry goes: a write that a node refused is sent to the
+/// next replica.
+#[aerospike_macro::test]
+async fn the_first_retry_after_a_wait_for_a_connection_moves_to_the_next_replica() {
+    let (master, replica) = pair().await;
+    let client = client(&[&master, &replica]).await;
+    assert_eq!(client.nodes().len(), 2);
+    cold(&client, &master).await;
+    master.then(Act::Code(DEVICE_OVERLOAD));
+    let mut policy = budget(1, 0, 0, 0);
+    policy.base_policy.replica = Replica::Sequence;
+    put(&client, &policy).await.0.expect("the replica takes the write");
+    assert_eq!((master.tries(), replica.tries()), (1, 1));
 }
 
 // ---------------------------------------------------------------------------

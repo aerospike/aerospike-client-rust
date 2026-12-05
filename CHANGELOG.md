@@ -301,6 +301,10 @@
   * [CLIENT-6142] A single-record command whose policy sets `max_retries` to `usize::MAX` failed
     before its first try: a debug build panicked on `max_retries + 1`, and a release build returned
     `MaxRetriesExceeded` after 0 tries. The largest count now means retries until the deadline.
+  * [CLIENT-6143] The first retry of a command that had waited for a connection on its first try
+    (an empty pool) did not sleep for `sleep_between_retries` and did not move to the next
+    replica: a write that a node refused was sent to the same node again at once. It is now a
+    retry like any other.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
