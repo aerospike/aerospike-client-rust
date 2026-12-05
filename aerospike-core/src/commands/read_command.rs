@@ -49,6 +49,18 @@ impl<'a> ReadCommand<'a> {
         }
     }
 
+    /// Tells the transaction what a reply said about the record, whatever
+    /// its result code: the version it came with is verified at the commit.
+    fn tell_txn(&self, version: Option<u64>, result_code: ResultCode) {
+        if let Some(txn) = &self.policy.txn {
+            if self.is_write {
+                txn.on_write(self.single_command.key, version, result_code);
+            } else {
+                txn.on_read(self.single_command.key, version);
+            }
+        }
+    }
+
     pub fn new(policy: &'a ReadPolicy, cluster: Arc<Cluster>, key: &'a Key, bins: Bins) -> Self {
         let partition = Partition::for_read(
             &cluster,
@@ -275,21 +287,16 @@ impl Command for ReadCommand<'_> {
                     self.parse_record(conn, op_count, field_count, generation, expiration)?
                 };
 
-                if let Some(txn) = &self.policy.txn {
-                    if self.is_write {
-                        txn.on_write(self.single_command.key, version, rc);
-                    } else {
-                        txn.on_read(self.single_command.key, version);
-                    }
-                }
+                self.tell_txn(version, rc);
 
                 self.record = Some(record);
                 Ok(())
             }
             ResultCode::UdfBadResponse => {
                 // record bin "FAILURE" contains details about the UDF error
-                let (record, _version) =
+                let (record, version) =
                     self.parse_record(conn, op_count, field_count, generation, expiration)?;
+                self.tell_txn(version, rc);
                 let reason = record
                     .bins
                     .get("FAILURE")
@@ -300,8 +307,12 @@ impl Command for ReadCommand<'_> {
                 // Walk the response fields on the error path too, so any
                 // extended server error detail is surfaced (the server may
                 // attach it to KEY_NOT_FOUND / FILTERED_OUT responses).
-                let error_detail = conn.buffer.parse_response_fields(field_count).error_detail;
-                Err(Error::server_error(rc, conn.addr.clone(), error_detail))
+                let parsed = conn.buffer.parse_response_fields(field_count);
+                // "Not found" and "filtered out" come with the version of
+                // the record in a transaction, and so does a write refused
+                // for what the record is: the commit has to verify it.
+                self.tell_txn(parsed.version, rc);
+                Err(Error::server_error(rc, conn.addr.clone(), parsed.error_detail))
             }
         }
     }

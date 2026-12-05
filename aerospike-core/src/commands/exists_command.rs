@@ -112,13 +112,23 @@ impl Command for ExistsCommand<'_> {
         // server attaches an ERROR_MESSAGE field to the body (this command is
         // NOBINDATA, so on success there is nothing else to read).
         let mut error_detail = None;
+        let mut version = None;
         if receive_size > 0 {
             conn.buffer.resize_buffer(receive_size)?;
             conn.read_body(receive_size).await?;
             conn.buffer.reset_offset();
             if field_count > 0 {
-                error_detail = conn.buffer.parse_response_fields(field_count).error_detail;
+                let parsed = conn.buffer.parse_response_fields(field_count);
+                error_detail = parsed.error_detail;
+                version = parsed.version;
             }
+        }
+
+        // In a transaction the server sends the version of the record with
+        // "found" and with "not found": both are what the transaction read,
+        // and the commit verifies it.
+        if let Some(txn) = &self.policy.base_policy.txn {
+            txn.on_read(self.single_command.key, version);
         }
 
         if result_code != ResultCode::Ok && result_code != ResultCode::KeyNotFoundError {

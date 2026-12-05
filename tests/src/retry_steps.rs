@@ -29,7 +29,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,6 +73,9 @@ pub(super) enum Act {
     Refused(usize, u8),
     /// Answers a transaction's first write with success and a deadline.
     Deadline,
+    /// Answers with this result code and this record version, as a server
+    /// answers a command of a transaction.
+    Versioned(u8, u8),
 }
 
 /// A command as a fake received it.
@@ -82,6 +84,36 @@ pub(super) struct Seen {
     at: Instant,
     /// The timeout in the command's header, in milliseconds.
     timeout: u32,
+    /// What the command is, read from its header.
+    pub(super) kind: &'static str,
+}
+
+/// What a command is, from its header: the steps of a transaction are told
+/// apart by their flags and by the set of the monitor record.
+fn kind_of(payload: &[u8]) -> &'static str {
+    let (info1, info2, info4) = (payload[1], payload[2], payload[4]);
+    let holds = |text: &[u8]| payload.windows(text.len()).any(|w| w == text);
+    if info1 & 8 != 0 {
+        "batch"
+    } else if info4 & 1 != 0 {
+        "verify"
+    } else if info4 & 2 != 0 {
+        "roll-forward"
+    } else if info4 & 4 != 0 {
+        "roll-back"
+    } else if holds(b"<ERO~MRT") {
+        if info2 & 2 != 0 {
+            "close"
+        } else if holds(b"fwd") {
+            "mark"
+        } else {
+            "add-keys"
+        }
+    } else if info2 & 1 != 0 {
+        "write"
+    } else {
+        "read"
+    }
 }
 
 #[derive(Default)]
@@ -113,7 +145,7 @@ impl Drop for Fake {
     }
 }
 
-fn bitmap(owned: Range<usize>) -> String {
+fn bitmap(owned: impl IntoIterator<Item = usize>) -> String {
     let mut bitmap = vec![0u8; PARTITIONS / 8];
     for id in owned {
         bitmap[id >> 3] |= 0x80 >> (id & 7);
@@ -206,7 +238,7 @@ impl Fake {
                             out
                         } else {
                             let timeout = u32::from_be_bytes(payload[14..18].try_into().unwrap());
-                            seen.lock().unwrap().push(Seen { at: Instant::now(), timeout });
+                            seen.lock().unwrap().push(Seen { at: Instant::now(), timeout, kind: kind_of(&payload) });
                             let act = {
                                 let mut script = script.lock().unwrap();
                                 script.next.pop_front().or(script.then).expect("an answer is scripted")
@@ -240,6 +272,12 @@ impl Fake {
                                     body[19] = 1;
                                     body.extend_from_slice(&[0, 0, 0, 5, 6]);
                                     body.extend_from_slice(&60i32.to_le_bytes());
+                                    framed(&body)
+                                }
+                                Act::Versioned(code, version) => {
+                                    let mut body = header(code, 0, 0);
+                                    body[19] = 1;
+                                    body.extend_from_slice(&[0, 0, 0, 8, 3, version, 0, 0, 0, 0, 0, 0]);
                                     framed(&body)
                                 }
                                 Act::Late(millis, code) => {
@@ -299,6 +337,11 @@ impl Fake {
         self.seen.lock().unwrap().clone()
     }
 
+    /// What each command received was, in order.
+    pub(super) fn kinds(&self) -> Vec<&'static str> {
+        self.seen.lock().unwrap().iter().map(|seen| seen.kind).collect()
+    }
+
     pub(super) fn tries(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
@@ -321,7 +364,7 @@ impl Fake {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn client_policy() -> ClientPolicy {
+pub(super) fn client_policy() -> ClientPolicy {
     ClientPolicy {
         fail_if_not_connected: false,
         timeout: 1000,
@@ -332,7 +375,7 @@ fn client_policy() -> ClientPolicy {
 
 /// A client that has tended and has no tend task. The tend leaves its
 /// connections in the pools.
-async fn client_with(policy: &ClientPolicy, seeds: &[&Fake]) -> Client {
+pub(super) async fn client_with(policy: &ClientPolicy, seeds: &[&Fake]) -> Client {
     let hosts: Vec<Host> = seeds.iter().map(|s| s.host()).collect();
     let client = Client::new_untended(policy, &hosts).expect("the policy validates");
     client.tend_once().await.expect("the tend returns");

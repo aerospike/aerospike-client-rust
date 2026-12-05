@@ -66,6 +66,8 @@ mod retry_steps;
 mod error_steps;
 #[cfg(feature = "rt-tokio")]
 mod version_steps;
+#[cfg(feature = "rt-tokio")]
+mod txn_steps;
 // The fake nodes these tests drive are tokio listeners and tasks.
 #[cfg(feature = "rt-tokio")]
 mod tend_steps;

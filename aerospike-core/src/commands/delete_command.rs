@@ -136,6 +136,12 @@ impl Command for DeleteCommand<'_> {
         };
         let version = parsed.version;
 
+        // Before the result code is looked at: a refused delete can come with
+        // the record's version, which the commit has to verify.
+        if let Some(txn) = &self.policy.base_policy.txn {
+            txn.on_write(self.single_command.key, version, result_code);
+        }
+
         if result_code != ResultCode::Ok && result_code != ResultCode::KeyNotFoundError {
             return Err(Error::server_error(
                 result_code,
@@ -145,10 +151,6 @@ impl Command for DeleteCommand<'_> {
         }
 
         self.existed = result_code == ResultCode::Ok;
-
-        if let Some(txn) = &self.policy.base_policy.txn {
-            txn.on_write(self.single_command.key, version, result_code);
-        }
 
         Ok(())
     }

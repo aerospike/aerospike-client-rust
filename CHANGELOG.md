@@ -345,6 +345,13 @@
     into the cluster with version 0.0.0.0: the check for the oldest supported server (4.9.0.3)
     was skipped, and the node was sent the info commands of servers before 8.1. Such a node is
     now refused, like a node whose build cannot be read.
+  * [CLIENT-6160] A transaction that read a record that was not there (`get`, `exists`, a
+    reading `operate`, `touch`), or had a write refused for what the record is (create-only on a
+    record that exists, update-only on one that does not, a generation that does not match),
+    committed after another client had created or changed that record. The server sends the
+    record's version with such an answer; the single-record commands dropped it, and `exists`
+    recorded no version at all, found or not. The version is now a read of the transaction and the
+    commit verifies it, as for a row of a batch and as in the Java client.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

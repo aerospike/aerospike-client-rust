@@ -138,16 +138,19 @@ impl Command for WriteCommand<'_> {
         };
         let version = parsed.version;
 
+        // Before the result code is looked at: a write the server refused
+        // for what the record is (it exists, it does not, its generation)
+        // comes with the record's version, which the commit has to verify.
+        if let Some(txn) = &self.policy.base_policy.txn {
+            txn.on_write(self.single_command.key, version, result_code);
+        }
+
         if result_code != ResultCode::Ok {
             return Err(Error::server_error(
                 result_code,
                 conn.addr.clone(),
                 parsed.error_detail,
             ));
-        }
-
-        if let Some(txn) = &self.policy.base_policy.txn {
-            txn.on_write(self.single_command.key, version, result_code);
         }
 
         Ok(())

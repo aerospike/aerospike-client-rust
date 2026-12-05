@@ -1185,3 +1185,169 @@ async fn txn_read_only_operate_is_recorded_as_a_read() {
 
     client.abort(&txn).await.unwrap();
 }
+
+// =============================================================================
+// What a transaction learned about a record is checked when it commits
+// =============================================================================
+
+/// The commit of `txn` fails at the verify step.
+async fn assert_commit_fails_to_verify(client: &aerospike::Client, txn: &Arc<Txn>, what: &str) {
+    match client.commit(txn).await {
+        Ok(status) => panic!("{what}: the commit went through ({status:?})"),
+        Err(err) => match err.kind() {
+            aerospike::ErrorKind::Commit { error_type, .. } => {
+                assert_eq!(*error_type, CommitErrorType::VerifyFail, "{what}");
+            }
+            other => panic!("{what}: expected a commit error, got {other:?}"),
+        },
+    }
+}
+
+/// A transaction that read a record and found none has learned that the
+/// record is not there. When another client creates the record before the
+/// commit, the commit fails: with `get`, `exists`, an `operate` that reads, a
+/// `touch` and a batch read.
+#[aerospike_macro::test]
+async fn txn_that_found_no_record_does_not_commit_once_the_record_is_there() {
+    let client = common::client().await;
+    skip_if_no_mrt!(&client);
+    let ns = common::namespace();
+    let set = &common::rand_str(10);
+
+    for what in ["get", "exists", "operate", "touch", "batch"] {
+        let key = as_key!(ns, set, &common::rand_str(50));
+        let txn = Arc::new(Txn::new());
+        let mut rp = ReadPolicy::default();
+        rp.base_policy.txn = Some(txn.clone());
+        let mut wp = WritePolicy::default();
+        wp.base_policy.txn = Some(txn.clone());
+
+        match what {
+            "get" => {
+                let err = client.get(&rp, &key, Bins::All).await.unwrap_err();
+                assert!(err.matches(&[ResultCode::KeyNotFoundError]), "{err}");
+            }
+            "exists" => assert!(!client.exists(&rp, &key).await.unwrap()),
+            "operate" => {
+                let err = client.operate(&wp, &key, &[operations::get()]).await.unwrap_err();
+                assert!(err.matches(&[ResultCode::KeyNotFoundError]), "{err}");
+            }
+            "touch" => {
+                let err = client.touch(&wp, &key).await.unwrap_err();
+                assert!(err.matches(&[ResultCode::KeyNotFoundError]), "{err}");
+            }
+            _ => {
+                // Two keys, so that the batch is not sent as one command.
+                let other = as_key!(ns, set, &common::rand_str(50));
+                let mut bp = aerospike::BatchPolicy::default();
+                bp.base_policy.txn = Some(txn.clone());
+                let read = aerospike::BatchReadPolicy::default();
+                let mut ops = vec![
+                    aerospike::BatchOperation::read(&read, key.clone(), Bins::All),
+                    aerospike::BatchOperation::read(&read, other, Bins::All),
+                ];
+                client.batch(&bp, &mut ops).await.unwrap();
+                assert_eq!(ops[0].result_code(), Some(ResultCode::KeyNotFoundError));
+            }
+        }
+
+        client.put(&WritePolicy::default(), &key, &[as_bin!("bin", 1)]).await.unwrap();
+
+        assert_commit_fails_to_verify(&client, &txn, what).await;
+        common::delete_durably(&client, &WritePolicy::default(), &key).await.unwrap();
+    }
+}
+
+/// A transaction that saw a record with `exists` has read it. When another
+/// client changes the record before the commit, the commit fails.
+#[aerospike_macro::test]
+async fn txn_that_saw_a_record_exists_does_not_commit_once_the_record_changed() {
+    let client = common::client().await;
+    skip_if_no_mrt!(&client);
+    let key = as_key!(common::namespace(), &common::rand_str(10), &common::rand_str(50));
+    client.put(&WritePolicy::default(), &key, &[as_bin!("bin", 1)]).await.unwrap();
+
+    let txn = Arc::new(Txn::new());
+    let mut rp = ReadPolicy::default();
+    rp.base_policy.txn = Some(txn.clone());
+    assert!(client.exists(&rp, &key).await.unwrap());
+
+    client.put(&WritePolicy::default(), &key, &[as_bin!("bin", 2)]).await.unwrap();
+    assert_commit_fails_to_verify(&client, &txn, "exists").await;
+    common::delete_durably(&client, &WritePolicy::default(), &key).await.unwrap();
+}
+
+/// A write the server refused because of what the record is has told the
+/// transaction what the record is: a create that found the record, an update
+/// that found none. When another client changes that before the commit, the
+/// commit fails.
+#[aerospike_macro::test]
+async fn txn_whose_write_was_refused_does_not_commit_once_the_record_changed() {
+    let client = common::client().await;
+    skip_if_no_mrt!(&client);
+    let ns = common::namespace();
+    let set = &common::rand_str(10);
+
+    // A create that found the record; the record is then removed.
+    let key = as_key!(ns, set, &common::rand_str(50));
+    client.put(&WritePolicy::default(), &key, &[as_bin!("bin", 1)]).await.unwrap();
+    let txn = Arc::new(Txn::new());
+    let mut wp = WritePolicy::default();
+    wp.base_policy.txn = Some(txn.clone());
+    wp.record_exists_action = aerospike::RecordExistsAction::CreateOnly;
+    let err = client.put(&wp, &key, &[as_bin!("bin", 2)]).await.unwrap_err();
+    assert!(err.matches(&[ResultCode::KeyExistsError]), "{err}");
+    common::delete_durably(&client, &WritePolicy::default(), &key).await.unwrap();
+    assert_commit_fails_to_verify(&client, &txn, "a create that found the record").await;
+
+    // An update that found no record; the record is then created.
+    let key = as_key!(ns, set, &common::rand_str(50));
+    let txn = Arc::new(Txn::new());
+    let mut wp = WritePolicy::default();
+    wp.base_policy.txn = Some(txn.clone());
+    wp.record_exists_action = aerospike::RecordExistsAction::UpdateOnly;
+    let err = client.put(&wp, &key, &[as_bin!("bin", 2)]).await.unwrap_err();
+    assert!(err.matches(&[ResultCode::KeyNotFoundError]), "{err}");
+    client.put(&WritePolicy::default(), &key, &[as_bin!("bin", 1)]).await.unwrap();
+    assert_commit_fails_to_verify(&client, &txn, "an update that found no record").await;
+    common::delete_durably(&client, &WritePolicy::default(), &key).await.unwrap();
+}
+
+/// What a transaction learned still holds at the commit: a record it did not
+/// find is still not there, a record that refused its create is unchanged.
+/// The commit goes through, and the write it made beside them is kept.
+#[aerospike_macro::test]
+async fn txn_that_found_no_record_commits_while_nothing_changed() {
+    let client = common::client().await;
+    skip_if_no_mrt!(&client);
+    let ns = common::namespace();
+    let set = &common::rand_str(10);
+    let missing = as_key!(ns, set, &common::rand_str(50));
+    let there = as_key!(ns, set, &common::rand_str(50));
+    let written = as_key!(ns, set, &common::rand_str(50));
+    client.put(&WritePolicy::default(), &there, &[as_bin!("bin", 1)]).await.unwrap();
+
+    let txn = Arc::new(Txn::new());
+    let mut rp = ReadPolicy::default();
+    rp.base_policy.txn = Some(txn.clone());
+    let mut wp = WritePolicy::default();
+    wp.base_policy.txn = Some(txn.clone());
+
+    client.get(&rp, &missing, Bins::All).await.unwrap_err();
+    assert!(!client.exists(&rp, &missing).await.unwrap());
+    assert!(client.exists(&rp, &there).await.unwrap());
+    client.touch(&wp, &missing).await.unwrap_err();
+    let mut create = wp.clone();
+    create.record_exists_action = aerospike::RecordExistsAction::CreateOnly;
+    client.put(&create, &there, &[as_bin!("bin", 2)]).await.unwrap_err();
+    client.put(&wp, &written, &[as_bin!("bin", 3)]).await.unwrap();
+
+    assert!(txn.read_exists_for_key(&missing));
+    assert!(txn.read_exists_for_key(&there));
+    assert_eq!(client.commit(&txn).await.unwrap(), CommitStatus::Ok);
+    let record = client.get(&ReadPolicy::default(), &written, Bins::All).await.unwrap();
+    assert_eq!(record.bins.get("bin"), Some(&Value::from(3)));
+    for key in [&there, &written] {
+        common::delete_durably(&client, &WritePolicy::default(), key).await.unwrap();
+    }
+}
