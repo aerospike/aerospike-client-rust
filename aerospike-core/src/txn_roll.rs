@@ -173,9 +173,10 @@ impl TxnRoll {
         // is already refused as "already committed"; `mark_commit_failed`
         // would be a no-op on a terminal state and is not called.
         if let Err(err) = self.roll(roll_policy, INFO4_MRT_ROLL_FORWARD).await {
-            let in_doubt = self.txn.in_doubt()
-                || err.in_doubt()
-                || matches!(err.kind(), crate::ErrorKind::Timeout);
+            // The roll is in doubt when a row of it is: when a roll was sent
+            // and not answered. The error made for the whole roll does not
+            // say; its kind and its code are those of the first failed row.
+            let in_doubt = self.roll_records.iter().any(BatchRecord::in_doubt);
             if in_doubt {
                 self.txn.set_in_doubt(true);
             }
@@ -425,20 +426,16 @@ impl TxnRoll {
             let mut row = BatchRecord::new(key.clone(), true);
             match (cmd.execute().await, cmd.result_code) {
                 (Ok(()), None | Some(ResultCode::Ok)) => row.set_ok(None),
+                // Whether the roll may have been applied is the command's to
+                // say, by the rule of every write (`error_rules::in_doubt`).
                 (outcome, Some(rc)) => {
                     let mut row_error = Error::server_error(rc, node_label, None);
-                    if matches!(&outcome, Err(e) if e.is_client_timeout()) {
+                    if matches!(&outcome, Err(e) if e.in_doubt()) {
                         row_error.force_in_doubt();
                     }
                     row.set_error(row_error.chain_cause(outcome.err()));
                 }
-                (Err(e), None) => {
-                    let mut row_error = e;
-                    if row_error.is_client_timeout() {
-                        row_error.force_in_doubt();
-                    }
-                    row.set_error(row_error);
-                }
+                (Err(e), None) => row.set_error(e),
             }
             return vec![(*i, row)];
         }
@@ -459,11 +456,9 @@ impl TxnRoll {
                 .into_iter()
                 .map(|(op, i)| (i, op.batch_record().clone()))
                 .collect(),
-            // Whole node-group failed (e.g. timeout after retries): treat every
-            // write in the group as in-doubt, matching Go's no-response rule.
-            Err(e) => {
-                let mut cause = e;
-                cause.force_in_doubt();
+            // The whole group failed. Its rows are in doubt when the batch
+            // says so: when a request was sent and not answered.
+            Err(cause) => {
                 group
                     .iter()
                     .map(|(i, key)| {

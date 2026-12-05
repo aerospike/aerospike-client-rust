@@ -354,6 +354,11 @@
     commit verifies it, as for a row of a batch and as in the Java client.
   * [CLIENT-6161] A commit took a verify answered `KEY_NOT_FOUND` or `FILTERED_OUT` for a read
     that still held, and committed. Only `OK` is a read that verified, as in the Java client.
+  * [CLIENT-6162] The roll of a transaction's write whose connection was closed after the
+    request went out was reported as not in doubt: on its row, in `Txn::write_in_doubt` and on the
+    error of the commit (`RollForwardAbandoned`). A roll that timed out before anything was sent
+    was reported in doubt. A roll is now in doubt when it was sent and not answered, and the
+    error of a commit whose roll forward failed is in doubt when a row of the roll is.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

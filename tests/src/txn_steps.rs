@@ -27,12 +27,14 @@ use std::sync::Arc;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, AbortStatus, BatchPolicy, Bins, Client, CommitErrorType, CommitStatus,
-    Error, ErrorKind, Key, ReadPolicy, RecordExistsAction, Txn, TxnRollPolicy, TxnState,
-    TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, AbortStatus, BatchPolicy, Bins, Client, ClientPolicy, CommitErrorType,
+    CommitStatus, Error, ErrorKind, Key, ReadPolicy, RecordExistsAction, Txn, TxnRollPolicy,
+    TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
-use super::retry_steps::{budget, client, Act, Fake};
+use super::retry_steps::{
+    budget, client, client_policy, client_with, put, split, Act, Fake, DEVICE_OVERLOAD,
+};
 
 const KEY_NOT_FOUND: u8 = 2;
 const KEY_EXISTS: u8 = 5;
@@ -192,4 +194,101 @@ async fn a_roll_answered_with_anything_but_ok_is_not_done() {
         assert_eq!(abort(&client, &txn).await.expect("a status"), AbortStatus::RollBackAbandoned);
         assert_eq!(node.kinds(), ["roll-back"], "code {code}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Whether a roll may have been applied
+// ---------------------------------------------------------------------------
+
+/// A roll the server refused with a result code was not applied: its row is
+/// not in doubt and the transaction has no write in doubt. A roll that was
+/// sent and not answered may have been applied.
+#[aerospike_macro::test]
+async fn a_roll_is_in_doubt_when_it_was_sent_and_not_answered() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for (answer, in_doubt) in [(Act::Code(DEVICE_OVERLOAD), false), (Act::Code(120), false), (Act::Close, true)] {
+        let txn = one_write(&client, &node).await;
+        node.next(&[Act::Code(0), answer]);
+        let error = commit(&client, &txn).await.expect_err("the roll fails");
+        let (step, rows) = commit_error(&error);
+        assert_eq!(step, CommitErrorType::RollForwardAbandoned);
+        assert_eq!(rows, [in_doubt], "{answer:?}: {error:?}");
+        assert_eq!(error.in_doubt(), in_doubt, "{answer:?}: {error:?}");
+        assert_eq!(txn.write_in_doubt(), in_doubt, "{answer:?}");
+
+        let txn = one_write(&client, &node).await;
+        node.next(&[answer]);
+        assert_eq!(abort(&client, &txn).await.expect("a status"), AbortStatus::RollBackAbandoned);
+        assert_eq!(txn.write_in_doubt(), in_doubt, "{answer:?}");
+    }
+}
+
+/// The rolls of a node that is sent nothing were not applied: no row is in
+/// doubt. For one record and for a batch of rolls, against a node that is
+/// refused for its errors.
+#[aerospike_macro::test]
+async fn a_roll_that_was_never_sent_is_not_in_doubt() {
+    for writes in [1i64, 2] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let policy = ClientPolicy { max_error_rate: 2, error_rate_window: 1, ..client_policy() };
+        let client = client_with(&policy, &[&node]).await;
+        let (txn, _, write) = begin();
+        node.next(&[Act::Deadline]);
+        for id in 1..=writes {
+            client.put(&write, &key(id), &[as_bin!("a", 1)]).await.expect("the write is answered");
+        }
+        // Three failures take the node over its limit.
+        node.then(Act::Close);
+        for _ in 0..3 {
+            put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the node closes");
+        }
+        node.forget();
+        node.then(Act::Code(0));
+
+        assert_eq!(abort(&client, &txn).await.expect("a status"), AbortStatus::RollBackAbandoned);
+        assert_eq!(node.tries(), 0, "the roll was sent");
+        assert!(!txn.write_in_doubt(), "{writes} write(s): a roll that was not sent is in doubt");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A mark that failed
+// ---------------------------------------------------------------------------
+
+/// A commit whose mark was taken and whose roll forward was never sent: the
+/// transaction is committed, and neither the error of the commit nor a row
+/// of it is in doubt. The record of the transaction is on one node, the
+/// written record on another that is refused for its errors.
+#[aerospike_macro::test]
+async fn a_commit_whose_roll_was_never_sent_is_not_in_doubt() {
+    let (txn, _, write) = begin();
+    let written = key(1);
+    let monitor = as_key!("test", "<ERO~MRT", txn.id());
+    assert_ne!(written.partition_id(), monitor.partition_id(), "pick another key");
+    let (most, one) = split(written.partition_id()).await;
+    let policy = ClientPolicy { max_error_rate: 2, error_rate_window: 1, ..client_policy() };
+    let client = client_with(&policy, &[&most, &one]).await;
+
+    most.next(&[Act::Deadline]);
+    client.put(&write, &written, &[as_bin!("a", 1)]).await.expect("the write is answered");
+    assert_eq!((most.kinds(), one.kinds()), (vec!["add-keys"], vec!["write"]));
+
+    // Three failures take the node of the written record over its limit.
+    one.then(Act::Close);
+    for _ in 0..3 {
+        client.put(&budget(0, 0, 0, 0), &written, &[as_bin!("a", 1)]).await.expect_err("the node closes");
+    }
+    most.forget();
+    one.forget();
+    one.then(Act::Code(0));
+
+    let error = commit(&client, &txn).await.expect_err("the roll is not sent");
+    let (step, rows) = commit_error(&error);
+    assert_eq!(step, CommitErrorType::RollForwardAbandoned);
+    assert_eq!((most.kinds(), one.tries()), (vec!["mark"], 0), "the roll was sent");
+    assert_eq!(txn.state(), TxnState::Committed);
+    assert_eq!(rows, [false]);
+    assert!(!error.in_doubt(), "a roll that was not sent is in doubt: {error:?}");
+    assert!(!txn.in_doubt() && !txn.write_in_doubt());
 }

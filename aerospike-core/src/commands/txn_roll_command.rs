@@ -91,6 +91,11 @@ impl Command for TxnRollCommand<'_> {
         true
     }
 
+    /// A roll changes the record: its failure can be in doubt.
+    fn is_write(&self) -> bool {
+        true
+    }
+
     fn prepare_retry(&mut self, is_client_timeout: bool) {
         self.single_command.prepare_retry(is_client_timeout);
     }

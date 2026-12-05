@@ -440,6 +440,19 @@ pub(super) async fn pair() -> (Fake, Fake) {
     (master, replica)
 }
 
+/// Two nodes with one replica of `test`: the second owns the partition
+/// `alone`, the first every other one.
+pub(super) async fn split(alone: usize) -> (Fake, Fake) {
+    let most = Fake::start("A1", Act::Code(0)).await;
+    let one = Fake::start("B2", Act::Code(0)).await;
+    most.set("replicas", &format!("test:0,1,{}", bitmap((0..PARTITIONS).filter(|id| *id != alone))));
+    one.set("replicas", &format!("test:0,1,{}", bitmap([alone])));
+    let list = |peer: &Fake| format!("5,3000,[[{},,[127.0.0.1:{}]]]", peer.name, peer.addr.port());
+    most.set("peers-clear-std", &list(&one));
+    one.set("peers-clear-std", &list(&most));
+    (most, one)
+}
+
 pub(super) fn key() -> Key {
     as_key!("test", "retry", 1)
 }
