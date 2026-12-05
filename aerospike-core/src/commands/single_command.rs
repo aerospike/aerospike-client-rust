@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
+use crate::commands::error_rules::Answer;
 use crate::commands::retry_rules::{self, Budget, Left, Next, Stop};
 use crate::commands::{self};
 use crate::errors::{Error, Result};
@@ -157,10 +158,11 @@ impl<'a> SingleCommand<'a> {
         let finalize = |err: Error,
                         iterations: u32,
                         commands_sent: u32,
+                        last: Answer,
                         last_node_addr: Option<String>,
                         sub_errors: Vec<Error>|
          -> Error {
-            err.set_in_doubt(is_write, commands_sent)
+            err.set_in_doubt_after(is_write, commands_sent, last)
                 .with_retry_context(iterations, last_node_addr.as_deref(), sub_errors)
         };
 
@@ -227,6 +229,7 @@ impl<'a> SingleCommand<'a> {
                     } else {
                         Error::timeout("Timeout".to_string())
                     };
+                    let last = last_err.as_ref().map_or(Answer::Nothing, Error::answer);
                     let tail = match last_err.take() {
                         Some(e) => e.wrap(err),
                         None => err,
@@ -235,6 +238,7 @@ impl<'a> SingleCommand<'a> {
                         tail,
                         budget.tries_u32(),
                         commands_sent,
+                        last,
                         last_node_addr,
                         sub_errors,
                     ));
@@ -440,10 +444,12 @@ impl<'a> SingleCommand<'a> {
                 if metrics_on {
                     node.metrics().incr_transaction_error();
                 }
+                let last = err.answer();
                 return Err(finalize(
                     err,
                     budget.tries_u32(),
                     commands_sent,
+                    last,
                     last_node_addr,
                     sub_errors,
                 ));
@@ -482,6 +488,7 @@ impl<'a> SingleCommand<'a> {
             }
         }
         let err = Error::timeout(format!("Command timed out after {} tries", budget.tries()));
+        let last = last_err.as_ref().map_or(Answer::Nothing, Error::answer);
         let tail = match last_err.take() {
             Some(e) => e.wrap(err),
             None => err,
@@ -490,6 +497,7 @@ impl<'a> SingleCommand<'a> {
             tail,
             budget.tries_u32(),
             commands_sent,
+            last,
             last_node_addr,
             sub_errors,
         ))

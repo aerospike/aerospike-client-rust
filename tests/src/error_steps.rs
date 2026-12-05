@@ -1,0 +1,242 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! What the client says about a failure, against nodes that fail on purpose:
+//! whether a write may have been applied, and what happens to the connection
+//! the failure was read on.
+//!
+//! The fake nodes are the ones of `retry_steps`. A fake closes a connection
+//! before it answers, answers with a result code, answers late or never
+//! answers, so a test knows what the server did with every try and checks
+//! what the error claims about it. No Aerospike server is needed.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aerospike::{
+    as_key, BatchDeletePolicy, BatchOperation, BatchReadPolicy, Bins, Client, Error, ReadPolicy,
+    Txn, WritePolicy,
+};
+
+use super::retry_steps::{
+    batch_budget, budget, client, cold, key, put, Act, Fake, DEVICE_OVERLOAD,
+};
+
+const KEY_EXISTS: u8 = 5;
+const KEY_BUSY: u8 = 14;
+
+async fn get(client: &Client, policy: &WritePolicy) -> Error {
+    let mut read = ReadPolicy::default();
+    read.base_policy = policy.base_policy.clone();
+    client.get(&read, &key(), Bins::All).await.expect_err("the read fails")
+}
+
+/// Two rows that write.
+fn deletes() -> Vec<BatchOperation> {
+    (0..2i64)
+        .map(|i| BatchOperation::delete(&BatchDeletePolicy::default(), as_key!("test", "retry", i)))
+        .collect()
+}
+
+/// Two rows that read.
+fn reads() -> Vec<BatchOperation> {
+    (0..2i64)
+        .map(|i| BatchOperation::read(&BatchReadPolicy::default(), as_key!("test", "retry", i), Bins::All))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// In doubt
+// ---------------------------------------------------------------------------
+
+/// A write the server answered with a result code was not applied, and the
+/// error does not say it may have been: with no retry left, and when the
+/// server gave the same answer to one try and the call then ran out of time.
+#[aerospike_macro::test]
+async fn a_write_the_server_refused_once_is_not_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for code in [KEY_BUSY, DEVICE_OVERLOAD, KEY_EXISTS] {
+        node.forget();
+        node.then(Act::Code(code));
+        let error = put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the server refuses");
+        assert_eq!(node.tries(), 1);
+        assert!(!error.in_doubt(), "code {code}: {error:?}");
+    }
+    // One try, answered; the sleep before the next does not fit the time left.
+    node.forget();
+    node.then(Act::Code(KEY_BUSY));
+    let error = put(&client, &budget(5, 300, 0, 1000)).await.0.expect_err("the server refuses");
+    assert_eq!(node.tries(), 1);
+    assert!(!error.in_doubt(), "{error:?}");
+}
+
+/// A write that was sent and got no answer may have been applied.
+#[aerospike_macro::test]
+async fn a_write_that_was_sent_and_not_answered_is_in_doubt() {
+    let node = Fake::start("A1", Act::Close).await;
+    let client = client(&[&node]).await;
+    let error = put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the node closes");
+    assert!(error.in_doubt(), "closed: {error:?}");
+
+    node.then(Act::Stall);
+    let error = put(&client, &budget(0, 200, 200, 0)).await.0.expect_err("the node stalls");
+    assert!(error.in_doubt(), "stalled: {error:?}");
+}
+
+/// After two tries were sent, the first may have been applied whatever the
+/// second was answered.
+#[aerospike_macro::test]
+async fn a_write_sent_twice_is_in_doubt_whatever_the_last_answer() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    node.next(&[Act::Close, Act::Code(KEY_EXISTS)]);
+    let error = put(&client, &budget(1, 0, 0, 0)).await.0.expect_err("the server refuses");
+    assert_eq!(node.tries(), 2);
+    assert!(error.in_doubt(), "{error:?}");
+}
+
+/// A read is never in doubt, and neither is a write that never left the client.
+#[aerospike_macro::test]
+async fn a_read_and_a_write_that_was_never_sent_are_not_in_doubt() {
+    let node = Fake::start("A1", Act::Close).await;
+    let client = client(&[&node]).await;
+    let error = get(&client, &budget(2, 0, 0, 0)).await;
+    assert_eq!(node.tries(), 3);
+    assert!(!error.in_doubt(), "a read: {error:?}");
+    assert!(error.sub_errors().iter().all(|e| !e.in_doubt()), "a read: {error:?}");
+
+    // The node is gone: no connection opens, nothing is sent.
+    cold(&client, &node).await;
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = put(&client, &budget(1, 500, 0, 0)).await.0.expect_err("no node answers");
+    assert!(!error.in_doubt(), "never sent: {error:?}");
+}
+
+/// A commit whose mark was sent and not answered may have been applied: the
+/// error says so, and the transaction can no longer be aborted.
+#[aerospike_macro::test]
+async fn a_commit_that_was_sent_and_not_answered_is_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let txn = Arc::new(Txn::new());
+    let mut policy = budget(0, 0, 0, 0);
+    policy.base_policy.txn = Some(txn.clone());
+    node.next(&[Act::Deadline, Act::Code(0)]);
+    put(&client, &policy).await.0.expect("the write is answered");
+    assert!(txn.monitor_exists() && txn.write_exists_for_key(&key()));
+
+    // The mark is read by the node, which closes the connection on it.
+    node.then(Act::Close);
+    let error = client.commit(&txn).await.expect_err("the node closes");
+    assert!(error.in_doubt(), "{error:?}");
+    assert!(txn.in_doubt(), "the transaction is not in doubt");
+    node.then(Act::Code(0));
+    client.abort(&txn).await.expect_err("a commit in doubt was aborted");
+}
+
+/// The rows of a batch that was sent and not answered: the ones that write
+/// may have been applied, the ones that read are not in doubt.
+#[aerospike_macro::test]
+async fn the_rows_of_a_batch_that_was_not_answered_are_in_doubt_when_they_write() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for (silence, policy) in
+        [(Act::Close, batch_budget(0, 0, 0, 0)), (Act::Stall, batch_budget(0, 200, 0, 0))]
+    {
+        let mut ops = deletes();
+        ops.extend(reads());
+        node.next(&[silence]);
+        let _ = client.batch(&policy, &mut ops).await;
+        for (row, op) in ops.iter().enumerate() {
+            assert!(op.error().is_some(), "{silence:?}: row {row} did not fail");
+            assert_eq!(op.in_doubt(), row < 2, "{silence:?}: row {row}: {:?}", op.error());
+            if row >= 2 {
+                assert!(!op.error().unwrap().in_doubt(), "{silence:?}: row {row}");
+            }
+        }
+    }
+}
+
+/// The same when the answer cannot be read as one, and when the batch runs
+/// out of time in the middle of an answer: a row that was sent and whose
+/// answer was not read is in doubt, a row that was answered is not.
+#[aerospike_macro::test]
+async fn the_rows_of_a_batch_whose_answer_was_not_read_to_its_end_are_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops = deletes();
+    node.next(&[Act::Stray]);
+    let _ = client.batch(&batch_budget(3, 0, 0, 0), &mut ops).await;
+    assert_eq!(node.tries(), 1, "an answer that cannot be read is not retried");
+    for op in &ops {
+        assert!(op.in_doubt(), "{:?}", op.error());
+    }
+
+    // The caller's own code holds the first row past the total timeout.
+    let mut ops = deletes();
+    let held = Arc::new(AtomicBool::new(false));
+    let hold = held.clone();
+    node.next(&[Act::Rows(2)]);
+    let _ = client
+        .batch_foreach(&batch_budget(0, 200, 0, 0), &mut ops, move |_, _| {
+            let first = !hold.swap(true, Ordering::SeqCst);
+            async move {
+                if first {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+                true
+            }
+        })
+        .await;
+    let in_doubt = ops.iter().filter(|op| op.in_doubt()).count();
+    assert_eq!(in_doubt, 1, "{:?}", ops.iter().map(BatchOperation::error).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------------------
+// The connection of a failed try
+// ---------------------------------------------------------------------------
+
+/// A result code is a whole answer: the connection it came on is used again.
+#[aerospike_macro::test]
+async fn a_connection_that_carried_a_result_code_is_used_again() {
+    let node = Fake::start("A1", Act::Code(KEY_EXISTS)).await;
+    let client = client(&[&node]).await;
+    put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the server refuses");
+    let accepted = node.accepted();
+    for _ in 0..5 {
+        put(&client, &budget(0, 0, 0, 0)).await.0.expect_err("the server refuses");
+    }
+    assert_eq!(node.accepted(), accepted, "a new connection was opened");
+}
+
+/// An answer that comes after the client stopped waiting is never read as
+/// the answer to a later command.
+#[aerospike_macro::test]
+async fn a_late_answer_is_not_read_by_the_next_command() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for _ in 0..4 {
+        // Answered with "key exists" 150 ms after the client gave up at 100.
+        node.next(&[Act::Late(250, KEY_EXISTS)]);
+        let error = put(&client, &budget(0, 100, 100, 0)).await.0.expect_err("the answer is late");
+        assert!(error.is_client_timeout(), "{error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The node answers this one with success.
+        put(&client, &budget(0, 1000, 1000, 0)).await.0.expect("the late answer was read");
+    }
+}

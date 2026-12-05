@@ -45,11 +45,11 @@ use aerospike::{
 
 const PARTITIONS: usize = 4096;
 /// Server result codes a command is tried again after.
-const DEVICE_OVERLOAD: u8 = 18;
+pub(super) const DEVICE_OVERLOAD: u8 = 18;
 /// The failed tries a call keeps the errors of (`retry_rules::MOST_FAILURES`).
 const MOST_FAILURES: usize = 32;
 /// What a timing may be off by on a loaded machine.
-const SLACK: Duration = Duration::from_millis(250);
+pub(super) const SLACK: Duration = Duration::from_millis(250);
 
 // ---------------------------------------------------------------------------
 // A fake node
@@ -57,7 +57,7 @@ const SLACK: Duration = Duration::from_millis(250);
 
 /// What a fake does with a command.
 #[derive(Clone, Copy, Debug)]
-enum Act {
+pub(super) enum Act {
     /// Answers a single-record command with this result code.
     Code(u8),
     /// Answers a batch: every row is not found.
@@ -66,11 +66,17 @@ enum Act {
     Close,
     /// Keeps the connection and never answers.
     Stall,
+    /// Answers with this result code after this many milliseconds.
+    Late(u64, u8),
+    /// Answers a batch with a row the batch does not have.
+    Stray,
+    /// Answers a transaction's first write with success and a deadline.
+    Deadline,
 }
 
 /// A command as a fake received it.
 #[derive(Clone, Copy, Debug)]
-struct Seen {
+pub(super) struct Seen {
     at: Instant,
     /// The timeout in the command's header, in milliseconds.
     timeout: u32,
@@ -86,7 +92,7 @@ struct Script {
 
 /// A server on the loopback that answers the tend from a table and every
 /// command from a script.
-struct Fake {
+pub(super) struct Fake {
     name: String,
     addr: SocketAddr,
     table: Arc<Mutex<HashMap<String, String>>>,
@@ -112,7 +118,7 @@ fn bitmap(owned: Range<usize>) -> String {
 }
 
 /// A reply of single-record form: a header with a result code and nothing else.
-fn header(result_code: u8, info3: u8, batch_index: u32) -> Vec<u8> {
+pub(super) fn header(result_code: u8, info3: u8, batch_index: u32) -> Vec<u8> {
     let mut out = vec![0u8; 22];
     out[0] = 22;
     out[3] = info3;
@@ -121,7 +127,7 @@ fn header(result_code: u8, info3: u8, batch_index: u32) -> Vec<u8> {
     out
 }
 
-fn framed(body: &[u8]) -> Vec<u8> {
+pub(super) fn framed(body: &[u8]) -> Vec<u8> {
     let mut out = vec![2, 3];
     out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
     out.extend_from_slice(body);
@@ -131,7 +137,7 @@ fn framed(body: &[u8]) -> Vec<u8> {
 impl Fake {
     /// A node that lists no peer, owns every partition of `test` as its
     /// master, and answers every command with `then`.
-    async fn start(name: &str, then: Act) -> Fake {
+    pub(super) async fn start(name: &str, then: Act) -> Fake {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut table = HashMap::new();
@@ -204,7 +210,23 @@ impl Fake {
                                     body.extend_from_slice(&header(0, 1, 0));
                                     framed(&body)
                                 }
+                                Act::Stray => {
+                                    let mut body = header(2, 0, 9);
+                                    body.extend_from_slice(&header(0, 1, 0));
+                                    framed(&body)
+                                }
                                 Act::Close => return,
+                                Act::Deadline => {
+                                    let mut body = header(0, 0, 0);
+                                    body[19] = 1;
+                                    body.extend_from_slice(&[0, 0, 0, 5, 6]);
+                                    body.extend_from_slice(&60i32.to_le_bytes());
+                                    framed(&body)
+                                }
+                                Act::Late(millis, code) => {
+                                    tokio::time::sleep(Duration::from_millis(millis)).await;
+                                    framed(&header(code, 0, 0))
+                                }
                                 Act::Stall => {
                                     // Until the client gives the connection up.
                                     let _ = sock.read(&mut [0u8; 1]).await;
@@ -222,32 +244,32 @@ impl Fake {
         Fake { name: name.to_string(), addr, table, script, seen, accepted, accepting }
     }
 
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         Host::new("127.0.0.1", self.addr.port())
     }
 
-    fn set(&self, command: &str, value: &str) -> &Self {
+    pub(super) fn set(&self, command: &str, value: &str) -> &Self {
         self.table.lock().unwrap().insert(command.to_string(), value.to_string());
         self
     }
 
     /// Answers the next commands with `acts`, then goes back to its usual answer.
-    fn next(&self, acts: &[Act]) -> &Self {
+    pub(super) fn next(&self, acts: &[Act]) -> &Self {
         self.script.lock().unwrap().next.extend(acts.iter().copied());
         self
     }
 
-    fn then(&self, act: Act) -> &Self {
+    pub(super) fn then(&self, act: Act) -> &Self {
         self.script.lock().unwrap().then = Some(act);
         self
     }
 
     /// The commands received since the last [`forget`](Self::forget).
-    fn seen(&self) -> Vec<Seen> {
+    pub(super) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 
-    fn tries(&self) -> usize {
+    pub(super) fn tries(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
 
@@ -256,11 +278,11 @@ impl Fake {
         self.seen().windows(2).map(|pair| pair[1].at - pair[0].at).collect()
     }
 
-    fn forget(&self) {
+    pub(super) fn forget(&self) {
         self.seen.lock().unwrap().clear();
     }
 
-    fn accepted(&self) -> usize {
+    pub(super) fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }
 }
@@ -288,7 +310,7 @@ async fn client_with(policy: &ClientPolicy, seeds: &[&Fake]) -> Client {
     client
 }
 
-async fn client(seeds: &[&Fake]) -> Client {
+pub(super) async fn client(seeds: &[&Fake]) -> Client {
     client_with(&client_policy(), seeds).await
 }
 
@@ -296,7 +318,7 @@ async fn client(seeds: &[&Fake]) -> Client {
 /// one is opened. Every connection a command takes is closed under it, until
 /// a command had to wait for a new one: then the pool was empty, and the one
 /// connection opened since is closed too.
-async fn cold(client: &Client, node: &Fake) {
+pub(super) async fn cold(client: &Client, node: &Fake) {
     for _ in 0..20 {
         let accepted = node.accepted();
         node.next(&[Act::Close]);
@@ -324,7 +346,7 @@ async fn cold_for_a_batch(client: &Client, node: &Fake) {
 }
 
 /// A master and a replica of every partition of `test`.
-async fn pair() -> (Fake, Fake) {
+pub(super) async fn pair() -> (Fake, Fake) {
     let master = Fake::start("A1", Act::Code(0)).await;
     let replica = Fake::start("B2", Act::Code(0)).await;
     let (all, none) = (bitmap(0..PARTITIONS), bitmap(0..0));
@@ -336,12 +358,12 @@ async fn pair() -> (Fake, Fake) {
     (master, replica)
 }
 
-fn key() -> Key {
+pub(super) fn key() -> Key {
     as_key!("test", "retry", 1)
 }
 
 /// A write policy with this budget and nothing else that could end a call.
-fn budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u32) -> WritePolicy {
+pub(super) fn budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u32) -> WritePolicy {
     let mut policy = WritePolicy::default();
     policy.base_policy.max_retries = max_retries;
     policy.base_policy.total_timeout = total_timeout;
@@ -350,7 +372,7 @@ fn budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u3
     policy
 }
 
-fn batch_budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u32) -> BatchPolicy {
+pub(super) fn batch_budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sleep: u32) -> BatchPolicy {
     let mut policy = BatchPolicy::default();
     policy.base_policy.max_retries = max_retries;
     policy.base_policy.total_timeout = total_timeout;
@@ -359,7 +381,7 @@ fn batch_budget(max_retries: usize, total_timeout: u32, socket_timeout: u32, sle
     policy
 }
 
-async fn put(client: &Client, policy: &WritePolicy) -> (Result<(), Error>, Duration) {
+pub(super) async fn put(client: &Client, policy: &WritePolicy) -> (Result<(), Error>, Duration) {
     let start = Instant::now();
     let result = client.put(policy, &key(), &[as_bin!("a", 1)]).await;
     (result, start.elapsed())
@@ -380,7 +402,7 @@ async fn batch(client: &Client, policy: &BatchPolicy) -> (Option<Error>, Duratio
     (error, elapsed)
 }
 
-fn is(error: &Error, code: ClientResultCode) -> bool {
+pub(super) fn is(error: &Error, code: ClientResultCode) -> bool {
     error.matches_client(&[code])
 }
 
@@ -458,7 +480,7 @@ async fn the_largest_retry_count_retries_until_the_deadline() {
 }
 
 /// How many errors a cause chain holds under the error itself.
-fn causes(error: &Error) -> usize {
+pub(super) fn causes(error: &Error) -> usize {
     std::iter::successors(error.cause(), |cause| cause.cause()).count()
 }
 

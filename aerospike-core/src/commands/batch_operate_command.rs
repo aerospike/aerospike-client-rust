@@ -24,6 +24,7 @@ use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
+use crate::commands::error_rules::{self, Answer};
 use crate::commands::retry_rules::{self, Budget, Left, Next, Stop};
 use crate::commands::StreamCommand;
 use crate::commands::{self, buffer};
@@ -134,12 +135,16 @@ impl BatchOperateCommand {
                 let commands_sent = self.commands_sent;
                 let node_addr = self.node.to_string();
                 let last_err = self.last_err.take();
+                // Cut off in the middle of a try, the last request has no
+                // answer; between tries, the last try's failure is the answer.
+                let last = Answer::Nothing;
                 self.set_terminal_error(
                     Error::timeout(format!("Command timed out after {total_ms} ms"))
                         .chain_cause(last_err)
                         .with_retry_context(self.tries, Some(&node_addr), Vec::new()),
                     is_write,
                     commands_sent,
+                    last,
                 );
             }
         } else {
@@ -245,11 +250,13 @@ impl BatchOperateCommand {
                     Error::timeout(format!("Command timed out after {tries} tries"))
                 };
                 let last_err = self.last_err.take();
+                let last = last_err.as_ref().map_or(Answer::Nothing, Error::answer);
                 self.set_terminal_error(
                     err.chain_cause(last_err)
                         .with_retry_context(budget.tries_u32(), Some(&node_addr), Vec::new()),
                     is_write,
                     self.commands_sent,
+                    last,
                 );
                 return Ok(());
             }
@@ -274,7 +281,8 @@ impl BatchOperateCommand {
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        self.set_terminal_error(err, is_write, self.commands_sent);
+                        let last = err.answer();
+                        self.set_terminal_error(err, is_write, self.commands_sent, last);
                         return Ok(());
                     }
                 }
@@ -338,7 +346,8 @@ impl BatchOperateCommand {
                 self.batch_ops = regrouped;
                 if ranges.is_empty() {
                     if let Some(err) = route_err {
-                        self.set_terminal_error(err, is_write, self.commands_sent);
+                        let last = err.answer();
+                        self.set_terminal_error(err, is_write, self.commands_sent, last);
                     }
                     return Ok(());
                 }
@@ -367,7 +376,8 @@ impl BatchOperateCommand {
                         }
                         Ok(None) => (),
                         Err(err) => {
-                            self.set_terminal_error(err, is_write, self.commands_sent);
+                            let last = err.answer();
+                            self.set_terminal_error(err, is_write, self.commands_sent, last);
                             return Ok(());
                         }
                     }
@@ -504,8 +514,17 @@ impl BatchOperateCommand {
         (regrouped, ranges)
     }
 
-    fn set_terminal_error(&mut self, err: Error, is_write: bool, commands_sent: u32) {
-        let err = err.set_in_doubt(is_write, commands_sent);
+    /// Ends the command with `err`. `last` is what the server said to the
+    /// last try, which decides with the count of requests sent whether a
+    /// write row left unanswered may have been applied.
+    fn set_terminal_error(
+        &mut self,
+        err: Error,
+        is_write: bool,
+        commands_sent: u32,
+        last: Answer,
+    ) {
+        let err = err.set_in_doubt_after(is_write, commands_sent, last);
         self.mark_rows_unanswered(&err);
         self.terminal_error = Some(err);
     }
@@ -783,7 +802,7 @@ impl BatchOperateCommand {
                     // so a write is only in doubt when an earlier attempt was
                     // also sent. A `last` row additionally ends the stream.
                     let mut row_error = Error::server_error(rc, node_label, detail);
-                    if batch_op.0.has_write() && commands_sent > 1 {
+                    if error_rules::row_in_doubt(batch_op.0.has_write(), commands_sent) {
                         row_error.force_in_doubt();
                     }
                     batch_op.0.set_error(row_error);

@@ -64,6 +64,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::commands::error_rules::{self, Answer};
 use crate::{ClientResultCode, ResultCode};
 
 /// The specific failure carried by an [`Error`].
@@ -998,39 +999,39 @@ impl Error {
         self
     }
 
-    /// Recompute the `in_doubt` flag:
-    /// `in_doubt = true` when this is a write AND we sent more than one command OR
-    /// sent exactly one and the failure was a client-side error or server TIMEOUT.
-    /// No-op for non-write commands or kinds that cannot be in-doubt.
-    ///
-    /// Walks the cause chain, so it works whether it is applied to the naked
-    /// terminal error or after retry context / exit-timeout wrapping.
+    /// Sets the `in_doubt` flag of an error that ended a try, by the rule of
+    /// [`error_rules::in_doubt`]: `commands_sent` requests of the call were
+    /// written, and this error is what the last try ended with.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn set_in_doubt(mut self, is_write: bool, commands_sent: u32) -> Self {
-        self.mark_in_doubt(is_write, commands_sent);
+    pub(crate) fn set_in_doubt(self, is_write: bool, commands_sent: u32) -> Self {
+        let answer = self.answer();
+        self.set_in_doubt_after(is_write, commands_sent, answer)
+    }
+
+    /// The same for an error that stands for a whole call, such as "the
+    /// retries are spent": `last` is what the server said to the last try,
+    /// which this error does not show by itself.
+    #[must_use]
+    pub(crate) fn set_in_doubt_after(
+        mut self,
+        is_write: bool,
+        commands_sent: u32,
+        last: Answer,
+    ) -> Self {
+        if error_rules::in_doubt(is_write, commands_sent, last) {
+            self.0.in_doubt = true;
+        }
         self
     }
 
-    /// In-place recursive body of [`set_in_doubt`](Self::set_in_doubt).
-    fn mark_in_doubt(&mut self, is_write: bool, commands_sent: u32) {
-        if !is_write {
-            return;
-        }
-        let eligible = match &self.0.kind {
-            ErrorKind::Server { rc, .. } => {
-                commands_sent > 1 || (commands_sent == 1 && matches!(rc, ResultCode::Timeout))
-            }
-            // Any client-side failure on a write command after at least one
-            // attempt reached the wire is in doubt (the Go rule): the request
-            // may have been applied without a readable response, whatever
-            // stopped the client from reading it.
-            _ => commands_sent >= 1,
-        };
-        if eligible {
-            self.0.in_doubt = true;
-        }
-        if let Some(s) = &mut self.0.source {
-            s.mark_in_doubt(is_write, commands_sent);
+    /// What the server said to the try this error ended: a result code, or
+    /// nothing the client can rely on (the server's own timeout included).
+    #[must_use]
+    pub(crate) const fn answer(&self) -> Answer {
+        match &self.0.kind {
+            ErrorKind::Server { rc, .. } if !matches!(rc, ResultCode::Timeout) => Answer::Code,
+            _ => Answer::Nothing,
         }
     }
 }

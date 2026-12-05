@@ -323,6 +323,10 @@
     ended. A retry with no sleep now yields to the runtime first.
   * [CLIENT-6149] With a `sleep_multiplier` above 1, a `sleep_between_retries` longer than 60 s
     was cut to 60 s after the first retry. The sleep is now never shorter than the one before.
+  * [CLIENT-6151] A write that was sent once and answered with `KEY_BUSY` or `DEVICE_OVERLOAD`
+    returned an error with `in_doubt()` true when no retry was left, although the server had
+    refused it. A write sent once is now in doubt only when that request got no answer or the
+    server's own timeout.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

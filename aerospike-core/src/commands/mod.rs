@@ -26,6 +26,7 @@ pub mod particle_type;
 pub mod query_command;
 pub mod query_explain_command;
 pub mod read_command;
+pub mod error_rules;
 pub mod retry_rules;
 pub mod server_command;
 pub mod single_command;
