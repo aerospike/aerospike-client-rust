@@ -24,7 +24,7 @@ use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
-use crate::commands::retry_rules::{Budget, Left, Next, Stop};
+use crate::commands::retry_rules::{self, Budget, Left, Next, Stop};
 use crate::commands::StreamCommand;
 use crate::commands::{self, buffer};
 use crate::errors::{Error, ErrorKind, Result};
@@ -628,7 +628,10 @@ impl BatchOperateCommand {
                 .map_err(|_| Error::client_error("Failed to compress send buffer"))?;
         }
 
-        conn.set_socket_timeout(deadline, policy.socket_timeout());
+        conn.set_socket_timeout(
+            deadline,
+            retry_rules::try_timeout(policy.socket_timeout(), Left::now(deadline)),
+        );
         conn.set_timeout_delay(true, policy.timeout_delay());
 
         // Send command.

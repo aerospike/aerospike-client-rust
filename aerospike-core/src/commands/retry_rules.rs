@@ -193,6 +193,31 @@ fn grown(product: Option<Duration>) -> Duration {
     product.map_or(MAX_RETRY_INTERVAL, |product| product.min(MAX_RETRY_INTERVAL))
 }
 
+/// The socket timeout of one try, in milliseconds, 0 for none: the socket
+/// timeout the command runs with, or the time the call has left when that
+/// is less (as Java's `SyncCommand` shortens it before a retry). A
+/// connection drops the call's deadline once the request is written, so
+/// this is what keeps the reads of a late try from waiting a whole socket
+/// timeout past the deadline.
+///
+/// The time left is counted in whole milliseconds, rounded up, and is never
+/// 0: 0 would mean no timeout.
+pub fn try_timeout(socket_timeout: u32, left: Left) -> u32 {
+    let left = match left {
+        Left::Unbounded => return socket_timeout,
+        Left::For(left) => {
+            let millis = left.as_millis() + u128::from(left.subsec_nanos() % 1_000_000 != 0);
+            u32::try_from(millis).unwrap_or(u32::MAX).max(1)
+        }
+        Left::Nothing => 1,
+    };
+    if socket_timeout == 0 || left < socket_timeout {
+        left
+    } else {
+        socket_timeout
+    }
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -257,6 +282,27 @@ mod proofs {
             assert_eq!(next, Next::Stop(Stop::Retries));
         } else {
             assert_eq!(next, Next::Retry { sleep });
+        }
+    }
+
+    #[kani::proof]
+    fn a_try_runs_with_the_socket_timeout_or_the_time_left() {
+        let socket: u32 = kani::any();
+        assert_eq!(try_timeout(socket, Left::Unbounded), socket);
+        assert_eq!(try_timeout(socket, Left::Nothing), 1);
+
+        // Whole seconds and a part: enough for every rounding.
+        let (secs, nanos): (u16, u32) = (kani::any(), kani::any());
+        kani::assume(nanos < 1_000_000_000);
+        let left = Duration::new(u64::from(secs), nanos);
+        let timeout = try_timeout(socket, Left::For(left));
+        assert!(timeout >= 1);
+        assert!(socket == 0 || timeout <= socket);
+        let whole = u64::from(secs) * 1000 + u64::from(nanos / 1_000_000);
+        let up = whole + u64::from(nanos % 1_000_000 != 0);
+        assert!(u64::from(timeout) <= up.max(1));
+        if socket == 0 || u64::from(socket) > up.max(1) {
+            assert_eq!(u64::from(timeout), up.max(1));
         }
     }
 }
@@ -498,5 +544,23 @@ mod tests {
         assert_eq!(Left::at(Some(now), now + Duration::from_nanos(1)), Left::Nothing);
         assert_eq!(Left::now(None), Left::Unbounded);
         assert!(matches!(Left::now(Some(now + ms(60_000))), Left::For(left) if left > ms(59_000)));
+    }
+
+    #[test]
+    fn a_try_runs_with_the_socket_timeout_or_the_time_left() {
+        assert_eq!(try_timeout(350, Left::Unbounded), 350);
+        assert_eq!(try_timeout(0, Left::Unbounded), 0);
+        assert_eq!(try_timeout(350, Left::For(ms(400))), 350);
+        assert_eq!(try_timeout(350, Left::For(ms(350))), 350);
+        assert_eq!(try_timeout(350, Left::For(ms(46))), 46);
+        assert_eq!(try_timeout(0, Left::For(ms(46))), 46);
+        // Rounded up, and never no timeout.
+        assert_eq!(try_timeout(350, Left::For(Duration::from_micros(46_001))), 47);
+        assert_eq!(try_timeout(350, Left::For(Duration::from_nanos(1))), 1);
+        assert_eq!(try_timeout(350, Left::For(Duration::ZERO)), 1);
+        assert_eq!(try_timeout(350, Left::Nothing), 1);
+        assert_eq!(try_timeout(0, Left::Nothing), 1);
+        assert_eq!(try_timeout(0, Left::For(Duration::MAX)), u32::MAX);
+        assert_eq!(try_timeout(9, Left::For(Duration::MAX)), 9);
     }
 }

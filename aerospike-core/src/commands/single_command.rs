@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
-use crate::commands::retry_rules::{Budget, Left, Next, Stop};
+use crate::commands::retry_rules::{self, Budget, Left, Next, Stop};
 use crate::commands::{self};
 use crate::errors::{Error, Result};
 use crate::net::Connection;
@@ -318,7 +318,12 @@ impl<'a> SingleCommand<'a> {
                 }
             }
 
-            conn.set_socket_timeout(deadline, policy.socket_timeout());
+            // The connection keeps the deadline only until the request is
+            // written, so the try's socket timeout is cut to the time left.
+            conn.set_socket_timeout(
+                deadline,
+                retry_rules::try_timeout(policy.socket_timeout(), Left::now(deadline)),
+            );
             conn.set_timeout_delay(cmd.can_recover_connection(), policy.timeout_delay());
 
             conn.buffer

@@ -544,6 +544,26 @@ async fn a_call_returns_by_its_total_timeout() {
     }
 }
 
+/// The time a call has left bounds its reads too: a second try that starts
+/// late in the call does not wait a whole socket timeout.
+#[aerospike_macro::test]
+async fn a_read_of_a_late_try_ends_at_the_deadline() {
+    let node = Fake::start("A1", Act::Stall).await;
+    let client = client(&[&node]).await;
+    let (result, elapsed) = put(&client, &budget(10, 400, 350, 0)).await;
+    result.expect_err("the node never answers");
+    assert_eq!(node.tries(), 2);
+    assert!(elapsed <= Duration::from_millis(400) + SLACK, "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(390), "{elapsed:?}");
+
+    node.forget();
+    let (error, elapsed) = batch(&client, &batch_budget(10, 400, 350, 0)).await;
+    error.expect("the node never answers");
+    assert_eq!(node.tries(), 2);
+    assert!(elapsed <= Duration::from_millis(400) + SLACK, "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(390), "{elapsed:?}");
+}
+
 /// A call with no total timeout ends with its retries, each read waiting
 /// the socket timeout.
 #[aerospike_macro::test]

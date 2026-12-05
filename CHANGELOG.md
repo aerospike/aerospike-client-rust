@@ -311,6 +311,9 @@
   * [CLIENT-6145] The error of a batch that reached its total timeout while a try was running had
     no cause and no try count. It now carries both: `iteration()` and the failures of its tries in
     the cause chain.
+  * [CLIENT-6146] The total timeout of a single-record command did not bound the reads of a try:
+    a try that started shortly before the deadline waited a whole socket timeout past it. Each
+    try now runs with the socket timeout or the time the call has left, whichever is less.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
