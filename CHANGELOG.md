@@ -330,6 +330,9 @@
   * [CLIENT-6152] The errors of the earlier tries of a call (`sub_errors()`, and the causes of a
     batch error) were never in doubt. Each is now marked when its try ends: the failure of a
     write that was sent and cut off is in doubt.
+  * [CLIENT-6153] A put, delete, touch, operate or UDF in a transaction that ended in doubt did
+    not add its key to the transaction's writes, so neither `commit` nor `abort` settled a
+    record the server may have written. The transaction is now told, as it is for batch rows.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

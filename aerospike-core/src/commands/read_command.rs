@@ -41,6 +41,14 @@ pub struct ReadCommand<'a> {
 }
 
 impl<'a> ReadCommand<'a> {
+    /// Tells the transaction of a write in doubt. Only a command that writes
+    /// (an operate with a write, a UDF) ends in doubt.
+    pub(crate) fn on_in_doubt(&self) {
+        if let Some(txn) = &self.policy.txn {
+            txn.on_write_in_doubt(self.single_command.key);
+        }
+    }
+
     pub fn new(policy: &'a ReadPolicy, cluster: Arc<Cluster>, key: &'a Key, bins: Bins) -> Self {
         let partition = Partition::for_read(
             &cluster,

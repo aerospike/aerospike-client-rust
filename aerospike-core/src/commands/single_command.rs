@@ -104,12 +104,16 @@ impl<'a> SingleCommand<'a> {
         // `total_timeout` is enforced per-IO via `Connection::deadline()` —
         // an outer wrapper here would just duplicate it under the global
         // Tokio time-driver mutex.
-        Self::execute_command(policy, cmd).await
+        let result = Self::execute_command(policy, cmd).await;
+        if result.as_ref().is_err_and(Error::in_doubt) {
+            cmd.on_in_doubt();
+        }
+        result
     }
 
     pub async fn execute_command(
         policy: &(dyn Policy + Send + Sync),
-        cmd: &'a mut (dyn commands::Command + Send),
+        cmd: &mut (dyn commands::Command + Send),
     ) -> Result<()> {
         // Number of times the command was actually sent on the wire (matches
         // Java's `commandSentCounter`). Used to compute `in_doubt` on failure.

@@ -26,9 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aerospike::operations;
 use aerospike::{
-    as_key, BatchDeletePolicy, BatchOperation, BatchReadPolicy, Bins, Client, Error, ReadPolicy,
-    Txn, WritePolicy,
+    as_bin, as_key, BatchDeletePolicy, BatchOperation, BatchReadPolicy, Bins, Client, Error,
+    ReadPolicy, Txn, WritePolicy,
 };
 
 use super::retry_steps::{
@@ -152,6 +153,48 @@ async fn the_failure_of_an_earlier_try_is_in_doubt_when_the_write_was_sent() {
         (earlier, causes) = (cause.cause(), causes + 1);
     }
     assert_eq!(causes, 3, "{error:?}");
+}
+
+/// A write in a transaction that may have been applied is one of the
+/// transaction's writes: the commit or the abort has to settle it. For every
+/// command that writes one record.
+#[aerospike_macro::test]
+async fn a_transaction_is_told_of_a_write_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for command in ["put", "delete", "touch", "operate", "udf"] {
+        let txn = Arc::new(Txn::new());
+        let mut policy = budget(0, 300, 300, 0);
+        policy.base_policy.txn = Some(txn.clone());
+        // The monitor record is written, then the write is sent and not answered.
+        node.forget();
+        node.next(&[Act::Code(0), Act::Stall]);
+        let key = key();
+        let error = match command {
+            "put" => client.put(&policy, &key, &[as_bin!("a", 1)]).await.err(),
+            "delete" => client.delete(&policy, &key).await.err(),
+            "touch" => client.touch(&policy, &key).await.err(),
+            "operate" => {
+                let bin = as_bin!("a", 1);
+                client.operate(&policy, &key, &[operations::put(&bin)]).await.err()
+            }
+            _ => client.execute_udf(&policy, &key, "pkg", "f", &[]).await.err(),
+        }
+        .expect("the node stalls");
+        assert_eq!(node.tries(), 2, "{command}: {error:?}");
+        assert!(error.in_doubt(), "{command}: {error:?}");
+        assert!(txn.write_in_doubt(), "{command}: the transaction was not told");
+        assert!(txn.write_exists_for_key(&key), "{command}: the key is not among the writes");
+    }
+
+    // A read in a transaction that is not answered is no write.
+    let txn = Arc::new(Txn::new());
+    let mut policy = budget(0, 300, 300, 0);
+    policy.base_policy.txn = Some(txn.clone());
+    node.next(&[Act::Stall]);
+    let error = get(&client, &policy).await;
+    assert!(!error.in_doubt() && !txn.write_in_doubt(), "{error:?}");
+    assert!(!txn.write_exists_for_key(&key()));
 }
 
 /// A commit whose mark was sent and not answered may have been applied: the

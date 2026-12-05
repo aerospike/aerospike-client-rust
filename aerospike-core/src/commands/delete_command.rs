@@ -96,6 +96,12 @@ impl Command for DeleteCommand<'_> {
         true
     }
 
+    fn on_in_doubt(&self) {
+        if let Some(txn) = &self.policy.base_policy.txn {
+            txn.on_write_in_doubt(self.single_command.key);
+        }
+    }
+
     fn prepare_retry(&mut self, is_client_timeout: bool) {
         self.single_command.prepare_retry(is_client_timeout);
     }

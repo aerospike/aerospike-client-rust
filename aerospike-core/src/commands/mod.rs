@@ -81,6 +81,10 @@ pub trait Command {
     fn is_write(&self) -> bool {
         false
     }
+    /// Called when the command ended with an error in doubt: a write of a
+    /// transaction tells the transaction, so the commit or the abort settles
+    /// the key.
+    fn on_in_doubt(&self) {}
     /// Prepare the partition for a retry by advancing the sequence number.
     fn prepare_retry(&mut self, _is_client_timeout: bool) {}
     /// Logical command type, used to attribute metrics. Defaults to
