@@ -253,6 +253,7 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
+    use super::{abort_plan, after_mark_failure, after_verify, commit_plan, AbortPlan, CommitPlan};
     use super::{Phase, Refusal};
     use crate::txn::TxnState;
 
@@ -263,6 +264,143 @@ mod proofs {
             2 => TxnState::Committed,
             3 => TxnState::Aborted,
             _ => TxnState::CommitFailed,
+        }
+    }
+
+    /// What became of the mark of one commit.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        /// No mark was sent.
+        NotSent,
+        /// The server took it, or answered that it had aborted.
+        Settled,
+        /// It failed, and it was not applied.
+        NotApplied,
+        /// It failed, and this try or an earlier one may have been applied.
+        MayBeApplied,
+    }
+
+    /// One call of `commit` with any outcome of its steps, as `Client::commit`
+    /// and `TxnRoll` compose the rules: the state it leaves, and what became
+    /// of its mark. `was_in_doubt` is the flag an earlier commit left.
+    fn commit(state: TxnState, was_in_doubt: bool) -> (TxnState, Mark) {
+        let state = match commit_plan(state) {
+            CommitPlan::AlreadyCommitted | CommitPlan::RefuseAborted => return (state, Mark::NotSent),
+            CommitPlan::Verify => {
+                let verified = after_verify(kani::any());
+                if matches!(verified, TxnState::Aborted) {
+                    return (verified, Mark::NotSent);
+                }
+                verified
+            }
+            CommitPlan::Mark => state,
+        };
+        // A transaction that wrote nothing has no mark to send.
+        if kani::any() {
+            return (TxnState::Committed, Mark::NotSent);
+        }
+        if kani::any() {
+            return (TxnState::Committed, Mark::Settled);
+        }
+        let (server_aborted, error_in_doubt): (bool, bool) = (kani::any(), kani::any());
+        let left = after_mark_failure(state, server_aborted, was_in_doubt, error_in_doubt);
+        let mark = if server_aborted {
+            Mark::Settled
+        } else if was_in_doubt || error_in_doubt {
+            Mark::MayBeApplied
+        } else {
+            Mark::NotApplied
+        };
+        (left.state, mark)
+    }
+
+    /// One call of `abort`: the state it leaves, and whether it rolled back.
+    fn abort(state: TxnState) -> (TxnState, bool) {
+        match abort_plan(state) {
+            AbortPlan::RollBack => (TxnState::Aborted, true),
+            _ => (state, false),
+        }
+    }
+
+    /// A transaction that was committed stays committed and one that was
+    /// aborted stays aborted, whatever is called on it and however its steps
+    /// end; nothing is sent for either.
+    #[kani::proof]
+    fn a_transaction_that_ended_stays_as_it_ended() {
+        let state = any_state();
+        kani::assume(matches!(state, TxnState::Committed | TxnState::Aborted));
+        let (after, mark) = commit(state, kani::any());
+        assert!(after == state && mark == Mark::NotSent);
+        let (after, rolled_back) = abort(state);
+        assert!(after == state && !rolled_back);
+    }
+
+    /// No roll back follows a mark that may have landed. Over any four calls
+    /// of commit and abort on a new transaction, with any outcome of every
+    /// step: once a mark failed in doubt, no abort rolls back, and the
+    /// transaction is never both committed and rolled back.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn no_roll_back_follows_a_commit_that_may_have_been_applied() {
+        let mut state = TxnState::Open;
+        let mut in_doubt = false;
+        let (mut may_be_committed, mut rolled_back) = (false, false);
+        let mut call = 0;
+        while call < 4 {
+            if kani::any() {
+                let (after, mark) = commit(state, in_doubt);
+                match mark {
+                    Mark::MayBeApplied => {
+                        may_be_committed = true;
+                        in_doubt = true;
+                    }
+                    Mark::Settled => in_doubt = false,
+                    Mark::NotSent | Mark::NotApplied => (),
+                }
+                state = after;
+            } else {
+                let (after, rolled) = abort(state);
+                if rolled {
+                    assert!(!may_be_committed);
+                    rolled_back = true;
+                }
+                state = after;
+            }
+            assert!(!(matches!(state, TxnState::Committed) && rolled_back));
+            call += 1;
+        }
+    }
+
+    /// After a commit in doubt, the commit is the one call that goes on: it
+    /// sends the mark again without a new verify, and the transaction stays
+    /// in doubt until the server answers that it committed or aborted.
+    #[kani::proof]
+    fn a_commit_in_doubt_is_settled_only_by_the_server() {
+        let state = TxnState::CommitFailed;
+        assert!(matches!(commit_plan(state), CommitPlan::Mark));
+        assert!(matches!(abort_plan(state), AbortPlan::RefuseCommitFailed));
+        let server_aborted: bool = kani::any();
+        let left = after_mark_failure(state, server_aborted, true, kani::any());
+        if server_aborted {
+            assert!(matches!(left.state, TxnState::Aborted) && !left.in_doubt);
+        } else {
+            assert!(matches!(left.state, TxnState::CommitFailed) && left.in_doubt);
+        }
+    }
+
+    /// A mark that failed with no doubt leaves the transaction as it was, so
+    /// that it can be aborted; one in doubt never leaves it open or verified.
+    #[kani::proof]
+    fn a_mark_that_failed_in_doubt_closes_the_way_to_an_abort() {
+        let state = any_state();
+        kani::assume(matches!(state, TxnState::Verified | TxnState::CommitFailed));
+        let (was, error): (bool, bool) = (kani::any(), kani::any());
+        let left = after_mark_failure(state, false, was, error);
+        assert!(left.in_doubt == (was || error));
+        if left.in_doubt {
+            assert!(matches!(abort_plan(left.state), AbortPlan::RefuseCommitFailed));
+        } else {
+            assert!(left.state == state);
         }
     }
 

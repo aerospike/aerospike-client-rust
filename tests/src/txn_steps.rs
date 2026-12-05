@@ -32,9 +32,7 @@ use aerospike::{
     TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
-use super::retry_steps::{
-    budget, client, client_policy, client_with, put, split, Act, Fake, DEVICE_OVERLOAD,
-};
+use super::retry_steps::{budget, client, client_policy, client_with, put, split, Act, Fake, DEVICE_OVERLOAD};
 
 const KEY_NOT_FOUND: u8 = 2;
 const KEY_EXISTS: u8 = 5;
@@ -90,6 +88,66 @@ async fn one_write(client: &Client, node: &Fake) -> Arc<Txn> {
     client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
     node.forget();
     txn
+}
+
+// ---------------------------------------------------------------------------
+// The steps and their order
+// ---------------------------------------------------------------------------
+
+/// A commit verifies what was read, marks the transaction, rolls its writes
+/// forward and closes it, in that order; an abort rolls them back and closes
+/// it. A transaction that wrote nothing has no mark, no roll and no close.
+#[aerospike_macro::test]
+async fn a_commit_and_an_abort_send_their_steps_in_order() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+
+    let (txn, read, write) = begin();
+    node.next(&[Act::Versioned(0, 7), Act::Deadline, Act::Code(0)]);
+    client.get(&read, &key(2), Bins::None).await.expect("the read is answered");
+    client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
+    assert_eq!(node.kinds(), ["read", "add-keys", "write"]);
+    node.forget();
+    assert_eq!(commit(&client, &txn).await.expect("every step is answered"), CommitStatus::Ok);
+    assert_eq!(node.kinds(), ["verify", "mark", "roll-forward", "close"]);
+    assert_eq!(txn.state(), TxnState::Committed);
+
+    let txn = one_write(&client, &node).await;
+    assert_eq!(abort(&client, &txn).await.expect("every step is answered"), AbortStatus::Ok);
+    assert_eq!(node.kinds(), ["roll-back", "close"]);
+    assert_eq!(txn.state(), TxnState::Aborted);
+
+    // Reads only: the commit verifies them, the abort sends nothing.
+    for committed in [true, false] {
+        let (txn, read, _) = begin();
+        node.forget();
+        node.next(&[Act::Versioned(0, 7)]);
+        client.get(&read, &key(2), Bins::None).await.expect("the read is answered");
+        node.forget();
+        if committed {
+            assert_eq!(commit(&client, &txn).await.expect("the verify is answered"), CommitStatus::Ok);
+            assert_eq!(node.kinds(), ["verify"]);
+        } else {
+            assert_eq!(abort(&client, &txn).await.expect("nothing to do"), AbortStatus::Ok);
+            assert!(node.kinds().is_empty(), "{:?}", node.kinds());
+        }
+    }
+}
+
+/// Two writes on one node are rolled in one batch.
+#[aerospike_macro::test]
+async fn the_writes_of_one_node_are_rolled_in_one_batch() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let (txn, _, write) = begin();
+    node.next(&[Act::Deadline]);
+    for id in [1, 2] {
+        client.put(&write, &key(id), &[as_bin!("a", 1)]).await.expect("the write is answered");
+    }
+    node.forget();
+    node.next(&[Act::Code(0), Act::Refused(2, 0), Act::Code(0)]);
+    assert_eq!(commit(&client, &txn).await.expect("every step is answered"), CommitStatus::Ok);
+    assert_eq!(node.kinds(), ["mark", "batch", "close"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +313,73 @@ async fn a_roll_that_was_never_sent_is_not_in_doubt() {
 // ---------------------------------------------------------------------------
 // A mark that failed
 // ---------------------------------------------------------------------------
+
+/// The mark is the point of a commit: once the server took it, the
+/// transaction is committed. A mark that was sent and not answered may have
+/// been taken, so the commit is in doubt and no abort is sent after it: only
+/// a commit goes on, and it sends the mark again without a new verify. The
+/// server settles it: "already committed" finishes the commit, "aborted"
+/// ends the transaction as aborted. A mark the server refused was not
+/// taken: the transaction is as it was, and it can be aborted.
+#[aerospike_macro::test]
+async fn a_mark_that_may_have_been_taken_leaves_only_the_commit() {
+    const MRT_COMMITTED: u8 = 124;
+    const MRT_ABORTED: u8 = 125;
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+
+    // Refused: not in doubt, and the abort rolls back.
+    let txn = one_write(&client, &node).await;
+    node.next(&[Act::Code(DEVICE_OVERLOAD)]);
+    let error = commit(&client, &txn).await.expect_err("the mark is refused");
+    assert_eq!(commit_error(&error).0, CommitErrorType::MarkRollForwardAbandoned);
+    assert!(!error.in_doubt() && !txn.in_doubt(), "{error:?}");
+    assert_eq!(txn.state(), TxnState::Verified);
+    node.forget();
+    assert_eq!(abort(&client, &txn).await.expect("every step is answered"), AbortStatus::Ok);
+    assert_eq!(node.kinds(), ["roll-back", "close"]);
+
+    // Not answered: in doubt, and no abort.
+    for settled in [0, MRT_COMMITTED, MRT_ABORTED] {
+        let txn = one_write(&client, &node).await;
+        node.next(&[Act::Close]);
+        let error = commit(&client, &txn).await.expect_err("the mark is not answered");
+        assert_eq!(commit_error(&error).0, CommitErrorType::MarkRollForwardAbandoned);
+        assert!(error.in_doubt() && txn.in_doubt(), "{error:?}");
+        assert_eq!(txn.state(), TxnState::CommitFailed);
+        node.forget();
+        let refused = abort(&client, &txn).await.expect_err("the commit may have been applied");
+        assert!(refused.to_string().contains("a commit already failed"), "{refused}");
+        assert!(node.kinds().is_empty(), "{:?}", node.kinds());
+        let error = client.put(&budget(0, 0, 0, 0), &key(9), &[as_bin!("a", 1)]).await;
+        assert!(error.is_ok(), "a write outside the transaction");
+        node.forget();
+
+        // A refusal that is not in doubt does not take the doubt away.
+        node.next(&[Act::Code(DEVICE_OVERLOAD)]);
+        let error = commit(&client, &txn).await.expect_err("the mark is refused");
+        assert!(error.in_doubt() && txn.in_doubt(), "{error:?}");
+        assert_eq!(txn.state(), TxnState::CommitFailed);
+        node.forget();
+
+        node.next(&[Act::Code(settled)]);
+        let again = commit(&client, &txn).await;
+        match settled {
+            0 => assert_eq!(again.expect("the mark is taken"), CommitStatus::Ok),
+            MRT_COMMITTED => assert_eq!(again.expect("the mark was taken"), CommitStatus::AlreadyCommitted),
+            _ => {
+                let error = again.expect_err("the server aborted");
+                assert!(!error.in_doubt() && !txn.in_doubt(), "{error:?}");
+                assert_eq!(txn.state(), TxnState::Aborted);
+                assert_eq!(node.kinds(), ["mark"]);
+                continue;
+            }
+        }
+        assert_eq!(node.kinds(), ["mark", "roll-forward", "close"]);
+        assert_eq!(txn.state(), TxnState::Committed);
+        assert!(!txn.in_doubt());
+    }
+}
 
 /// A commit whose mark was taken and whose roll forward was never sent: the
 /// transaction is committed, and neither the error of the commit nor a row

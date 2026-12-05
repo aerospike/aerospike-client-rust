@@ -362,6 +362,51 @@ caller gave them, where the Java client turns one into the other by the server's
 server takes both names. And most gates are not asked inside the client at all: they are there
 for the caller, and an operation a server does not know is refused by that server.
 
+### Transactions (`aerospike-core/src/txn_rules.rs`, `txn.rs`, `txn_roll.rs`)
+
+A transaction is open until it is committed or aborted. A commit verifies what the transaction
+read, marks the transaction on the server, rolls its writes forward and closes it; an abort
+rolls them back and closes it. What each call does in each state, which state follows each
+outcome of a step, and when a command, a commit or an abort may start are functions of plain
+values in `txn_rules.rs`. `Client::commit`, `Client::abort`, `TxnRoll` and `Txn` call them and
+do the I/O. The Java client's `TxnRoll` is the reference, with one rule on top that it has too:
+no abort after a commit that failed in doubt. The tests named `txn_steps::` are in
+`tests/src/txn_steps.rs`, on the fake nodes of `retry_steps`: a fake tells the steps of a
+transaction apart by their headers, keeps their order, and answers each with a result code, with
+a record version, or not at all. They need no server and no strong-consistency namespace. The
+tests named `txn::` are in `tests/src/txn.rs` and run against a server
+(`AEROSPIKE_NAMESPACE=testsc`).
+
+| Property | Harness or test |
+| --- | --- |
+| A transaction that was committed stays committed, one that was aborted stays aborted, and nothing is sent for either, whatever is called and however its steps end | `a_transaction_that_ended_stays_as_it_ended` |
+| No roll back follows a mark that may have been taken: over any four calls of commit and abort, with any outcome of every step, and the transaction is never both committed and rolled back | `no_roll_back_follows_a_commit_that_may_have_been_applied` |
+| After a commit in doubt only a commit goes on, it sends the mark again without a new verify, and the doubt stays until the server answers that it committed or aborted | `a_commit_in_doubt_is_settled_only_by_the_server`, test `txn_steps::a_mark_that_may_have_been_taken_leaves_only_the_commit` |
+| A mark that failed with no doubt leaves the transaction as it was, so that it can be aborted | `a_mark_that_failed_in_doubt_closes_the_way_to_an_abort`, the same test |
+| A command starts only in an open transaction that no commit and no abort is working on; a commit or an abort starts only when none is running and no command is | `a_command_and_an_end_start_only_when_they_may` |
+| Commands, commits and aborts that start and end in any order never overlap | `no_end_runs_beside_a_command` (any six steps) |
+| What a commit and an abort do in each state, and what a failed mark leaves, as the Java client | tests `the_plans_are_the_java_clients`, `a_failed_mark_leaves_the_state_the_java_client_leaves`, `a_command_and_an_end_keep_each_other_out` |
+| A commit or an abort called while a command of the transaction is running is refused and sends nothing; so is a command, a second commit or an abort while a commit is running; a command whose future was dropped holds nothing back | tests `txn_steps::a_commit_or_an_abort_waits_for_the_commands_that_are_running`, `nothing_starts_in_a_transaction_that_is_being_committed`, `a_command_that_was_dropped_does_not_hold_the_commit_back`, `the_guards_give_back_what_they_took` |
+| The steps of a commit and of an abort and their order; the writes of one node are rolled in one batch | tests `txn_steps::a_commit_and_an_abort_send_their_steps_in_order`, `the_writes_of_one_node_are_rolled_in_one_batch` |
+| A record version that comes with "not found", "filtered out" or a refused write is a read of the transaction, for every command of one record, and the commit verifies it | tests `txn_steps::a_version_that_comes_with_a_refusal_is_a_read_of_the_transaction`, `txn::txn_that_found_no_record_does_not_commit_once_the_record_is_there`, `txn_that_saw_a_record_exists_does_not_commit_once_the_record_changed`, `txn_whose_write_was_refused_does_not_commit_once_the_record_changed`, `txn_that_found_no_record_commits_while_nothing_changed` |
+| Only `OK` is a read that verified and a write that was rolled | tests `txn_steps::a_verify_answered_with_anything_but_ok_fails_the_commit`, `a_roll_answered_with_anything_but_ok_is_not_done` |
+| A roll is in doubt when it was sent and not answered, and only then; the error of a commit whose roll forward failed is in doubt when a row of the roll is | tests `txn_steps::a_roll_is_in_doubt_when_it_was_sent_and_not_answered`, `a_roll_that_was_never_sent_is_not_in_doubt`, `a_commit_whose_roll_was_never_sent_is_not_in_doubt` |
+
+The proofs and the tests were checked against 41 mutants and none survived. Among them are
+the faults that were fixed, put back: a version dropped with a refusal (one mutant for each of
+the five commands), "not found" taken for a read that verified, a roll in doubt by the kind of
+its error, and a commit and an abort that start beside a command. The others break each plan,
+each rule of a failed mark, each condition of the guard, and the two guards that give back what
+they took. The 19 mutants of what Kani states each fail their harness.
+
+Three things are as they were, on purpose, and are listed in `PROOFS_TODO.md`. A commit or an
+abort is refused beside a running command, it does not wait for it: the caller decides whether
+to wait or to give the command up. A command whose future was dropped after its request was
+sent is no longer counted, and its write is not among the writes of the transaction, as before:
+the server holds that record until the transaction's deadline. And a transaction whose roll
+forward failed is committed; a second commit sends nothing and the server finishes the roll, as
+in the Java client.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -500,6 +545,12 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   every other return now, and no test reaches them in that state.
 - What the server does with a write in doubt. The fake nodes say what the client claims; whether a
   record is then rolled forward or back is the server's part and the transaction tests'.
+- The steps of a transaction against a server. The rules are proved for every state and outcome;
+  that the client asks them the right questions is tested on fake nodes, and on a server for the
+  reads a commit verifies. A batch of rolls that cannot be built at all has no test: its rows
+  take the in-doubt flag of the failure, which is not in doubt.
+- A command of a transaction whose future is dropped after its request was sent. It is no longer
+  counted as running, and what it wrote is not among the writes the commit rolls.
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
 - The mutex and the clock. Under Kani they are replaced by `net/sync.rs`: a single-thread cell and
   an arbitrary clock value. Locking is checked by loom, not Kani.
