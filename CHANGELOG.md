@@ -314,6 +314,10 @@
   * [CLIENT-6146] The total timeout of a single-record command did not bound the reads of a try:
     a try that started shortly before the deadline waited a whole socket timeout past it. Each
     try now runs with the socket timeout or the time the call has left, whichever is less.
+  * [CLIENT-6147] An error kept the failure of every try of its call: `sub_errors()` of a
+    single-record command and the cause chain of a batch grew with the number of tries, and
+    a batch tried many times could overflow the stack when its error was dropped. A call now
+    keeps the failures of its last 32 tries; `iteration()` is still the number of tries made.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

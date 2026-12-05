@@ -26,6 +26,11 @@ use super::POOL_EMPTY_MAX_WAITS;
 /// The longest a retry sleep grows to, whatever the multiplier.
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The failed tries a call keeps the errors of: the last ones. A call that
+/// is tried until its deadline can fail thousands of times, and an error
+/// that held every failure would grow with them.
+pub const MOST_FAILURES: usize = 32;
+
 /// The time a call has left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Left {

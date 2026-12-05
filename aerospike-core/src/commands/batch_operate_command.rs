@@ -397,7 +397,12 @@ impl BatchOperateCommand {
                 {
                     sequence_sc += 1;
                 }
-                self.last_err = Some(e.chain_cause(self.last_err.take()));
+                // The failures of the last tries, newest first: no more than
+                // `MOST_FAILURES`, however many tries the call makes.
+                self.last_err = Some(
+                    e.chain_cause(self.last_err.take())
+                        .keep_causes(retry_rules::MOST_FAILURES - 1),
+                );
                 if sampled.unwrap_or(false) {
                     self.node.metrics().incr_transaction_retry();
                 }

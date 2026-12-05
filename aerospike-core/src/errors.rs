@@ -923,6 +923,36 @@ impl Error {
         self
     }
 
+    /// Keeps the first `most` causes under this error and drops the ones
+    /// below them. A loop that chains each failure on the one before uses
+    /// it to keep the chain no longer than the failures worth reporting:
+    /// a chain is walked by recursion when it is dropped or printed, so its
+    /// length must not follow the number of tries.
+    #[must_use]
+    pub(crate) fn keep_causes(mut self, most: usize) -> Error {
+        let causes = std::iter::successors(self.cause(), |cause| cause.cause()).count();
+        if causes <= most {
+            return self;
+        }
+        // Unlink the causes one at a time, keep the first `most`, and link
+        // those again. The rest is dropped link by link, not as a chain.
+        let mut kept = Vec::with_capacity(most);
+        let mut next = self.0.source.take();
+        while let Some(mut cause) = next {
+            next = cause.0.source.take();
+            if kept.len() < most {
+                kept.push(cause);
+            }
+        }
+        let mut chain = None;
+        while let Some(mut cause) = kept.pop() {
+            cause.0.source = chain;
+            chain = Some(cause);
+        }
+        self.0.source = chain;
+        self
+    }
+
     /// Takes this error's cause out from under it, handing the cause the
     /// node this error names when it names none itself. `Err(self)` when
     /// there is no cause.
@@ -1455,6 +1485,36 @@ mod tests {
         assert!(!Error::server_error(ResultCode::KeyNotFoundError, "n", None)
             .set_in_doubt(true, 1)
             .in_doubt());
+    }
+
+    /// The errors of a chain, the error itself first, by their text.
+    fn chain_of(error: &Error) -> Vec<String> {
+        std::iter::successors(Some(error), |e| e.cause())
+            .map(|e| e.message().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_keeps_its_first_causes_and_drops_the_rest() {
+        let chain = |length: usize| {
+            (1..length).fold(Error::client_error("0"), |chain, n| {
+                Error::client_error(n.to_string()).chain_cause(Some(chain))
+            })
+        };
+        assert_eq!(chain_of(&chain(4)), ["3", "2", "1", "0"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(3)), ["3", "2", "1", "0"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(9)), ["3", "2", "1", "0"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(2)), ["3", "2", "1"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(1)), ["3", "2"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(0)), ["3"]);
+        assert_eq!(chain_of(&chain(1).keep_causes(0)), ["0"]);
+
+        // A loop that chains each failure on the last and keeps two causes.
+        let mut last: Option<Error> = None;
+        for n in 0..100_000 {
+            last = Some(Error::client_error(n.to_string()).chain_cause(last.take()).keep_causes(2));
+        }
+        assert_eq!(chain_of(&last.unwrap()), ["99999", "99998", "99997"]);
     }
 
     #[test]

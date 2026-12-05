@@ -46,6 +46,8 @@ use aerospike::{
 const PARTITIONS: usize = 4096;
 /// Server result codes a command is tried again after.
 const DEVICE_OVERLOAD: u8 = 18;
+/// The failed tries a call keeps the errors of (`retry_rules::MOST_FAILURES`).
+const MOST_FAILURES: usize = 32;
 /// What a timing may be off by on a loaded machine.
 const SLACK: Duration = Duration::from_millis(250);
 
@@ -453,6 +455,32 @@ async fn the_largest_retry_count_retries_until_the_deadline() {
     assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
     assert!(node.tries() > 2, "{} tries", node.tries());
     assert!(elapsed <= Duration::from_millis(300) + SLACK, "{elapsed:?}");
+}
+
+/// How many errors a cause chain holds under the error itself.
+fn causes(error: &Error) -> usize {
+    std::iter::successors(error.cause(), |cause| cause.cause()).count()
+}
+
+/// A call keeps what its last tries failed with, not what every try failed
+/// with: its error does not grow with the number of tries.
+#[aerospike_macro::test]
+async fn a_call_with_many_tries_keeps_the_failures_of_the_last_ones() {
+    let node = Fake::start("A1", Act::Code(DEVICE_OVERLOAD)).await;
+    // No limit on the node's errors: every try is sent.
+    let policy = ClientPolicy { max_error_rate: 0, ..client_policy() };
+    let client = client_with(&policy, &[&node]).await;
+    let (result, _) = put(&client, &budget(300, 0, 0, 0)).await;
+    let error = result.expect_err("every try fails");
+    assert_eq!((node.tries(), error.iteration()), (301, Some(301)));
+    assert_eq!(error.sub_errors().len(), MOST_FAILURES, "{error}");
+
+    node.forget();
+    node.then(Act::Close);
+    let (error, _) = batch(&client, &batch_budget(300, 0, 0, 0)).await;
+    let error = error.expect("every try fails");
+    assert_eq!((node.tries(), error.iteration()), (301, Some(301)));
+    assert_eq!(causes(&error), MOST_FAILURES, "{error}");
 }
 
 // ---------------------------------------------------------------------------

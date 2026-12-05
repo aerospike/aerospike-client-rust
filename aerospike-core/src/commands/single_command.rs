@@ -242,6 +242,11 @@ impl<'a> SingleCommand<'a> {
                 break;
             }
             if let Some(prev) = last_err.take() {
+                // The failures of the last tries, no more than
+                // `MOST_FAILURES` of them.
+                if sub_errors.len() >= retry_rules::MOST_FAILURES {
+                    sub_errors.remove(0);
+                }
                 sub_errors.push(prev);
             }
 
