@@ -105,14 +105,12 @@ impl Command for TxnRollCommand<'_> {
         let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
         self.result_code = Some(result_code);
 
-        // KeyNotFoundError is treated as success because the write may have
-        // already been rolled (or never landed) and the server has cleaned up.
-        match result_code {
-            ResultCode::Ok | ResultCode::KeyNotFoundError => {}
-            _ => {
-                let detail = SingleCommand::read_error_detail(conn).await?;
-                return Err(Error::server_error(result_code, conn.addr.clone(), detail));
-            }
+        // Only `Ok` is a roll that was done, as for a row of a batch of
+        // rolls and as in the Java client. The server answers `Ok` for a
+        // record that is not there: a write that never landed rolls cleanly.
+        if result_code != ResultCode::Ok {
+            let detail = SingleCommand::read_error_detail(conn).await?;
+            return Err(Error::server_error(result_code, conn.addr.clone(), detail));
         }
 
         SingleCommand::empty_socket(conn).await

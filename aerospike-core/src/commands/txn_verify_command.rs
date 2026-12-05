@@ -96,15 +96,10 @@ impl Command for TxnVerifyCommand<'_> {
         let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
         self.result_code = Some(result_code);
 
-        // `Ok` means the version matched. `KeyNotFoundError` / `FilteredOut`
-        // are tolerated at the transaction level (the record is simply not
-        // verifiable) and are not a hard verify failure — mirroring the Go
-        // batch verify path. Any other code (e.g. a version mismatch) is a real
-        // verify failure. The caller inspects `result_code` for the outcome.
-        if !matches!(
-            result_code,
-            ResultCode::Ok | ResultCode::KeyNotFoundError | ResultCode::FilteredOut
-        ) {
+        // `Ok` means the version matched, and nothing else does: the server
+        // answers `Ok` for a record that is still missing when the version
+        // read was that of no record. The caller inspects `result_code`.
+        if result_code != ResultCode::Ok {
             let detail = SingleCommand::read_error_detail(conn).await?;
             return Err(Error::server_error(result_code, conn.addr.clone(), detail));
         }

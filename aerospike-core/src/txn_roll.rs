@@ -266,19 +266,12 @@ impl TxnRoll {
         }
         self.verify_records = records;
 
-        // Verification passes when every record's version matched (`Ok`) or was
-        // simply not verifiable (`KeyNotFound` / `FilteredOut`) — matching Go's
-        // batch verify tolerance. Any other code (e.g. version mismatch) or a
-        // missing response fails verification.
+        // Verification passes when every record's version matched (`Ok`), as
+        // in the Java client. Any other code or a missing response fails it.
         let failure = self
             .verify_records
             .iter()
-            .find(|r| {
-                !matches!(
-                    r.result_code(),
-                    Some(ResultCode::Ok | ResultCode::KeyNotFoundError | ResultCode::FilteredOut)
-                )
-            })
+            .find(|r| r.result_code() != Some(ResultCode::Ok))
             .map(BatchRecord::result_code);
         if let Some(code) = failure {
             return Err(match code {

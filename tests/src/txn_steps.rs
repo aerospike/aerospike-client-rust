@@ -27,8 +27,9 @@ use std::sync::Arc;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchPolicy, Bins, Client, CommitStatus, Error, Key, ReadPolicy,
-    RecordExistsAction, Txn, TxnRollPolicy, TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, AbortStatus, BatchPolicy, Bins, Client, CommitErrorType, CommitStatus,
+    Error, ErrorKind, Key, ReadPolicy, RecordExistsAction, Txn, TxnRollPolicy, TxnState,
+    TxnVerifyPolicy, WritePolicy,
 };
 
 use super::retry_steps::{budget, client, Act, Fake};
@@ -63,6 +64,30 @@ fn once() -> (TxnVerifyPolicy, TxnRollPolicy) {
 async fn commit(client: &Client, txn: &Arc<Txn>) -> Result<CommitStatus, Error> {
     let (verify, roll) = once();
     client.commit_with_policies(&verify, &roll, txn).await
+}
+
+async fn abort(client: &Client, txn: &Arc<Txn>) -> Result<AbortStatus, Error> {
+    client.abort_with_policy(&once().1, txn).await
+}
+
+/// The step a commit failed at, and the rows of its roll.
+fn commit_error(error: &Error) -> (CommitErrorType, Vec<bool>) {
+    match error.kind() {
+        ErrorKind::Commit { error_type, roll_records, .. } => {
+            (error_type.clone(), roll_records.iter().map(aerospike::BatchRecord::in_doubt).collect())
+        }
+        other => panic!("not the error of a commit: {other:?}"),
+    }
+}
+
+/// One write in a transaction: the key is registered, the deadline comes
+/// back, the write is answered.
+async fn one_write(client: &Client, node: &Fake) -> Arc<Txn> {
+    let (txn, _, write) = begin();
+    node.next(&[Act::Deadline, Act::Code(0)]);
+    client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
+    node.forget();
+    txn
 }
 
 // ---------------------------------------------------------------------------
@@ -121,5 +146,50 @@ async fn a_version_that_comes_with_a_refusal_is_a_read_of_the_transaction() {
         assert_eq!(node.kinds(), ["add-keys", "write"], "{command}");
         assert_eq!(txn.get_read_version(&k), Some(9), "{command}: the version was dropped");
         assert!(!txn.write_exists_for_key(&k), "{command}: a refused write is no write");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A step the server refuses
+// ---------------------------------------------------------------------------
+
+/// A verify passes on `OK` and on nothing else: a read the server no longer
+/// finds, or filters out, fails the commit, and the transaction is rolled
+/// back.
+#[aerospike_macro::test]
+async fn a_verify_answered_with_anything_but_ok_fails_the_commit() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for code in [KEY_NOT_FOUND, FILTERED_OUT, 120] {
+        let (txn, read, _) = begin();
+        node.forget();
+        node.next(&[Act::Versioned(0, 7)]);
+        client.get(&read, &key(2), Bins::None).await.expect("the read is answered");
+        node.next(&[Act::Code(code)]);
+        let error = commit(&client, &txn).await.expect_err("the verify fails");
+        assert_eq!(commit_error(&error).0, CommitErrorType::VerifyFail, "code {code}");
+        assert_eq!(txn.state(), TxnState::Aborted, "code {code}");
+    }
+}
+
+/// A roll is done on `OK` and on nothing else, for one record as for the
+/// rows of a batch of rolls: a commit whose roll the server refused says so
+/// and does not close the transaction, and so does an abort.
+#[aerospike_macro::test]
+async fn a_roll_answered_with_anything_but_ok_is_not_done() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for code in [KEY_NOT_FOUND, 120] {
+        let txn = one_write(&client, &node).await;
+        node.next(&[Act::Code(0), Act::Code(code)]);
+        let error = commit(&client, &txn).await.expect_err("the roll fails");
+        assert_eq!(commit_error(&error).0, CommitErrorType::RollForwardAbandoned, "code {code}");
+        assert_eq!(node.kinds(), ["mark", "roll-forward"], "code {code}");
+        assert_eq!(txn.state(), TxnState::Committed, "code {code}");
+
+        let txn = one_write(&client, &node).await;
+        node.next(&[Act::Code(code)]);
+        assert_eq!(abort(&client, &txn).await.expect("a status"), AbortStatus::RollBackAbandoned);
+        assert_eq!(node.kinds(), ["roll-back"], "code {code}");
     }
 }

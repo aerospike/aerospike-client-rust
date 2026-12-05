@@ -352,6 +352,8 @@
     record's version with such an answer; the single-record commands dropped it, and `exists`
     recorded no version at all, found or not. The version is now a read of the transaction and the
     commit verifies it, as for a row of a batch and as in the Java client.
+  * [CLIENT-6161] A commit took a verify answered `KEY_NOT_FOUND` or `FILTERED_OUT` for a read
+    that still held, and committed. Only `OK` is a read that verified, as in the Java client.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
