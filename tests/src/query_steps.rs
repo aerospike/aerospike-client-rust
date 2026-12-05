@@ -23,6 +23,8 @@
 //! serve a partition. It keeps what every request asked for. No Aerospike
 //! server is needed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use aerospike::{Bins, Client, Error, PartitionFilter, QueryPolicy, Statement};
 use futures::StreamExt;
@@ -160,4 +162,31 @@ async fn a_partition_a_node_does_not_serve_is_asked_of_the_next() {
     assert!(outcome.cursor.done());
     assert_eq!(master.queries().len(), 1);
     assert_eq!(replica.queries(), [Asked { full: vec![7], after: Vec::new(), max: 0 }]);
+}
+
+// ---------------------------------------------------------------------------
+// A caller that stops
+// ---------------------------------------------------------------------------
+
+/// A callback query that a node refused ends with that error.
+#[aerospike_macro::test]
+async fn a_callback_query_a_node_refused_ends_with_the_error() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.stream(Stream::Rows(vec![Row::End(PARAMETER_ERROR)]));
+    let client = client(&[&node]).await;
+    let errors = Arc::new(AtomicUsize::new(0));
+    let seen = errors.clone();
+    let mut handle = client
+        .query_foreach(&rounds(2), PartitionFilter::by_range(0, 16), scan(), move |row| {
+            if row.is_err() {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            async { true }
+        })
+        .await
+        .expect("the query starts");
+    let ended = handle.wait().await;
+    assert_eq!(errors.load(Ordering::SeqCst), 1);
+    assert!(ended.is_err(), "a query that a node refused ended well");
+    assert!(!handle.partition_filter().expect("the query is over").done());
 }

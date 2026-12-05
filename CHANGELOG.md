@@ -371,6 +371,9 @@
     true, and a query resumed from that cursor skipped the partitions of that node. The query now
     ends with that error when the round is over, as in the Java client, and its cursor is not
     done.
+  * [CLIENT-6166] `QueryHandle::wait` returned `Ok` for a query with a callback
+    (`query_foreach`) that a node had refused. The error went to the callback only. `wait` now
+    returns it.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

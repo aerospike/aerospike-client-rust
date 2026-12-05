@@ -2534,7 +2534,7 @@ impl Client {
                                 NodeFailure::Fatal => {
                                     failed = true;
                                     tracker.partition_error();
-                                    err_sink.err(e).await;
+                                    err_sink.fatal(e).await;
                                 }
                                 // One error to the app, no rows from other
                                 // nodes.
