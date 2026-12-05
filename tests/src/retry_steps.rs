@@ -564,6 +564,30 @@ async fn a_call_with_no_deadline_ends_with_its_retries() {
     assert!(elapsed <= Duration::from_millis(240) + SLACK, "{elapsed:?}");
 }
 
+/// A sleep that would end after the deadline is not started: the call ends
+/// at once, as timed out, and says what its last try failed with.
+#[aerospike_macro::test]
+async fn no_sleep_is_started_that_would_end_after_the_deadline() {
+    let node = Fake::start("A1", Act::Code(DEVICE_OVERLOAD)).await;
+    let client = client(&[&node]).await;
+    let (result, elapsed) = put(&client, &budget(5, 800, 0, 5000)).await;
+    let error = result.expect_err("every try fails");
+    assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
+    assert_eq!(node.tries(), 1);
+    assert!(elapsed <= Duration::from_millis(400), "{elapsed:?}");
+    assert_eq!(error.iteration(), Some(1), "{error}");
+    assert_eq!(error.message(), Some("Command timed out after 1 tries"));
+
+    node.forget();
+    node.then(Act::Close);
+    let (error, elapsed) = batch(&client, &batch_budget(5, 800, 0, 5000)).await;
+    let error = error.expect("every try fails");
+    assert!(matches!(error.kind(), ErrorKind::Timeout), "{error}");
+    assert_eq!(node.tries(), 1);
+    assert!(elapsed <= Duration::from_millis(400), "{elapsed:?}");
+    assert_eq!(error.iteration(), Some(1), "{error}");
+}
+
 /// The sleep between two tries starts at the policy's and grows by its
 /// multiplier.
 #[aerospike_macro::test]

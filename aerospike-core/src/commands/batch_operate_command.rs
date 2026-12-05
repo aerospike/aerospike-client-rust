@@ -24,7 +24,7 @@ use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
-use crate::commands::retry_rules::next_retry_interval;
+use crate::commands::retry_rules::{Budget, Left, Next, Stop};
 use crate::commands::StreamCommand;
 use crate::commands::{self, buffer};
 use crate::errors::{Error, ErrorKind, Result};
@@ -148,19 +148,22 @@ impl BatchOperateCommand {
     /// returns `Ok`, so the rows survive for the executor; an `Err` here means
     /// the command could not be prepared at all.
     pub async fn execute_command(&mut self, cluster: Arc<Cluster>) -> Result<()> {
-        let mut iterations: usize = 0;
         let mut last_err: Option<Error> = None;
         let node_addr = self.node.to_string();
 
         // set timeout outside the loop
         let deadline = self.policy.deadline();
-        // Retry backoff: sleep interval grows by `sleep_multiplier` after each
-        // retry sleep (matching Go). A multiplier <= 1.0 keeps it constant.
-        let sleep_multiplier = self.policy.sleep_multiplier();
-        let mut sleep_interval = self.policy.sleep_between_retries();
-        // Consecutive waits spent on an empty connection pool while a
-        // background task opens a connection (not part of the retry budget).
-        let mut pool_empty_waits: usize = 0;
+        // The tries, the sleeps between them and the waits for a connection,
+        // by the rules the single-record loop runs on (`retry_rules`): one
+        // try and `max_retries` more, like Java (max_retries == 0 means a
+        // single attempt, not unbounded retries), a sleep that grows by
+        // `sleep_multiplier` (matching Go) and is not started when it would
+        // end after the deadline.
+        let mut budget = Budget::new(
+            self.policy.max_retries(),
+            self.policy.sleep_between_retries(),
+            self.policy.sleep_multiplier(),
+        );
 
         let is_write = self.is_write();
 
@@ -198,7 +201,45 @@ impl BatchOperateCommand {
             if self.hook.as_ref().is_some_and(|h| !h.is_active()) {
                 return Ok(());
             }
-            let retry_err = if iterations == 0 || same_node_retry {
+
+            let stop = match budget.next(true, Left::now(deadline)) {
+                Next::Try => None,
+                Next::Retry { sleep: interval } => {
+                    if let Some(interval) = interval {
+                        sleep(interval).await;
+                    }
+                    None
+                }
+                Next::Stop(stop) => Some(stop),
+            };
+            // A try starts unless the budget is spent or the deadline has
+            // passed, during the sleep or before it.
+            let stop = match stop {
+                None if budget.begin(Left::now(deadline)) => None,
+                None => Some(Stop::Deadline),
+                stop => stop,
+            };
+            if let Some(stop) = stop {
+                if sampled.unwrap_or(false) {
+                    self.node.metrics().incr_transaction_error();
+                }
+                let tries = budget.tries();
+                let err = if stop == Stop::Retries {
+                    cluster.incr_max_retries_exceeded();
+                    Error::max_retries_exceeded(format!("Timeout after {tries} tries"))
+                } else {
+                    cluster.incr_total_timeout_exceeded();
+                    Error::timeout(format!("Command timed out after {tries} tries"))
+                };
+                self.set_terminal_error(
+                    err.chain_cause(last_err)
+                        .with_retry_context(budget.tries_u32(), Some(&node_addr), Vec::new()),
+                    is_write,
+                    self.commands_sent,
+                );
+                return Ok(());
+            }
+            let retry_err = if budget.tries() == 1 || same_node_retry {
                 // First attempt, and every retry for non-sequence replicas:
                 // the whole group goes to the originally selected node.
                 match Self::request_group(
@@ -323,9 +364,8 @@ impl BatchOperateCommand {
                 // connection: it consumes neither the retry budget nor the
                 // retry metrics, and is not chained into the error history
                 // (thousands of waits must not build a thousand-deep chain).
-                // Bounded by the outer total-timeout wrapper and the wait cap.
-                if e.is_pool_empty() && pool_empty_waits < commands::POOL_EMPTY_MAX_WAITS {
-                    pool_empty_waits += 1;
+                // Bounded by the deadline and the wait cap.
+                if e.is_pool_empty() && budget.wait_for_connection() {
                     sleep(commands::POOL_EMPTY_WAIT).await;
                     continue;
                 }
@@ -364,60 +404,6 @@ impl BatchOperateCommand {
                     }
                 }
                 return Ok(());
-            }
-
-            iterations += 1;
-
-            // Retry budget exhausted: max_retries + 1 total attempts, like
-            // Java and the single-command path (max_retries == 0 means a
-            // single attempt, not unbounded retries).
-            if iterations > self.policy.max_retries() {
-                if sampled.unwrap_or(false) {
-                    self.node.metrics().incr_transaction_error();
-                }
-                cluster.incr_max_retries_exceeded();
-                let u32_iters = if iterations > u32::MAX as usize {
-                    u32::MAX
-                } else {
-                    iterations as u32
-                };
-                self.set_terminal_error(
-                    Error::max_retries_exceeded(format!("Timeout after {iterations} tries"))
-                        .chain_cause(last_err)
-                        .with_retry_context(u32_iters, Some(&node_addr), Vec::new()),
-                    is_write,
-                    self.commands_sent,
-                );
-                return Ok(());
-            }
-
-            // Sleep before trying again, after the first iteration
-            if let Some(interval) = sleep_interval {
-                sleep(interval).await;
-                sleep_interval = Some(next_retry_interval(interval, sleep_multiplier));
-            }
-
-            // check for command timeout
-            if let Some(deadline) = deadline {
-                if Instant::now() > deadline {
-                    if sampled.unwrap_or(false) {
-                        self.node.metrics().incr_transaction_error();
-                    }
-                    cluster.incr_total_timeout_exceeded();
-                    let u32_iters = if iterations > u32::MAX as usize {
-                        u32::MAX
-                    } else {
-                        iterations as u32
-                    };
-                    self.set_terminal_error(
-                        Error::timeout(format!("Command timed out after {iterations} tries"))
-                            .chain_cause(last_err)
-                            .with_retry_context(u32_iters, Some(&node_addr), Vec::new()),
-                        is_write,
-                        self.commands_sent,
-                    );
-                    return Ok(());
-                }
             }
         }
     }

@@ -305,6 +305,9 @@
     (an empty pool) did not sleep for `sleep_between_retries` and did not move to the next
     replica: a write that a node refused was sent to the same node again at once. It is now a
     retry like any other.
+  * [CLIENT-6144] A batch whose `sleep_between_retries` was longer than the time it had left
+    slept until its total timeout ended it. It now returns at once with a timeout, as a
+    single-record command does.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
