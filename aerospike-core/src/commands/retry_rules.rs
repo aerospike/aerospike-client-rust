@@ -183,19 +183,25 @@ impl Budget {
 /// The sleep after a sleep of `current`: `current` times `multiplier` when
 /// that is a finite number above 1, and `current` otherwise. It grows up to
 /// [`MAX_RETRY_INTERVAL`], so a large multiplier and no total timeout cannot
-/// stall a call for hours.
+/// stall a call for hours, and it never gets shorter: a policy whose first
+/// sleep is longer than that keeps it.
 #[must_use]
 pub fn next_retry_interval(current: Duration, multiplier: f64) -> Duration {
     if multiplier <= 1.0 || !multiplier.is_finite() {
         return current;
     }
-    grown(Duration::try_from_secs_f64(current.as_secs_f64() * multiplier).ok())
+    grown(
+        current,
+        Duration::try_from_secs_f64(current.as_secs_f64() * multiplier).ok(),
+    )
 }
 
 /// `product`, or the longest sleep when it is `None` (too long to count),
-/// held under the longest sleep.
-fn grown(product: Option<Duration>) -> Duration {
-    product.map_or(MAX_RETRY_INTERVAL, |product| product.min(MAX_RETRY_INTERVAL))
+/// held between `current` and the longest sleep.
+fn grown(current: Duration, product: Option<Duration>) -> Duration {
+    product
+        .map_or(MAX_RETRY_INTERVAL, |product| product.min(MAX_RETRY_INTERVAL))
+        .max(current)
 }
 
 /// The socket timeout of one try, in milliseconds, 0 for none: the socket
@@ -227,7 +233,8 @@ pub fn try_timeout(socket_timeout: u32, left: Left) -> u32 {
 mod proofs {
     use super::*;
 
-    /// Any budget a call can be in, with a multiplier of 1.
+    /// Any budget a call can be in. The multiplier is 1: the sleep it gives
+    /// is proved apart, in `the_next_sleep_is_never_shorter_and_never_past_the_cap`.
     fn any_budget() -> Budget {
         let budget = Budget {
             max_retries: kani::any(),
@@ -243,6 +250,12 @@ mod proofs {
 
     fn any_millis() -> Duration {
         Duration::from_millis(u64::from(kani::any::<u32>()))
+    }
+
+    fn any_duration() -> Duration {
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        Duration::new(kani::any(), nanos)
     }
 
     fn any_left() -> Left {
@@ -287,6 +300,20 @@ mod proofs {
             assert_eq!(next, Next::Stop(Stop::Retries));
         } else {
             assert_eq!(next, Next::Retry { sleep });
+        }
+    }
+
+    #[kani::proof]
+    fn the_next_sleep_is_never_shorter_and_never_past_the_cap() {
+        let current = any_duration();
+        let product = if kani::any() { Some(any_duration()) } else { None };
+        let next = grown(current, product);
+        assert!(next >= current);
+        assert!(next <= current.max(MAX_RETRY_INTERVAL));
+        match product {
+            Some(product) if product >= current && product <= MAX_RETRY_INTERVAL => assert_eq!(next, product),
+            Some(_) => (),
+            None => assert_eq!(next, current.max(MAX_RETRY_INTERVAL)),
         }
     }
 
@@ -511,6 +538,27 @@ mod tests {
 
         let call = run(plain(3), None, true, &[], Try::Fails);
         assert_eq!(call.sleeps, []);
+    }
+
+    /// A first sleep above the cap is the policy's own: growing it must not
+    /// make it shorter.
+    #[test]
+    fn a_sleep_never_gets_shorter() {
+        let call = run(sleeping(3, 120_000, 2.0), None, true, &[], Try::Fails);
+        assert_eq!(call.sleeps, [ms(120_000); 3]);
+
+        let mut multipliers = vec![1.000_000_1, 1.5, 2.0, 10.0, 1e9, 1e300, f64::MAX];
+        multipliers.extend([f64::MIN_POSITIVE, 1.0 + f64::EPSILON]);
+        for multiplier in multipliers {
+            for millis in [0u64, 1, 999, 59_999, 60_000, 60_001, u64::from(u32::MAX)] {
+                let current = ms(millis);
+                let next = next_retry_interval(current, multiplier);
+                assert!(next >= current, "{current:?} x {multiplier} gave {next:?}");
+                assert!(next <= current.max(MAX_RETRY_INTERVAL), "{current:?} x {multiplier} gave {next:?}");
+            }
+        }
+        assert_eq!(next_retry_interval(Duration::MAX, 2.0), Duration::MAX);
+        assert_eq!(next_retry_interval(ms(1), f64::MAX), MAX_RETRY_INTERVAL);
     }
 
     #[test]
