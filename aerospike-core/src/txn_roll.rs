@@ -133,8 +133,7 @@ impl TxnRoll {
                         // already in doubt, keep that flag on the commit failure.
                         let in_doubt = if self.txn.in_doubt() {
                             true
-                        } else if err.in_doubt() || matches!(err.kind(), crate::ErrorKind::Timeout)
-                        {
+                        } else if err.in_doubt() {
                             self.txn.set_in_doubt(true);
                             true
                         } else {

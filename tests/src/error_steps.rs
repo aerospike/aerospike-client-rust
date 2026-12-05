@@ -29,7 +29,7 @@ use std::time::Duration;
 use aerospike::operations;
 use aerospike::{
     as_bin, as_key, BatchDeletePolicy, BatchOperation, BatchReadPolicy, Bins, Client, Error,
-    ReadPolicy, Txn, WritePolicy,
+    ReadPolicy, Txn, TxnRollPolicy, TxnVerifyPolicy, WritePolicy,
 };
 
 use super::retry_steps::{
@@ -219,6 +219,21 @@ async fn a_transaction_is_told_of_a_row_in_doubt() {
     }
 }
 
+/// A write to the monitor record of a transaction that was sent and not
+/// answered is in doubt like any other write.
+#[aerospike_macro::test]
+async fn the_first_write_of_a_transaction_that_was_cut_off_is_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let txn = Arc::new(Txn::new());
+    let mut policy = budget(0, 0, 0, 0);
+    policy.base_policy.txn = Some(txn.clone());
+    node.next(&[Act::Close]);
+    let error = put(&client, &policy).await.0.expect_err("the node closes");
+    assert_eq!(node.tries(), 1, "{error:?}");
+    assert!(error.in_doubt(), "{error:?}");
+}
+
 /// A commit whose mark was sent and not answered may have been applied: the
 /// error says so, and the transaction can no longer be aborted.
 #[aerospike_macro::test]
@@ -239,6 +254,29 @@ async fn a_commit_that_was_sent_and_not_answered_is_in_doubt() {
     assert!(txn.in_doubt(), "the transaction is not in doubt");
     node.then(Act::Code(0));
     client.abort(&txn).await.expect_err("a commit in doubt was aborted");
+}
+
+/// A commit whose mark the server refused was not applied: the error is not
+/// in doubt, and the transaction can be aborted.
+#[aerospike_macro::test]
+async fn a_commit_the_server_refused_once_is_not_in_doubt() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let txn = Arc::new(Txn::new());
+    let mut policy = budget(0, 0, 0, 0);
+    policy.base_policy.txn = Some(txn.clone());
+    node.next(&[Act::Deadline, Act::Code(0)]);
+    put(&client, &policy).await.0.expect("the write is answered");
+
+    let mut roll = TxnRollPolicy::default();
+    roll.batch_policy.base_policy.max_retries = 0;
+    node.next(&[Act::Code(DEVICE_OVERLOAD)]);
+    let error = client
+        .commit_with_policies(&TxnVerifyPolicy::default(), &roll, &txn)
+        .await
+        .expect_err("the server refuses the mark");
+    assert!(!error.in_doubt(), "{error:?}");
+    assert!(!txn.in_doubt(), "the transaction is in doubt");
 }
 
 /// A row of a batch that is answered with a result code on the second try

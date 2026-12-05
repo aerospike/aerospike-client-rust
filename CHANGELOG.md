@@ -337,6 +337,10 @@
     `KEY_NOT_FOUND`, `FILTERED_OUT` or a UDF failure was not in doubt, although the first request
     may have applied it. It is now, like rows answered with any other code, and a row in doubt
     is added to the writes of the batch's transaction.
+  * [CLIENT-6155] The first write of a transaction, when the request that registers its key was
+    sent and not answered, returned an error that was not in doubt. And a `commit` whose mark
+    the server refused with `DEVICE_OVERLOAD` or `KEY_BUSY`, with no retry left, was reported in
+    doubt and the transaction could no longer be aborted. Both follow the in-doubt rule now.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
