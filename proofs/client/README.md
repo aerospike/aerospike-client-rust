@@ -21,7 +21,7 @@ fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
 on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
+`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `commands/error_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
@@ -275,6 +275,49 @@ call's deadline once a request is written (`Connection::refresh`), so a reply re
 reads can pass the deadline by the time that was left when its try began, and a query stream is
 not cut at its total timeout between two reads.
 
+### Errors in doubt (`aerospike-core/src/commands/error_rules.rs`)
+
+A write that failed may have been applied all the same: the request left the client and no
+answer came back. `Error::in_doubt()` says so, a batch row carries the same flag, and a
+transaction keeps the key of such a write so that its commit or abort settles the record. The
+rule is the Java client's and it is two functions over plain values: the number of requests that
+were written to a connection in full, and what the server said to the last try (`Answer`: a
+result code, or nothing the client can rely on, the server's own `TIMEOUT` included). The two
+retry loops count and pass the answer. The tests named `error_steps::` are in
+`tests/src/error_steps.rs`, on the fake nodes of `retry_steps`: a node answers with a code, closes
+a connection it read a request on, never answers, answers late, or answers a batch with rows of
+either form. They need no server.
+
+| Property | Harness or test |
+| --- | --- |
+| A read is never in doubt, and neither is a command that was never sent; the same for a row | `a_read_and_a_command_that_was_never_sent_are_never_in_doubt`, tests `the_rule_is_the_java_clients`, `error_steps::a_read_and_a_write_that_was_never_sent_are_not_in_doubt` |
+| A write that was sent is in doubt unless it was sent once and that request was answered with a result code | `a_write_that_was_sent_is_in_doubt_unless_its_one_request_was_answered`, tests `error_steps::a_write_the_server_refused_once_is_not_in_doubt`, `error_steps::a_write_that_was_sent_and_not_answered_is_in_doubt`, `error_steps::a_write_sent_twice_is_in_doubt_whatever_the_last_answer` |
+| A call in doubt stays in doubt: no later try takes the doubt away, so the failure of an earlier try is never in doubt when the call's is not | `a_call_in_doubt_stays_in_doubt`, test `error_steps::the_failure_of_an_earlier_try_is_in_doubt_when_the_write_was_sent` |
+| A row the server answered with a result code is in doubt exactly when it writes and the batch was sent more than once, in both forms of row | `an_answered_row_is_in_doubt_only_after_a_second_request`, test `error_steps::a_row_of_a_batch_sent_twice_is_in_doubt_whatever_its_answer` |
+| A row that was sent and whose answer was not read is in doubt when it writes: the node closed, never answered, answered what cannot be read, or the batch ran out of time in the middle of the answer | tests `error_steps::the_rows_of_a_batch_that_was_not_answered_are_in_doubt_when_they_write`, `error_steps::the_rows_of_a_batch_whose_answer_was_not_read_to_its_end_are_in_doubt` |
+| A transaction is told of every write in doubt, of one record or of a row, and of no read | tests `error_steps::a_transaction_is_told_of_a_write_in_doubt` (put, delete, touch, operate, UDF), `error_steps::a_transaction_is_told_of_a_row_in_doubt` |
+| The writes of a transaction's monitor record follow the rule: a first write that was cut off is in doubt, a commit that was cut off is in doubt and cannot be aborted, a commit the server refused once is not in doubt | tests `error_steps::the_first_write_of_a_transaction_that_was_cut_off_is_in_doubt`, `error_steps::a_commit_that_was_sent_and_not_answered_is_in_doubt`, `error_steps::a_commit_the_server_refused_once_is_not_in_doubt` |
+| A command is tried again after `TIMEOUT`, `DEVICE_OVERLOAD`, `KEY_BUSY` and `PARTITION_UNAVAILABLE` and after no other result code; a connection is kept after every result code but an aborted scan or query | test `every_server_code_is_retried_and_keeps_its_connection_by_the_lists` (`commands/mod.rs`, all 256 codes) |
+| A connection that carried a result code is used again, and an answer that comes after the client stopped waiting is never read as the answer to a later command | tests `error_steps::a_connection_that_carried_a_result_code_is_used_again`, `error_steps::a_late_answer_is_not_read_by_the_next_command` |
+
+The proofs and the tests were checked against 42 mutants and none survived. Among them are the
+faults that were fixed, put back: the answer of the last try taken from the error that ends the call,
+an earlier failure filed unmarked (in both loops), a command that does not tell its transaction,
+a row of the one form left unmarked, the monitor commands not counted as writes, and the commit
+that takes every timeout for in doubt. The others break the rule, the answer an error stands
+for, the count of requests sent, or one of the two lists. Nine are of the properties that Kani
+states and each fails its harness. Two survived the first tests and have a case now: a batch
+answered with a row it does not have, and a batch that runs out of time while the caller's code
+holds a row. Two more were dropped as changes no caller can see: a guard on a hook that only
+writes reach, and the answer passed where a batch's retries end, which the marks on its causes
+already decide.
+
+Three things are as they were, on purpose. `PARTITION_UNAVAILABLE` is retried, which the Java
+client does not do. When the retries of a call are spent, the error is this client's own, with
+the server's answer as its cause; Java throws the server's answer. And a write that was answered
+with a result code and whose next try never left the client is in doubt, as in Java, although
+the one request sent was refused.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -408,6 +451,11 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   server, the vector expressions, and an expression deeper than the filters drawn.
 - That the server takes a request the reader here takes. The reader is the wire format as the
   client and the protocol documents state it; the integration suite is what runs the requests.
+- The five early returns of the single-record loop (a request that cannot be built, a namespace
+  that is not in the partition map) after an earlier try was sent. They set the in-doubt flag like
+  every other return now, and no test reaches them in that state.
+- What the server does with a write in doubt. The fake nodes say what the client claims; whether a
+  record is then rolled forward or back is the server's part and the transaction tests'.
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
 - The mutex and the clock. Under Kani they are replaced by `net/sync.rs`: a single-thread cell and
   an arbitrary clock value. Locking is checked by loom, not Kani.

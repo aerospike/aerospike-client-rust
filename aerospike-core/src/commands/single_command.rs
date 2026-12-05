@@ -170,6 +170,25 @@ impl<'a> SingleCommand<'a> {
                 .with_retry_context(iterations, last_node_addr.as_deref(), sub_errors)
         };
 
+        // Ends the call with an error that no retry answers (a request that
+        // cannot be built, a namespace that is not in the map). An earlier
+        // try may have been sent all the same, so the error goes through
+        // `finalize` like every other.
+        macro_rules! give_up {
+            ($err:expr) => {{
+                let err: Error = $err;
+                let last = err.answer();
+                return Err(finalize(
+                    err,
+                    budget.tries_u32(),
+                    commands_sent,
+                    last,
+                    last_node_addr,
+                    sub_errors,
+                ));
+            }};
+        }
+
         // Execute command until successful, timed out or maximum iterations have been reached.
         //
         // The budget counts the tries *made so far*: a try is counted only
@@ -278,7 +297,7 @@ impl<'a> SingleCommand<'a> {
                         crate::ErrorKind::InvalidArgument | crate::ErrorKind::InvalidNamespace
                     ) =>
                 {
-                    return Err(e);
+                    give_up!(e);
                 }
                 Err(e) => {
                     debug!("Error selecting node from the partition table: {e}");
@@ -348,30 +367,31 @@ impl<'a> SingleCommand<'a> {
 
             conn.buffer
                 .set_compress(policy.use_compression(), policy.compression_threshold());
-            cmd.prepare_buffer(&mut conn).await.map_err(|e| {
+            if let Err(e) = cmd.prepare_buffer(&mut conn).await {
                 // Preserve client-side argument errors.
                 if matches!(e.kind(), crate::ErrorKind::InvalidArgument) {
-                    e
-                } else {
-                    e.chain_error("Failed to prepare send buffer")
+                    give_up!(e);
                 }
-            })?;
+                give_up!(e.chain_error("Failed to prepare send buffer"));
+            }
 
             // Reject VECTOR payloads before sending.
-            commands::check_vector_support(
+            if let Err(e) = commands::check_vector_support(
                 conn.buffer.contains_vector(),
                 cmd.cluster().is_none_or(Cluster::all_nodes_support_vector),
-            )?;
+            ) {
+                give_up!(e);
+            }
 
-            cmd.write_timeout(&mut conn)
-                .await
-                .map_err(|e| e.chain_error("Failed to set timeout for send buffer"))?;
+            if let Err(e) = cmd.write_timeout(&mut conn).await {
+                give_up!(e.chain_error("Failed to set timeout for send buffer"));
+            }
 
             // Compress the buffer after timeout is written but before sending.
             if policy.use_compression() {
-                conn.buffer
-                    .compress()
-                    .map_err(|e| e.chain_error("Failed to compress send buffer"))?;
+                if let Err(e) = conn.buffer.compress() {
+                    give_up!(e.chain_error("Failed to compress send buffer"));
+                }
             }
 
             // Send command.

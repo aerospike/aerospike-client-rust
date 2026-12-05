@@ -211,6 +211,20 @@ mod tests_retry_predicates {
         }
     }
 
+    /// Every result code a server can send, against the Java client's
+    /// lists: a command is tried again after `TIMEOUT`, `DEVICE_OVERLOAD`
+    /// and `KEY_BUSY` (and, in this client, `PARTITION_UNAVAILABLE`), and its
+    /// connection is kept unless a scan or a query was aborted on it.
+    #[test]
+    fn every_server_code_is_retried_and_keeps_its_connection_by_the_lists() {
+        for n in 0u8..=255 {
+            let err = server_err(ResultCode::from(n));
+            assert_eq!(should_retry(&err), matches!(n, 9 | 11 | 14 | 18), "retry of {n}");
+            assert_eq!(keep_connection(&err), !matches!(n, 15 | 210), "connection of {n}");
+            assert!(!is_network_error(&err), "{n} is an answer");
+        }
+    }
+
     #[test]
     fn should_retry_contract() {
         let cases: &[(Error, bool, &str)] = &[
