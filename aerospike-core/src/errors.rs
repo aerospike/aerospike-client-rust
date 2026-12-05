@@ -1002,7 +1002,6 @@ impl Error {
     /// Sets the `in_doubt` flag of an error that ended a try, by the rule of
     /// [`error_rules::in_doubt`]: `commands_sent` requests of the call were
     /// written, and this error is what the last try ended with.
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn set_in_doubt(self, is_write: bool, commands_sent: u32) -> Self {
         let answer = self.answer();

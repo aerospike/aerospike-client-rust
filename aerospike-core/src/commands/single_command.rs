@@ -256,7 +256,9 @@ impl<'a> SingleCommand<'a> {
                 if sub_errors.len() >= retry_rules::MOST_FAILURES {
                     sub_errors.remove(0);
                 }
-                sub_errors.push(prev);
+                // Filed with what was known when it failed: a write that
+                // was sent and not answered is in doubt from that try on.
+                sub_errors.push(prev.set_in_doubt(is_write, commands_sent));
             }
 
             // set command node, so when you return a record it has the node

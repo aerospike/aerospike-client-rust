@@ -127,6 +127,33 @@ async fn a_read_and_a_write_that_was_never_sent_are_not_in_doubt() {
     assert!(!error.in_doubt(), "never sent: {error:?}");
 }
 
+/// The failure of each earlier try says what was known when it happened: a
+/// write that was sent and cut off is in doubt from the first try on.
+#[aerospike_macro::test]
+async fn the_failure_of_an_earlier_try_is_in_doubt_when_the_write_was_sent() {
+    let node = Fake::start("A1", Act::Close).await;
+    let client = client(&[&node]).await;
+    let error = put(&client, &budget(2, 0, 0, 0)).await.0.expect_err("the node closes");
+    assert_eq!(node.tries(), 3);
+    assert_eq!(error.sub_errors().len(), 2, "{error:?}");
+    for earlier in error.sub_errors() {
+        assert!(earlier.in_doubt(), "{earlier:?}");
+    }
+
+    // The same for a batch, whose earlier failures are causes.
+    let mut ops = deletes();
+    let error = match client.batch(&batch_budget(2, 0, 0, 0), &mut ops).await {
+        Err(error) => error,
+        Ok(()) => ops[0].error().cloned().expect("the row failed"),
+    };
+    let (mut earlier, mut causes) = (error.cause(), 0);
+    while let Some(cause) = earlier {
+        assert!(cause.in_doubt(), "{cause:?}");
+        (earlier, causes) = (cause.cause(), causes + 1);
+    }
+    assert_eq!(causes, 3, "{error:?}");
+}
+
 /// A commit whose mark was sent and not answered may have been applied: the
 /// error says so, and the transaction can no longer be aborted.
 #[aerospike_macro::test]

@@ -327,6 +327,9 @@
     returned an error with `in_doubt()` true when no retry was left, although the server had
     refused it. A write sent once is now in doubt only when that request got no answer or the
     server's own timeout.
+  * [CLIENT-6152] The errors of the earlier tries of a call (`sub_errors()`, and the causes of a
+    batch error) were never in doubt. Each is now marked when its try ends: the failure of a
+    write that was sent and cut off is in doubt.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
