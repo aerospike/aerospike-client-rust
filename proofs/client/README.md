@@ -21,7 +21,7 @@ fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
 on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
+`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
@@ -230,6 +230,51 @@ A partition past the last cannot be asked for today: a key's partition is masked
 range is checked before it is routed. The lookup refuses it all the same, since the id plus a
 replica's row would land in the row of another replica.
 
+### Retry and timeout budget (`aerospike-core/src/commands/retry_rules.rs`)
+
+A call is tried, and tried again after a failure a retry can get past, until it succeeds, its
+retries are spent or its total timeout ends it. What a pass of the retry loop does is decided by
+`Budget` and the functions next to it, over plain values: the counts, the sleep, the time left.
+The single-record loop (`commands/single_command.rs`) and the batch loop
+(`commands/batch_operate_command.rs`) read the clock, do the work and ask. The tests named
+`retry_steps::` are in `tests/src/retry_steps.rs`: fake nodes on the loopback that answer each
+command from a script (a result code, a closed connection, no answer) and record when every
+command arrived and the timeout it carried. They need no server.
+
+| Property | Harness or test |
+| --- | --- |
+| A call makes one try and at most `max_retries` more, for every count up to the largest, which means no limit | `a_call_makes_at_most_one_try_more_than_its_retries`, tests `a_call_whose_tries_all_fail_makes_one_more_than_its_retries`, `the_largest_retry_count_is_no_limit_on_the_tries`, `retry_steps::a_command_is_tried_once_more_than_its_retries`, `retry_steps::a_batch_is_tried_once_more_than_its_retries`, `retry_steps::the_largest_retry_count_retries_until_the_deadline` |
+| The first try is always made; a command the loop does not retry (a query stream) gets no other; a try that succeeds ends the call | `the_first_try_is_always_made_and_a_command_that_is_not_retried_gets_no_other`, tests `a_command_that_is_not_retried_is_tried_once`, `a_try_that_succeeds_ends_the_call`, `retry_steps::a_try_that_succeeds_ends_the_call` |
+| A wait for a connection spends no try and is no retry: the try starts again, without a sleep and without moving to another replica; after 5000 waits the try stands | `a_wait_for_a_connection_spends_no_try_and_the_try_starts_again`, tests `a_wait_for_a_connection_spends_no_retry`, `a_call_stops_waiting_for_a_connection_after_the_most_waits`, `retry_steps::a_wait_for_a_connection_spends_no_retry` |
+| A try that failed is followed by a retry with the policy's sleep, whatever came before the try | `a_try_that_failed_is_followed_by_a_retry`, tests `a_retry_after_a_wait_for_a_connection_is_prepared_and_sleeps`, `retry_steps::the_first_retry_after_a_wait_for_a_connection_sleeps`, `retry_steps::the_first_retry_after_a_wait_for_a_connection_moves_to_the_next_replica` |
+| No sleep is started that would end after the deadline, and no try starts after it | `no_sleep_ends_after_the_deadline_and_no_try_starts_after_it`, tests `a_call_makes_no_try_and_starts_no_sleep_past_its_deadline`, `the_time_left_is_measured_to_the_deadline`, `retry_steps::no_sleep_is_started_that_would_end_after_the_deadline` |
+| A call with no deadline ends: every pass that does not stop leaves less of its budget, whether its try ran or waited for a connection | `every_pass_of_a_call_with_no_deadline_leaves_less_of_its_budget`, test `retry_steps::a_call_with_no_deadline_ends_with_its_retries` |
+| The next sleep is the last one times the multiplier, never shorter than the last and never grown past 60 s; a multiplier that is not a finite number above 1 leaves it as it is | `the_next_sleep_is_never_shorter_and_never_past_the_cap`, tests `the_sleeps_grow_by_the_multiplier_up_to_the_cap`, `a_sleep_never_gets_shorter`, `retry_steps::the_sleep_between_tries_grows_by_the_multiplier` |
+| A command runs with the smaller of the socket and total timeouts that are set, and tells the server that timeout when the call has a total timeout and none when it has not | `the_server_is_told_the_timeout_the_command_runs_with`, tests `a_command_runs_with_the_smaller_timeout_and_tells_the_server`, `retry_steps::every_try_carries_the_timeout_of_the_policy` |
+| A try runs with the socket timeout or the time the call has left, whichever is less, in whole milliseconds rounded up and never 0 | `a_try_runs_with_the_socket_timeout_or_the_time_left`, tests `a_try_runs_with_the_socket_timeout_or_the_time_left`, `retry_steps::a_read_of_a_late_try_ends_at_the_deadline` |
+| One read or write waits no longer than the socket timeout (30 s when there is none) or the time to the deadline the connection holds | `a_read_waits_no_longer_than_the_socket_timeout_or_the_time_left`, tests `a_read_waits_for_the_socket_timeout_or_the_time_left`, `an_io_waits_for_the_socket_timeout_or_the_time_to_the_deadline` (`net/connection.rs`) |
+| A call returns by its total timeout whatever the node does, and says how many tries it made and what they failed with | tests `retry_steps::a_call_returns_by_its_total_timeout`, `retry_steps::a_call_that_runs_out_of_time_says_what_its_tries_failed_with` |
+| A call keeps the failures of its last 32 tries, not of every try | tests `a_chain_keeps_its_first_causes_and_drops_the_rest` (`errors.rs`), `retry_steps::a_call_with_many_tries_keeps_the_failures_of_the_last_ones` |
+| Tries that fail at once, with no sleep between them, leave the thread to other tasks | test `retry_steps::tries_that_fail_at_once_leave_the_thread_to_other_tasks` (a runtime of one thread) |
+| A node is refused only over an error limit that is set; a refusal is not one more error; the node is asked again after the window; its own ceiling stays between 1 and the limit | `a_node_is_refused_only_over_a_limit_that_is_set_and_its_ceiling_stays_within_it`, tests `a_node_is_refused_over_its_limit_and_its_ceiling_follows_its_windows`, `retry_steps::a_node_over_its_error_limit_is_sent_nothing_until_the_window_ends` |
+
+The proofs and the tests were checked against 71 mutants and none survived. Eleven are the
+faults that were fixed, put back: the try count computed as `max_retries + 1`, the mark of a
+wait for a connection read one try late, a batch sleep with no look at the deadline, a batch
+timeout with no cause and one with no try count, a try's socket timeout not cut to the time
+left, the failures of every try kept and a retry that does not yield (each in both loops), and a
+sleep cut to the cap. The others break a rule of this file, the cut of a cause chain, or what a
+loop does with an answer. Thirty-five are of the properties that Kani states and each fails its
+harness. Four survived the first tests and have a case each now: a try count past `u32::MAX`,
+a batch that waits for a connection, a stop for the deadline told from a stop for the retries,
+and the deadline on a connection.
+
+Two things are as they were, on purpose. A retry carries the same timeout to the server as the
+first try, although the call has less time left: Java does the same. And a connection drops the
+call's deadline once a request is written (`Connection::refresh`), so a reply read in several
+reads can pass the deadline by the time that was left when its try began, and a query stream is
+not cut at its total timeout between two reads.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -331,6 +376,15 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   still given. The command then fails on it and the retry moves on.
 - The rack-aware choice for more than three replicas and two racks. It is proved on every map of
   that size; the code does not depend on the counts.
+- The retry loops themselves. The rules are proved for every input; that the two loops ask them
+  the right questions is tested on fake nodes, for the budgets named above. The rounds of a query
+  or a scan (`PartitionTracker`) spend their retries by their own count and are not covered here.
+  That a query stream gets one try in the single-record loop is proved as a rule and has no
+  fake-node test: the integration suite runs it against a server.
+- Timings beyond a margin. The fake-node tests allow 250 ms for a loaded machine, so they show
+  that a call ends by its deadline and a sleep is taken, not how exactly.
+- A call with the largest retry count and no total timeout. It is tried until it succeeds, which
+  is what its policy asks for.
 - The tend for every cluster. The rules are proved for every input. The whole tend is tested on
   the sequences named above and on every sequence of two events (three, on purpose) from a whole
   cluster of three fake nodes. Longer sequences, more nodes, a `seed_only_cluster` and anything

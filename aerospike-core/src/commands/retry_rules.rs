@@ -13,11 +13,13 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! The retry budget of a command, as functions of plain values: how many
-//! tries a call makes, when it sleeps and for how long, and when it stops.
-//! The retry loop reads the clock and does the work; what it does next is
-//! decided here, where it can be read in one place and checked for every
-//! input. See `proofs/client/README.md` at the workspace root.
+//! The retry and timeout budget of a command, as functions of plain values:
+//! how many tries a call makes, when it sleeps and for how long, when it
+//! stops, how long one read waits, what timeout the server is told, and when
+//! a node is refused for its errors. The single-record loop and the batch
+//! loop read the clock and do the work; what they do next is decided here,
+//! where it can be read in one place and checked for every input. See
+//! `proofs/client/README.md` at the workspace root.
 
 use aerospike_rt::time::{Duration, Instant};
 
@@ -30,6 +32,10 @@ const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 /// is tried until its deadline can fail thousands of times, and an error
 /// that held every failure would grow with them.
 pub const MOST_FAILURES: usize = 32;
+
+/// How long a read waits, in milliseconds, when the policy sets no socket
+/// timeout.
+pub const DEFAULT_SOCKET_TIMEOUT: u32 = 30_000;
 
 /// The time a call has left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +210,33 @@ fn grown(current: Duration, product: Option<Duration>) -> Duration {
         .max(current)
 }
 
+/// The socket timeout a command runs with, in milliseconds, 0 for none:
+/// the smaller of the policy's socket and total timeouts, of those that are
+/// set.
+pub const fn socket_timeout(socket: u32, total: u32) -> u32 {
+    match (socket, total) {
+        (0, set) | (set, 0) => set,
+        (socket, total) => {
+            if socket < total {
+                socket
+            } else {
+                total
+            }
+        }
+    }
+}
+
+/// The timeout a command carries to the server, in milliseconds, 0 for the
+/// server's own: the socket timeout the command runs with when the call has
+/// a total timeout, and none when it has not.
+pub const fn server_timeout(socket: u32, total: u32) -> u32 {
+    if total > 0 {
+        socket_timeout(socket, total)
+    } else {
+        0
+    }
+}
+
 /// The socket timeout of one try, in milliseconds, 0 for none: the socket
 /// timeout the command runs with, or the time the call has left when that
 /// is less (as Java's `SyncCommand` shortens it before a retry). A
@@ -226,6 +259,51 @@ pub fn try_timeout(socket_timeout: u32, left: Left) -> u32 {
         left
     } else {
         socket_timeout
+    }
+}
+
+/// The socket timeout of a read, in milliseconds: the one the command runs
+/// with, or [`DEFAULT_SOCKET_TIMEOUT`] when it has none.
+pub const fn read_timeout(socket_timeout: u32) -> u32 {
+    if socket_timeout > 0 {
+        socket_timeout
+    } else {
+        DEFAULT_SOCKET_TIMEOUT
+    }
+}
+
+/// How long one read or write on a connection waits: the socket timeout
+/// of the read or the time the call has left, whichever is less. No time
+/// once the deadline has passed: the read then fails at once.
+pub fn io_wait(socket: Duration, left: Left) -> Duration {
+    match left {
+        Left::Unbounded => socket,
+        Left::For(left) => left.min(socket),
+        Left::Nothing => Duration::ZERO,
+    }
+}
+
+/// Whether a node with `errors` in the current window is sent a command.
+/// A limit of 0 is no limit.
+pub const fn breaker_admits(max_error_rate: usize, errors: usize) -> bool {
+    max_error_rate == 0 || errors <= max_error_rate
+}
+
+/// A node's own error ceiling for the next window: twice the last one after
+/// a window within it, up to the cluster's limit, and half of it after a
+/// window over it, down to 1.
+pub const fn next_ceiling(max_error_rate: usize, ceiling: usize, errors: usize) -> usize {
+    if errors <= ceiling {
+        let doubled = ceiling.saturating_mul(2);
+        if doubled < max_error_rate {
+            doubled
+        } else {
+            max_error_rate
+        }
+    } else if ceiling >= 2 {
+        ceiling / 2
+    } else {
+        1
     }
 }
 
@@ -266,6 +344,14 @@ mod proofs {
         }
     }
 
+    /// What is left of the budget, as a number that every pass makes
+    /// smaller: the tries not yet made, and two for each wait not yet made
+    /// (a wait gives one try back).
+    fn measure(budget: &Budget) -> u128 {
+        (budget.max_retries as u128 + 1 - budget.tries as u128)
+            + 2 * (POOL_EMPTY_MAX_WAITS - budget.waits) as u128
+    }
+
     #[kani::proof]
     fn a_call_makes_at_most_one_try_more_than_its_retries() {
         let mut budget = any_budget();
@@ -280,6 +366,45 @@ mod proofs {
             assert!(budget.tries as u128 <= budget.max_retries as u128 + 1);
         } else {
             assert_eq!(budget.tries, before);
+        }
+    }
+
+    #[kani::proof]
+    fn the_first_try_is_always_made_and_a_command_that_is_not_retried_gets_no_other() {
+        let mut budget = any_budget();
+        let (tries, retried) = (budget.tries, kani::any());
+        let next = budget.next(retried, any_left());
+        if tries == 0 {
+            assert_eq!(next, Next::Try);
+        } else if !retried {
+            assert_eq!(next, Next::Stop(Stop::NotRetried));
+        } else if tries > budget.max_retries {
+            assert_eq!(next, Next::Stop(Stop::Retries));
+        } else {
+            assert_ne!(next, Next::Stop(Stop::NotRetried));
+            assert_ne!(next, Next::Stop(Stop::Retries));
+        }
+    }
+
+    /// A pass that waited for a connection has spent no try, and the pass
+    /// after it starts that try again: it is no retry and does not sleep.
+    #[kani::proof]
+    fn a_wait_for_a_connection_spends_no_try_and_the_try_starts_again() {
+        let mut budget = any_budget();
+        let (tries, waits, retried) = (budget.tries, budget.waits, kani::any());
+        kani::assume(tries < usize::MAX);
+        if matches!(budget.next(retried, any_left()), Next::Stop(_)) || !budget.begin(any_left()) {
+            return;
+        }
+        let sleep = budget.sleep;
+        if budget.wait_for_connection() {
+            assert!(waits < POOL_EMPTY_MAX_WAITS);
+            assert_eq!((budget.tries, budget.waits), (tries, waits + 1));
+            assert_eq!(budget.next(retried, any_left()), Next::Try);
+            assert_eq!(budget.sleep, sleep);
+        } else {
+            assert_eq!(waits, POOL_EMPTY_MAX_WAITS);
+            assert_eq!((budget.tries, budget.waits), (tries + 1, waits));
         }
     }
 
@@ -304,6 +429,51 @@ mod proofs {
     }
 
     #[kani::proof]
+    fn no_sleep_ends_after_the_deadline_and_no_try_starts_after_it() {
+        let mut budget = any_budget();
+        let left = any_left();
+        let asked = budget.sleep;
+        if let Next::Retry { sleep: Some(sleep) } = budget.next(kani::any(), left) {
+            assert_eq!(Some(sleep), asked);
+            match left {
+                Left::Unbounded => (),
+                Left::For(left) => assert!(sleep <= left),
+                Left::Nothing => unreachable!("a sleep was started after the deadline"),
+            }
+        }
+
+        let mut budget = any_budget();
+        let (tries, left) = (budget.tries, any_left());
+        if budget.begin(left) {
+            assert_ne!(left, Left::Nothing);
+        } else {
+            assert_eq!(left, Left::Nothing);
+            assert_eq!(budget.tries, tries);
+        }
+    }
+
+    /// A call with no deadline ends: every pass that does not stop leaves
+    /// less of the budget, whether its try ran or waited for a connection.
+    #[kani::proof]
+    fn every_pass_of_a_call_with_no_deadline_leaves_less_of_its_budget() {
+        let mut budget = any_budget();
+        // A count of tries that is at the end of its type counts no more:
+        // no call makes that many.
+        kani::assume(budget.tries < usize::MAX);
+        kani::assume(budget.tries as u128 <= budget.max_retries as u128 + 1);
+        let before = measure(&budget);
+        if matches!(budget.next(true, Left::Unbounded), Next::Stop(_)) {
+            return;
+        }
+        assert!(budget.begin(Left::Unbounded));
+        if kani::any() {
+            budget.wait_for_connection();
+        }
+        assert!(budget.tries as u128 <= budget.max_retries as u128 + 1);
+        assert!(measure(&budget) < before);
+    }
+
+    #[kani::proof]
     fn the_next_sleep_is_never_shorter_and_never_past_the_cap() {
         let current = any_duration();
         let product = if kani::any() { Some(any_duration()) } else { None };
@@ -314,6 +484,44 @@ mod proofs {
             Some(product) if product >= current && product <= MAX_RETRY_INTERVAL => assert_eq!(next, product),
             Some(_) => (),
             None => assert_eq!(next, current.max(MAX_RETRY_INTERVAL)),
+        }
+    }
+
+    #[kani::proof]
+    fn the_server_is_told_the_timeout_the_command_runs_with() {
+        let (socket, total): (u32, u32) = (kani::any(), kani::any());
+        let runs_with = socket_timeout(socket, total);
+        assert!(socket == 0 || runs_with <= socket);
+        assert!(total == 0 || runs_with <= total);
+        assert!(runs_with == socket || runs_with == total);
+        assert_eq!(runs_with == 0, socket == 0 && total == 0);
+
+        let told = server_timeout(socket, total);
+        assert_eq!(told == 0, total == 0);
+        if total > 0 {
+            assert_eq!(told, runs_with);
+            assert!(told <= total);
+        }
+    }
+
+    #[kani::proof]
+    fn a_read_waits_no_longer_than_the_socket_timeout_or_the_time_left() {
+        let millis: u32 = kani::any();
+        assert!(read_timeout(millis) > 0);
+        assert!(read_timeout(millis) == millis || (millis == 0 && read_timeout(millis) == DEFAULT_SOCKET_TIMEOUT));
+
+        let socket = any_duration();
+        let left = match kani::any::<u8>() % 3 {
+            0 => Left::Unbounded,
+            1 => Left::For(any_duration()),
+            _ => Left::Nothing,
+        };
+        let wait = io_wait(socket, left);
+        assert!(wait <= socket);
+        match left {
+            Left::Unbounded => assert_eq!(wait, socket),
+            Left::For(left) => assert!(wait <= left && (wait == left || wait == socket)),
+            Left::Nothing => assert_eq!(wait, Duration::ZERO),
         }
     }
 
@@ -335,6 +543,22 @@ mod proofs {
         assert!(u64::from(timeout) <= up.max(1));
         if socket == 0 || u64::from(socket) > up.max(1) {
             assert_eq!(u64::from(timeout), up.max(1));
+        }
+    }
+
+    #[kani::proof]
+    fn a_node_is_refused_only_over_a_limit_that_is_set_and_its_ceiling_stays_within_it() {
+        let (max, errors, ceiling): (usize, usize, usize) = (kani::any(), kani::any(), kani::any());
+        assert_eq!(breaker_admits(max, errors), max == 0 || errors <= max);
+        assert!(breaker_admits(max, 0));
+
+        kani::assume(max > 0 && ceiling >= 1 && ceiling <= max);
+        let next = next_ceiling(max, ceiling, errors);
+        assert!(next >= 1 && next <= max);
+        if errors <= ceiling {
+            assert!(next >= ceiling);
+        } else {
+            assert!(next <= ceiling);
         }
     }
 }
@@ -600,6 +824,23 @@ mod tests {
     }
 
     #[test]
+    fn a_command_runs_with_the_smaller_timeout_and_tells_the_server() {
+        for (socket, total, runs_with, told) in [
+            (0, 0, 0, 0),
+            (100, 0, 100, 0),
+            (0, 700, 700, 700),
+            (200, 700, 200, 200),
+            (900, 700, 700, 700),
+            (700, 700, 700, 700),
+            (u32::MAX, 1, 1, 1),
+            (1, u32::MAX, 1, 1),
+        ] {
+            assert_eq!(socket_timeout(socket, total), runs_with, "socket {socket}, total {total}");
+            assert_eq!(server_timeout(socket, total), told, "socket {socket}, total {total}");
+        }
+    }
+
+    #[test]
     fn a_try_runs_with_the_socket_timeout_or_the_time_left() {
         assert_eq!(try_timeout(350, Left::Unbounded), 350);
         assert_eq!(try_timeout(0, Left::Unbounded), 0);
@@ -615,5 +856,35 @@ mod tests {
         assert_eq!(try_timeout(0, Left::Nothing), 1);
         assert_eq!(try_timeout(0, Left::For(Duration::MAX)), u32::MAX);
         assert_eq!(try_timeout(9, Left::For(Duration::MAX)), 9);
+    }
+
+    #[test]
+    fn a_read_waits_for_the_socket_timeout_or_the_time_left() {
+        assert_eq!((read_timeout(100), read_timeout(0), read_timeout(u32::MAX)), (100, 30_000, u32::MAX));
+        assert_eq!(io_wait(ms(100), Left::Unbounded), ms(100));
+        assert_eq!(io_wait(ms(100), Left::For(ms(40))), ms(40));
+        assert_eq!(io_wait(ms(100), Left::For(ms(400))), ms(100));
+        assert_eq!(io_wait(ms(100), Left::For(ms(100))), ms(100));
+        assert_eq!(io_wait(ms(100), Left::For(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(io_wait(ms(100), Left::Nothing), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_node_is_refused_over_its_limit_and_its_ceiling_follows_its_windows() {
+        assert!(breaker_admits(0, usize::MAX));
+        assert!(breaker_admits(2, 0) && breaker_admits(2, 2));
+        assert!(!breaker_admits(2, 3) && !breaker_admits(1, usize::MAX));
+
+        // A window over the ceiling halves it, down to 1.
+        assert_eq!(next_ceiling(100, 100, 101), 50);
+        assert_eq!(next_ceiling(100, 3, 4), 1);
+        assert_eq!(next_ceiling(100, 2, 3), 1);
+        assert_eq!(next_ceiling(100, 1, 2), 1);
+        // A window within it doubles it, up to the limit.
+        assert_eq!(next_ceiling(100, 1, 1), 2);
+        assert_eq!(next_ceiling(100, 30, 0), 60);
+        assert_eq!(next_ceiling(100, 60, 60), 100);
+        assert_eq!(next_ceiling(100, 100, 0), 100);
+        assert_eq!(next_ceiling(usize::MAX, usize::MAX - 1, 0), usize::MAX);
     }
 }

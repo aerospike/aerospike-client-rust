@@ -39,7 +39,6 @@
 //! supported way to build a policy.
 #![allow(clippy::missing_errors_doc)]
 
-use std::cmp::min;
 
 mod admin_policy;
 mod batch_policy;
@@ -95,6 +94,7 @@ pub use self::{
     write_policy::WritePolicyConfig,
 };
 
+use crate::commands::retry_rules;
 use crate::expressions::Expression;
 use crate::txn::Txn;
 use aerospike_rt::time::{Duration, Instant};
@@ -464,19 +464,11 @@ impl Policy for BasePolicy {
     }
 
     fn server_timeout(&self) -> u32 {
-        if self.total_timeout > 0 {
-            self.socket_timeout()
-        } else {
-            0
-        }
+        retry_rules::server_timeout(self.socket_timeout, self.total_timeout)
     }
 
     fn socket_timeout(&self) -> u32 {
-        match (self.socket_timeout, self.total_timeout) {
-            (0, 0) => 0,
-            (d, 0) | (0, d) => d,
-            (d1, d2) => min(d1, d2),
-        }
+        retry_rules::socket_timeout(self.socket_timeout, self.total_timeout)
     }
 
     fn total_timeout(&self) -> u32 {
@@ -513,3 +505,4 @@ impl Policy for BasePolicy {
         self.compression_threshold
     }
 }
+

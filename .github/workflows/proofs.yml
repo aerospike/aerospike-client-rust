@@ -17,6 +17,7 @@ on:
       - 'aerospike-core/src/net/**'
       - 'aerospike-core/src/cluster/**'
       - 'aerospike-core/src/commands/buffer.rs'
+      - 'aerospike-core/src/commands/retry_rules.rs'
       - 'aerospike-core/src/msgpack/**'
       - 'aerospike-core/src/key.rs'
       - 'aerospike-core/Cargo.toml'

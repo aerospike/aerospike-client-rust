@@ -34,7 +34,7 @@ use crate::cluster::peers_parser::PeersParser;
 use crate::cluster::Cluster;
 use crate::discovery::{Endpoint, SourceList};
 use crate::cluster::CLIENT_VERSION;
-use crate::commands::Message;
+use crate::commands::{retry_rules, Message};
 use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, PoolGauges};
 use crate::net::{
@@ -1147,8 +1147,10 @@ impl Node {
     /// the cluster-level threshold.
     #[doc(hidden)] // test support, not a stable API
     pub fn error_rate_within_limit(&self) -> bool {
-        let cluster_max = self.client_policy.max_error_rate;
-        cluster_max == 0 || self.error_rate_count.load(Ordering::Relaxed) <= cluster_max
+        retry_rules::breaker_admits(
+            self.client_policy.max_error_rate,
+            self.error_rate_count.load(Ordering::Relaxed),
+        )
     }
 
     /// Returns `Err(MaxErrorRate(addr))` when the breaker has tripped.
@@ -1176,13 +1178,7 @@ impl Node {
         }
         let count = self.error_rate_count.swap(0, Ordering::Relaxed);
         let prev_ceiling = self.node_max_error_rate.load(Ordering::Relaxed);
-        let next_ceiling = if count <= prev_ceiling {
-            prev_ceiling.saturating_mul(2).min(cluster_max)
-        } else if prev_ceiling >= 2 {
-            prev_ceiling / 2
-        } else {
-            1
-        };
+        let next_ceiling = retry_rules::next_ceiling(cluster_max, prev_ceiling, count);
         self.node_max_error_rate
             .store(next_ceiling, Ordering::Relaxed);
     }

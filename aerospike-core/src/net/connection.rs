@@ -24,6 +24,7 @@ use std::pin::Pin;
 #[cfg(not(test))]
 use crate::commands::admin_command::AdminCommand;
 use crate::commands::buffer::{self, Buffer, MAX_BUFFER_SIZE};
+use crate::commands::retry_rules::{self, Left};
 use crate::errors::{Error, Result};
 use crate::net::Host;
 #[cfg(not(test))]
@@ -739,37 +740,16 @@ impl Connection {
     /// Sets the timeout for the connection.
     pub const fn set_socket_timeout(&mut self, deadline: Option<Instant>, socket_timeout: u32) {
         self.deadline = deadline;
-        if socket_timeout > 0 {
-            self.socket_timeout = socket_timeout;
-        } else {
-            self.socket_timeout = 30_000; // 30 secs
-        }
+        // No socket timeout is `retry_rules::DEFAULT_SOCKET_TIMEOUT` for a read.
+        self.socket_timeout = socket_timeout;
     }
 
     /// Per-IO deadline. Returns `Duration::ZERO` when the command deadline has
     /// already elapsed; the per-IO `Sleep::reset` then fires immediately and the
     /// IO returns `Err(Timeout)` (avoids `Instant::sub` panic in that case).
     pub fn deadline(&self) -> Duration {
-        let now = Instant::now();
-        let socket_deadline = now + self.socket_timeout();
-
-        let deadline = self
-            .deadline
-            .map_or(socket_deadline, |deadline| min(deadline, socket_deadline));
-
-        deadline
-            .checked_duration_since(now)
-            .unwrap_or(Duration::ZERO)
-    }
-
-    /// Reads the socket timeout for the connection.
-    /// If the timeout is zero, it will return the default (30 000 ms)
-    pub fn socket_timeout(&self) -> Duration {
-        if self.socket_timeout > 0 {
-            Duration::from_millis(u64::from(self.socket_timeout))
-        } else {
-            Duration::from_secs(30) // 30 secs
-        }
+        let socket = Duration::from_millis(u64::from(retry_rules::read_timeout(self.socket_timeout)));
+        retry_rules::io_wait(socket, Left::now(self.deadline))
     }
 
     // This function validates the message header.
@@ -1892,6 +1872,34 @@ mod idle_status_tests {
             .unwrap();
         c.idle_deadline = deadline.map(|d| Instant::now() + d);
         c
+    }
+
+    /// One read or write waits for the socket timeout the command set, or
+    /// for the time to the command's deadline when that is less.
+    #[aerospike_macro::test]
+    async fn an_io_waits_for_the_socket_timeout_or_the_time_to_the_deadline() {
+        let mut c = conn_with_deadline(None).await;
+        c.set_socket_timeout(None, 5_000);
+        assert_eq!(c.deadline(), Duration::from_secs(5));
+        c.set_socket_timeout(None, 0);
+        assert_eq!(c.deadline(), Duration::from_secs(30));
+
+        c.set_socket_timeout(Some(Instant::now() + Duration::from_secs(2)), 5_000);
+        let wait = c.deadline();
+        assert!(wait <= Duration::from_secs(2) && wait > Duration::from_secs(1), "{wait:?}");
+        c.set_socket_timeout(Some(Instant::now() + Duration::from_secs(60)), 5_000);
+        assert_eq!(c.deadline(), Duration::from_secs(5));
+
+        let now = Instant::now();
+        c.set_socket_timeout(Some(now), 5_000);
+        while Instant::now() == now {
+            std::hint::spin_loop();
+        }
+        assert_eq!(c.deadline(), Duration::ZERO);
+
+        // A connection that goes back to work forgets the last deadline.
+        c.refresh();
+        assert_eq!(c.deadline(), Duration::from_secs(5));
     }
 
     #[aerospike_macro::test]
