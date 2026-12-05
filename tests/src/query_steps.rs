@@ -190,3 +190,31 @@ async fn a_callback_query_a_node_refused_ends_with_the_error() {
     assert!(ended.is_err(), "a query that a node refused ended well");
     assert!(!handle.partition_filter().expect("the query is over").done());
 }
+
+/// The task that reads a node's answer dies: here the callback panics in it.
+/// The query ends with an error and asks no node again, the callback is not
+/// given the record a second time, and the cursor does not say done: the
+/// records that task had not read are still to read.
+#[aerospike_macro::test]
+async fn a_query_whose_node_task_died_ends_and_is_not_done() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 3);
+    let client = client(&[&node]).await;
+    let records = Arc::new(AtomicUsize::new(0));
+    let seen = records.clone();
+    let mut handle = client
+        .query_foreach(&rounds(2), PartitionFilter::by_range(0, 16), scan(), move |row| {
+            if row.is_ok() && seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("the callback of the test panics on its first record");
+            }
+            async { true }
+        })
+        .await
+        .expect("the query starts");
+    let ended = handle.wait().await;
+    assert!(ended.is_err(), "a query that read one record of five ended well");
+    assert_eq!(records.load(Ordering::SeqCst), 1, "the callback that panicked was given records again");
+    assert_eq!(node.queries().len(), 1, "the node was asked again");
+    let cursor = handle.partition_filter().expect("the query is over");
+    assert!(!cursor.done(), "one record of five was read and the cursor says done");
+}

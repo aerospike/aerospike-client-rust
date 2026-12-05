@@ -297,10 +297,6 @@ pub struct PartitionTracker {
     /// The node failures that sent the query into another round, oldest
     /// first: what the error says when the rounds run out.
     errors: Vec<Error>,
-    /// The next round assigns every partition, as the first does: a node
-    /// task died without handing its partitions back, so there is no telling
-    /// which of them to mark.
-    rerun_all: bool,
     /// No partition has a status yet: the slots were created for this run
     /// with no seed digest, and no round has been assigned.
     untouched: bool,
@@ -402,7 +398,6 @@ impl PartitionTracker {
             iteration: 1,
             deadline: policy.deadline(),
             errors: Vec::new(),
-            rerun_all: false,
             untouched,
         })
     }
@@ -518,7 +513,7 @@ impl PartitionTracker {
         // rest were answered and are left alone. (Every round used to take
         // every partition, so one failed node, or one partition unavailable
         // during a migration, ran the whole query again on every node.)
-        let first = self.iteration == 1 || std::mem::take(&mut self.rerun_all);
+        let first = self.iteration == 1;
         let retry =
             self.shared.partition_filter.retry.load(Ordering::Relaxed) && self.iteration == 1;
 
@@ -813,15 +808,6 @@ impl PartitionTracker {
         }
     }
 
-    /// The next round assigns every partition: a node task ended without
-    /// handing its partitions back, so they cannot be marked one by one.
-    /// Only tokio reports a dead task to the executor; async-std carries the
-    /// panic through, so nothing calls this there.
-    #[cfg_attr(not(feature = "rt-tokio"), allow(dead_code))]
-    pub(crate) const fn rerun_all_partitions(&mut self) {
-        self.rerun_all = true;
-    }
-
     fn mark_retry(node_partitions: &NodePartitions) {
         // Mark retry for same replica. An empty slot already reads as retry.
         for &index in node_partitions
@@ -1102,17 +1088,6 @@ mod tests {
         // That round completes, and the query with it.
         tracker.restore_node_partitions(list);
         assert!(matches!(tracker.is_complete(&policy, false, false), Ok(true)));
-
-        // A node task that died took its partitions with it: with no way to
-        // mark them, the next round plans everything, as the first does.
-        let mut tracker =
-            PartitionTracker::new(&policy, PartitionFilter::by_range(0, 16), &[]).unwrap();
-        let list = plan(&mut tracker);
-        tracker.restore_node_partitions(list);
-        tracker.rerun_all_partitions();
-        assert!(matches!(tracker.is_complete(&policy, true, false), Ok(false)));
-        let list = plan(&mut tracker);
-        assert_eq!(list.iter().map(|np| ids(np).len()).sum::<usize>(), 16);
     }
 
     /// A partition the server could not serve moves on the same way.

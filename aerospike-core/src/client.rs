@@ -2487,11 +2487,16 @@ impl Client {
                         let outcome = match outcome {
                             Ok(outcome) => outcome,
                             Err(e) => {
-                                // The task died holding its partition set;
-                                // there is nothing to hand back, and so no
-                                // telling which partitions to ask for again.
-                                tracker.rerun_all_partitions();
-                                err_sink.err(Error::client_error(e.to_string())).await;
+                                // The task died: a panic, in the callback
+                                // of the caller or in the client. Another
+                                // round would run the same code on the same
+                                // records, so the query ends here, as it
+                                // does in the Java client when a callback
+                                // throws. Its cursor is not done: what that
+                                // task had not read is still to read.
+                                failed = true;
+                                tracker.partition_error();
+                                err_sink.fatal(Error::client_error(e.to_string())).await;
                                 continue;
                             }
                         };

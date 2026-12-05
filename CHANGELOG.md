@@ -374,6 +374,12 @@
   * [CLIENT-6166] `QueryHandle::wait` returned `Ok` for a query with a callback
     (`query_foreach`) that a node had refused. The error went to the callback only. `wait` now
     returns it.
+  * [CLIENT-6167] A query whose task for one node died, which a callback that panics does to
+    it, went on: it reported the panic as one error among the records, ran another round, gave
+    the callback the record it had panicked on a second time, and could end well with a cursor
+    that said done. Such a query now ends with that error, as in the Java client when a callback
+    throws: `QueryHandle::wait` returns it, a record stream ends with it, and the cursor is not
+    done.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
