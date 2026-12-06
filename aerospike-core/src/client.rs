@@ -143,9 +143,12 @@ impl NodeFailure {
         // `DEVICE_OVERLOAD` or a `KEY_BUSY` among them, and a query does
         // not go on after those.
         let another = match Self::server_code(err) {
-            // A Top-K goes on only after the server's timeout: any other
-            // rejection would leave the rows of the other nodes partial.
-            Some(code) if is_top_k => code == ResultCode::Timeout,
+            // A Top-K goes on after no answer of a node: the rows of the
+            // other nodes would be partial without the ones this node
+            // ranked. The codes a command tries again, the timeout of a
+            // server among them, come with `reply_lost` and never reach
+            // this line (`top_k_reply_lost`); the others end it here.
+            Some(_) if is_top_k => false,
             Some(code) => Self::another_round_after(code),
             // Failed before sending, or the reply was not read.
             None => matches!(
@@ -4345,11 +4348,14 @@ mod top_k_execution_tests {
                 NodeFailure::TopKStopped
             );
         }
-        // A Top-K goes on after the server's timeout alone.
-        assert_eq!(
-            NodeFailure::classify(true, false, &wrapped(server(ResultCode::Timeout))),
-            NodeFailure::Retry
-        );
+        // A Top-K goes on after no code of a server, its timeout included:
+        // that one comes as a lost reply, and ends it either way.
+        for reply_lost in [true, false] {
+            assert_eq!(
+                NodeFailure::classify(true, reply_lost, &wrapped(server(ResultCode::Timeout))),
+                NodeFailure::TopKStopped
+            );
+        }
         assert_eq!(
             NodeFailure::classify(true, false, &server(ResultCode::IndexNotFound)),
             NodeFailure::TopKStopped

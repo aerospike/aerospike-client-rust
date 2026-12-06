@@ -412,7 +412,7 @@
     way round, as in the Java client: another round follows a timeout, a node that cannot be
     reached, `INDEX_NOTFOUND`, `INDEX_NOTREADABLE` and a partition the node does not serve; any
     other answer ends the query with the node's own error, and its cursor is not done. A Top-K
-    query goes on after the server's timeout alone, as before.
+    query ends with any answer of a node that is an error, as before.
   * [CLIENT-6176] `Client::batch` with no key that a node could take (every key in a namespace
     the cluster does not have, or in partitions no node serves) failed and left `ops` holding
     rows with no key, no policy and no error; `batch_foreach` did not call its hook. The rows now
