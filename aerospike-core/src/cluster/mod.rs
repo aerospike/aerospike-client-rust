@@ -166,6 +166,9 @@ pub struct Cluster {
     /// several.
     valid_addresses: std::sync::Mutex<HashMap<String, String>>,
     tend_channel: Mutex<Sender<()>>,
+    /// Held by a `close` from its first step to the end of the tend task: a
+    /// second `close` waits here, and returns when the client is closed.
+    closing: Mutex<()>,
     /// Peers that failed validation, retried in the background.
     peer_retries: PeerRetries,
     /// The tend task. `close()` awaits it so the node and alias cleanup the
@@ -458,6 +461,7 @@ impl Cluster {
 
             valid_addresses: std::sync::Mutex::new(HashMap::new()),
             tend_channel: Mutex::new(tx),
+            closing: Mutex::new(()),
             peer_retries: PeerRetries::default(),
             tend_task: std::sync::Mutex::new(None),
             #[cfg(feature = "dynamic-config")]
@@ -3143,44 +3147,68 @@ impl Cluster {
     }
 
     pub async fn close(&self) -> Result<()> {
+        // One close at a time. A close that finds another at work waits for
+        // it here, so that it too returns when nothing of this client runs.
+        let _closing = self.closing.lock().await;
+
         // Mark closed first so any in-flight tend cycle bails early.
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            // The tend task closes the seed provider as it exits; a cluster that
+            // never started one closes it here.
+            if lock(&self.tend_task).is_none() {
+                self.seed_refresher.close().await;
+                self.peer_retries.clear();
+            }
+
+            // Actually close the tend channel: locking the Mutex and dropping
+            // the *guard* only releases the lock — it doesn't drop the Sender,
+            // which is what tend_thread's `try_recv` watches via TryRecvError::
+            // Closed. Use Sender::close_channel() to signal closure. The tend
+            // thread itself clears `nodes` and `aliases` as its last act before
+            // exiting (see `tend_thread`), preserving the single-writer
+            // invariant on those fields.
+            self.tend_channel.lock().await.close_channel();
+
+            // The watcher only polls, so cancel it outright.
+            #[cfg(feature = "dynamic-config")]
+            if let Some(handle) = lock(&self.config_watch_task).take() {
+                aerospike_rt::abort(handle);
+            }
         }
 
-        // The tend task closes the seed provider as it exits; a cluster that
-        // never started one closes it here.
-        if lock(&self.tend_task).is_none() {
-            self.seed_refresher.close().await;
-            self.peer_retries.clear();
-        }
-
-        // Actually close the tend channel: locking the Mutex and dropping
-        // the *guard* only releases the lock — it doesn't drop the Sender,
-        // which is what tend_thread's `try_recv` watches via TryRecvError::
-        // Closed. Use Sender::close_channel() to signal closure. The tend
-        // thread itself clears `nodes` and `aliases` as its last act before
-        // exiting (see `tend_thread`), preserving the single-writer
-        // invariant on those fields.
-        self.tend_channel.lock().await.close_channel();
-
-        // The watcher only polls, so cancel it outright. The tend task does
-        // the node and alias cleanup as its last act: wait for it, so that
-        // nothing of this client is still running when `close()` returns.
-        #[cfg(feature = "dynamic-config")]
-        if let Some(handle) = lock(&self.config_watch_task).take() {
-            aerospike_rt::abort(handle);
-        }
-        let tend = lock(&self.tend_task).take();
-        if let Some(handle) = tend {
+        // The tend task does the node and alias cleanup as its last act:
+        // wait for it, so that nothing of this client is still running when
+        // `close()` returns. The task is put back when this call is dropped
+        // while it waits, for the next `close` to wait for.
+        let mut tend = TendToEnd {
+            place: &self.tend_task,
+            task: lock(&self.tend_task).take(),
+        };
+        if let Some(task) = tend.task.as_mut() {
             // Tokio hands back a `Result` (a panicked tend task was already
             // logged by the task itself); async-std hands back `()`.
             #[cfg(feature = "rt-tokio")]
-            let _ = handle.await;
+            let _ = task.await;
             #[cfg(feature = "rt-async-std")]
-            handle.await;
+            task.await;
+            tend.task = None;
         }
         Ok(())
+    }
+}
+
+/// The tend task while a `close` waits for its end. Dropped before that,
+/// it goes back to where it was taken from.
+struct TendToEnd<'a> {
+    place: &'a std::sync::Mutex<Option<aerospike_rt::task::JoinHandle<()>>>,
+    task: Option<aerospike_rt::task::JoinHandle<()>>,
+}
+
+impl Drop for TendToEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            *lock(self.place) = Some(task);
+        }
     }
 }
 

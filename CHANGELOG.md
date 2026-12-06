@@ -509,6 +509,9 @@
     client did not know whether the record was there, and neither `commit` nor `abort` closed it:
     the record stayed on the server until the transaction expired. Both now close a monitor that may
     have been made.
+  * [CLIENT-6200] `Client::close` called while another `close` was at work returned at once, with
+    the tend task of the client still running; so did a `close` that followed one whose future had
+    been dropped. Every `close` now returns when the tend has ended.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -398,6 +398,40 @@ async fn a_batch_cut_in_the_head_of_a_message_does_not_leave_its_connection() {
     }
 }
 
+/// A close that finds another close at work waits for it: when it returns,
+/// the tend of the client has ended, as it has for the first. The same
+/// holds for a close that follows one whose future was dropped.
+#[aerospike_macro::test]
+async fn a_second_close_returns_when_the_client_is_closed() {
+    for dropped in [false, true] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = Arc::new(Client::new(&client_policy(), &vec![node.host()]).await.expect("the node answers"));
+        // The next question of the tend is not answered: the tend is held in
+        // it for the time the client gives an info command. The client tends
+        // every 250 ms and gives an info command 1000 ms.
+        node.info_pieces(&[Piece::Wait(1)]);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let other = client.clone();
+        let first = if dropped {
+            dropped_after(50, other.close()).await;
+            None
+        } else {
+            let first = tokio::spawn(async move { other.close().await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!first.is_finished(), "the tend was not held");
+            Some(first)
+        };
+        assert_eq!(client.nodes().len(), 1, "dropped {dropped}");
+        client.close().await.expect("the second close");
+        // The tend empties the list of nodes as the last thing it does.
+        assert!(client.nodes().is_empty(), "dropped {dropped}: the tend was running when the second close returned");
+        if let Some(first) = first {
+            first.await.unwrap().expect("the first close");
+        }
+    }
+}
+
 /// An info command whose future is dropped in the middle of its answer, on
 /// a connection that an earlier command had given a `timeout_delay`: the
 /// delay was that command's. The connection is not taken for one that can
