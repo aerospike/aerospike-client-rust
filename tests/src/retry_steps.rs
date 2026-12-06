@@ -674,6 +674,12 @@ impl Fake {
         self
     }
 
+    /// Answers the next info command with these pieces.
+    pub(super) fn info_pieces(&self, pieces: &[Piece]) -> &Self {
+        self.script.lock().unwrap().info_pieces.push_back(pieces.to_vec());
+        self
+    }
+
     /// Answers the next command, of any kind, with these pieces.
     pub(super) fn pieces(&self, pieces: &[Piece]) -> &Self {
         self.script.lock().unwrap().pieces.push_back(pieces.to_vec());

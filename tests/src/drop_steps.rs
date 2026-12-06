@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy, Bins,
-    Client, ClientResultCode, Concurrency, Key, ReadPolicy, ResultCode, Txn, TxnRollPolicy,
-    TxnState, TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, AdminPolicy, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
+    Bins, Client, ClientResultCode, Concurrency, Key, ReadPolicy, ResultCode, Txn,
+    TxnRollPolicy, TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
 use super::retry_steps::{
@@ -294,6 +294,45 @@ async fn a_batch_cut_in_the_head_of_a_message_does_not_leave_its_connection() {
             "cut after {cut} byte(s), socket timeout {socket_timeout}: {error:?}"
         );
     }
+}
+
+/// An info command whose future is dropped in the middle of its answer, on
+/// a connection that an earlier command had given a `timeout_delay`: the
+/// delay was that command's. The connection is not taken for one that can
+/// be read to its end, and the next command gets its own answer.
+#[aerospike_macro::test]
+async fn an_info_command_that_is_dropped_does_not_leave_its_connection() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut write = budget(0, 1000, 1000, 0);
+    write.base_policy.timeout_delay = 2000;
+    client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
+
+    // The answer to the info command: its body reads as the answer to a
+    // read, a record of generation 7.
+    let mut record = header(0, 0, 0);
+    record[6..10].copy_from_slice(&7u32.to_be_bytes());
+    let body = framed(&record);
+    let mut head = vec![2, 1];
+    head.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
+    node.info_pieces(&[
+        Piece::Bytes(head[..4].to_vec()),
+        Piece::Wait(500),
+        Piece::Bytes(head[4..].to_vec()),
+        Piece::Wait(500),
+        Piece::Bytes(body),
+    ]);
+    node.then(Act::Code(2));
+    let nodes = client.nodes();
+    dropped_after(200, nodes[0].info(&AdminPolicy::default(), &["build"])).await;
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut read = ReadPolicy::default();
+    read.base_policy.max_retries = 0;
+    read.base_policy.total_timeout = 2000;
+    read.base_policy.socket_timeout = 2000;
+    let error = client.get(&read, &key(3), Bins::All).await.expect_err("the node has no such record");
+    assert_eq!(error.server_result_code(), Some(ResultCode::KeyNotFoundError), "{error:?}");
 }
 
 /// A read whose future is dropped in the middle of the head of its answer:

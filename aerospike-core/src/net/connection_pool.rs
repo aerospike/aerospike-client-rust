@@ -667,8 +667,13 @@ impl Slot {
 
     /// Hands the slot's connection to a caller; the slot is settled when the
     /// caller drops it.
-    pub fn lend(mut self, conn: Connection) -> PooledConnection {
+    pub fn lend(mut self, mut conn: Connection) -> PooledConnection {
         self.held = false;
+        // Whether a late answer is waited for is the choice of the command
+        // that takes the connection now, not of the last one that had it:
+        // an info or an admin command makes none, and its answer is not
+        // one the recovery can read to its end.
+        conn.set_timeout_delay(false, 0);
         PooledConnection {
             queue: self.queue.clone(),
             conn: Some(conn),

@@ -477,6 +477,11 @@
     return a row of the batch as its own answer; an answer that did not add up panicked the task
     that read it. Such a connection is closed now, and so is one whose late answer cannot be
     read.
+  * [CLIENT-6191] A connection kept the `timeout_delay` of the last command that set one. An
+    info or an admin command that took the connection later and whose future was dropped left it
+    to be read as the answer to a record command, and it could go back to the pool with a part
+    of the info answer unread. The setting is now cleared when a connection is taken from the
+    pool.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
