@@ -40,7 +40,6 @@ use self::peer_retries::{Attempt, Found, PeerRetries, Retry};
 use self::peers::{Peer, Peers};
 use self::seed_refresher::{Refresh, SeedRefresher};
 
-use crate::commands::admin_command::AdminCommand;
 #[cfg(feature = "dynamic-config")]
 use crate::config::{ConfigDocument, ConfigProvider, DynConfig, DynamicConfig};
 use crate::discovery::{
@@ -49,7 +48,7 @@ use crate::discovery::{
 };
 use crate::errors::{Error, ErrorKind, Result};
 use crate::metrics::{Labels, MetricsPolicy, NodeMetrics, NodeMetricsSnapshot, PoolGauges};
-use crate::net::Host;
+use crate::net::{Host, PasswordHash};
 use crate::policy::{
     BatchPolicy, ClientPolicy, QueryPolicy, ReadPolicy, TxnRollPolicy, TxnVerifyPolicy, WritePolicy,
 };
@@ -147,7 +146,7 @@ pub struct Cluster {
     pub(crate) replica_index: AtomicIsize,
 
     pub(crate) client_policy: AtomicArc<ClientPolicy>,
-    hashed_pass: AtomicArc<Option<String>>,
+    hashed_pass: PasswordHash,
 
     /// This cluster's tiered buffer pool, shared by all of its
     /// connections; `None` when `ClientPolicy::use_buffer_pool` is off.
@@ -435,7 +434,7 @@ impl Cluster {
             .clone()
             .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())));
         Ok(Arc::new(Cluster {
-            hashed_pass: AtomicArc::from(policy.hashed_pass()?),
+            hashed_pass: PasswordHash::of(&policy)?,
             seed_refresher,
             address_translator,
             translation_on_miss: policy.translation_on_miss,
@@ -595,7 +594,7 @@ impl Cluster {
         let _turn = cluster.begin_turn();
         cluster.partition_map.store(Arc::new(HashMap::default()));
         *cluster.full_range_plans.write() = None;
-        cluster.hashed_pass.store(Arc::new(None));
+        cluster.hashed_pass.clear();
         cluster.set_nodes(vec![]);
         cluster.aliases.store(Arc::new(HashMap::new()));
         cluster.seeds.store(Arc::new(vec![]));
@@ -2057,12 +2056,15 @@ impl Cluster {
         if self.metrics_enabled() {
             metrics.set_enabled(true);
         }
-        Node::new(
+        // The node logs in with the hash the cluster has: none is computed
+        // here, and a password changed later is changed for this node too.
+        Node::with_password_hash(
             self.client_policy(),
             Arc::new(nv),
             metrics,
             self.opening_connections.clone(),
             self.buffer_pool.clone(),
+            self.hashed_pass.clone(),
         )
     }
 
@@ -3144,10 +3146,11 @@ impl Cluster {
     }
 
     // Returns the hashed password for the cluster.
-    // Hashing passwords is an expensive operation, se we ony do it once
-    // and then cache it.
+    // Hashing a password is expensive, so it is done once when the client
+    // is made and once when the password is changed; the nodes and their
+    // connection queues share the result.
     pub(crate) fn hashed_pass(&self) -> Option<String> {
-        (*self.hashed_pass.load().clone()).clone()
+        self.hashed_pass.get()
     }
 
     // Will update the cluster password if the password change was for the current user.
@@ -3159,8 +3162,9 @@ impl Cluster {
             | crate::AuthMode::ExternalInsecure(u, _)
                 if u == user =>
             {
-                self.hashed_pass
-                    .store(Arc::new(Some(AdminCommand::hash_password(password)?)));
+                // The nodes and their queues share this hash: their next
+                // logins use the new password.
+                self.hashed_pass.hash(password)?;
             }
             _ => (),
         }
@@ -3242,6 +3246,7 @@ impl Drop for TendToEnd<'_> {
 mod tend_tests {
     use super::*;
     use crate::cluster::partition_tokenizer::PartitionTokenizer;
+    use crate::commands::admin_command::AdminCommand;
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     use indexmap::IndexMap;
 
@@ -3251,6 +3256,73 @@ mod tend_tests {
 
     fn node(name: &str, port: u16) -> Arc<Node> {
         Arc::new(Node::test_node_on(name, &Host::new("10.0.0.1", port)))
+    }
+
+    fn secured(password: &str) -> ClientPolicy {
+        ClientPolicy {
+            auth_mode: crate::AuthMode::Internal("worker".into(), password.into()),
+            conn_pools_per_node: 4,
+            ..ClientPolicy::default()
+        }
+    }
+
+    fn added_node(cluster: &Cluster, name: &str) -> Node {
+        let host = Host::new("10.0.0.1", 3000);
+        let policy = cluster.client_policy();
+        cluster.create_node(node::test_validator(name, &host, &policy, crate::Version::default()))
+    }
+
+    /// One bcrypt hash takes tens of milliseconds on a runtime worker, and a
+    /// new node has two tend intervals to become usable: the node and its
+    /// four queues take the hash the cluster already has.
+    #[test]
+    fn adding_a_node_hashes_no_password() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let hashes = || crate::commands::admin_command::PASSWORD_HASHES.with(std::cell::Cell::get);
+        let before = hashes();
+        let node = added_node(&cluster, "N1");
+        assert_eq!(hashes() - before, 0, "passwords hashed to add one node");
+        assert_eq!(node.password_hashes(), vec![cluster.hashed_pass(); 5]);
+    }
+
+    /// The policy keeps the password the client was made with. A node added
+    /// after the user's password was changed logs in with the new one, on
+    /// its tend connection and on every queue.
+    #[test]
+    fn a_node_added_after_a_password_change_logs_in_with_the_new_password() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        cluster.update_password("worker", "second").unwrap();
+        let new = AdminCommand::hash_password("second").unwrap();
+        assert_eq!(added_node(&cluster, "N1").password_hashes(), vec![Some(new); 5]);
+    }
+
+    /// The server changes a user's own password only when it is given the
+    /// one the user has now. After a first change that is the new password,
+    /// not the one the client was made with.
+    #[test]
+    fn a_second_password_change_gives_the_password_of_the_first() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let old = || AdminCommand::old_password_hash(&cluster).unwrap();
+        assert_eq!(old(), AdminCommand::hash_password("first").unwrap());
+        cluster.update_password("worker", "second").unwrap();
+        assert_eq!(old(), AdminCommand::hash_password("second").unwrap());
+        // With no user there is no password to give.
+        let open = Cluster::new_unconnected(ClientPolicy::default());
+        assert_eq!(AdminCommand::old_password_hash(&open).unwrap(), "");
+    }
+
+    /// A node that was there before the change opens its later connections
+    /// with the new password too: the old one is refused from then on.
+    #[test]
+    fn a_node_that_was_there_before_a_password_change_logs_in_with_the_new_password() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let node = added_node(&cluster, "N1");
+        cluster.update_password("worker", "second").unwrap();
+        let new = AdminCommand::hash_password("second").unwrap();
+        assert_eq!(node.password_hashes(), vec![Some(new); 5]);
+        // Another user's password is not this client's.
+        cluster.update_password("someone", "third").unwrap();
+        assert_eq!(node.password_hashes(), vec![cluster.hashed_pass(); 5]);
     }
 
     /// A `replicas` reply for one namespace: a regime, the number of replica

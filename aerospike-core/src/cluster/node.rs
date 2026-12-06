@@ -38,7 +38,8 @@ use crate::commands::{retry_rules, Message};
 use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, PoolGauges};
 use crate::net::{
-    sweep_queues, Connection, ConnectionPool, Host, Look, PooledConnection, TailVerdict,
+    sweep_queues, Connection, ConnectionPool, Host, Look, PasswordHash, PooledConnection,
+    TailVerdict,
 };
 use crate::policy::{AdminPolicy, ClientPolicy};
 use crate::Version;
@@ -106,6 +107,9 @@ pub struct Node {
     address: String,
 
     connection_pool: ConnectionPool,
+    /// The client's one password hash, read when the tend connection logs
+    /// in. The pool has the same one.
+    password_hash: PasswordHash,
     /// Long-lived dedicated socket used by `tend()` and friends:
     /// `refresh`, `refresh_peers`, partition map fetch, rack-ids fetch.
     /// Lazy-opened on first use and reused on subsequent tends so we don't
@@ -241,12 +245,29 @@ impl Drop for Node {
 
 impl Node {
     #![allow(missing_docs)]
+    /// A node with a password hash of its own, for a test that has no
+    /// cluster to take one from.
+    #[cfg(test)]
     pub(crate) fn new(
         client_policy: ClientPolicy,
         nv: Arc<NodeValidator>,
         metrics: Arc<NodeMetrics>,
         opening_connections: Arc<OpeningCount>,
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+    ) -> Self {
+        let password_hash = PasswordHash::of_tested(&client_policy);
+        Self::with_password_hash(client_policy, nv, metrics, opening_connections, buffer_pool, password_hash)
+    }
+
+    /// A node that logs in with the cluster's password hash, on its tend
+    /// connection and on every connection of its pool.
+    pub(crate) fn with_password_hash(
+        client_policy: ClientPolicy,
+        nv: Arc<NodeValidator>,
+        metrics: Arc<NodeMetrics>,
+        opening_connections: Arc<OpeningCount>,
+        buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+        password_hash: PasswordHash,
     ) -> Self {
         Node {
             opening_connections,
@@ -261,7 +282,7 @@ impl Node {
             // ones; it keeps the node's TLS address and the token from
             // validation so it can renew the session over TLS without ever
             // logging in on a clear socket.
-            connection_pool: ConnectionPool::new(
+            connection_pool: ConnectionPool::with_password_hash(
                 nv.aliases[0].clone(),
                 client_policy.clone(),
                 nv.login_host.clone().map(|tls_host| crate::net::LoginOnly {
@@ -270,7 +291,9 @@ impl Node {
                 }),
                 Some(metrics.clone()),
                 buffer_pool,
+                password_hash.clone(),
             ),
+            password_hash,
             metrics,
             tend_connection: AsyncMutex::new(None),
             failures: AtomicUsize::new(0),
@@ -1107,7 +1130,7 @@ impl Node {
             let conn = Connection::open(
                 &self.host,
                 &self.client_policy,
-                self.client_policy.hashed_pass().ok().flatten().as_ref(),
+                self.password_hash.get().as_ref(),
                 session.as_ref(),
             )
             .await
@@ -1406,9 +1429,13 @@ fn test_node_named(name: &str, version: crate::Version) -> Node {
 }
 
 #[cfg(test)]
-fn test_node_at(name: &str, host: &Host, version: crate::Version) -> Node {
-    let policy = ClientPolicy::default();
-    let nv = Arc::new(NodeValidator {
+pub fn test_validator(
+    name: &str,
+    host: &Host,
+    policy: &ClientPolicy,
+    version: crate::Version,
+) -> NodeValidator {
+    NodeValidator {
         name: name.to_string(),
         aliases: vec![host.clone()],
         address: host.address(),
@@ -1422,7 +1449,13 @@ fn test_node_at(name: &str, host: &Host, version: crate::Version) -> Node {
         alternate_missing: false,
 
         hostname: None,
-    });
+    }
+}
+
+#[cfg(test)]
+fn test_node_at(name: &str, host: &Host, version: crate::Version) -> Node {
+    let policy = ClientPolicy::default();
+    let nv = Arc::new(test_validator(name, host, &policy, version));
     let metrics = Arc::new(crate::metrics::NodeMetrics::new(
         crate::metrics::MetricsPolicy::default(),
     ));
@@ -1435,6 +1468,14 @@ impl Node {
     /// compares or files nodes without talking to one.
     pub(crate) fn test_node(name: &str) -> Node {
         test_node_named(name, crate::Version::default())
+    }
+
+    /// The password hash the tend connection logs in with, then the one of
+    /// each connection queue.
+    pub(crate) fn password_hashes(&self) -> Vec<Option<String>> {
+        let mut hashes = vec![self.password_hash.get()];
+        hashes.extend(self.connection_pool.password_hashes());
+        hashes
     }
 
     /// As [`test_node`](Self::test_node), at an address of its own.

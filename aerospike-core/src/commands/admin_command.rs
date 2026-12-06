@@ -690,25 +690,26 @@ impl AdminCommand {
         conn.buffer.reset_offset();
         AdminCommand::write_header(&mut conn, CHANGE_PASSWORD, 3)?;
         AdminCommand::write_field_str(&mut conn, USER, user)?;
-        match cluster.client_policy().auth_mode {
-            AuthMode::Internal(_, ref password)
-            | AuthMode::External(_, ref password)
-            | AuthMode::ExternalInsecure(_, ref password) => {
-                AdminCommand::write_field_str(
-                    &mut conn,
-                    OLD_PASSWORD,
-                    &AdminCommand::hash_password(password)?,
-                )?;
-            }
-
-            AuthMode::Pki => return Err(Error::client_error("Can't change PKI user's password")),
-            AuthMode::None => AdminCommand::write_field_str(&mut conn, OLD_PASSWORD, "")?,
-        }
+        AdminCommand::write_field_str(&mut conn, OLD_PASSWORD, &AdminCommand::old_password_hash(cluster)?)?;
 
         AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?)?;
 
         AdminCommand::execute(policy, conn).await?;
         cluster.update_password(user, password)
+    }
+
+    /// The hash of the password the user has now, which the server asks for
+    /// before it changes the password.
+    ///
+    /// It is the hash the cluster logs in with, not one of the policy's
+    /// password: the policy keeps the password the client was made with,
+    /// which is no longer the user's once it has been changed.
+    pub(crate) fn old_password_hash(cluster: &Cluster) -> Result<String> {
+        match cluster.client_policy().auth_mode {
+            AuthMode::Pki => Err(Error::client_error("Can't change PKI user's password")),
+            // None with no user, and none in a client that was closed.
+            _ => Ok(cluster.hashed_pass().unwrap_or_default()),
+        }
     }
 
     pub(crate) async fn create_role(
@@ -1106,10 +1107,19 @@ impl AdminCommand {
 
     /// Hash and return the password.
     pub fn hash_password(password: &str) -> Result<String> {
+        #[cfg(test)]
+        PASSWORD_HASHES.with(|count| count.set(count.get() + 1));
         bcrypt::hash_with_salt(password, PASSWORD_HASH_COST, PASSWORD_SALT)
             .map(|parts| parts.format_for_version(bcrypt::Version::TwoA))
             .map_err(Error::password_hash_failed)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many passwords this thread has hashed: a test reads it before and
+    /// after a step to tell that the step hashed none.
+    pub(crate) static PASSWORD_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The salt every Aerospike client hashes passwords with, so the server

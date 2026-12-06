@@ -21,7 +21,7 @@ use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, OpenFailure};
 use crate::net::connection::{ConnectPhase, IdleStatus};
 use crate::net::sync::{self, AtomicBool, AtomicUsize, Mutex, Ordering};
-use crate::net::{Connection, ConnectionState, Host};
+use crate::net::{Connection, ConnectionState, Host, PasswordHash};
 use crate::policy::ClientPolicy;
 use aerospike_rt::time::Instant;
 use std::collections::VecDeque;
@@ -291,7 +291,9 @@ struct SharedQueue {
     recovering: AtomicUsize,
     host: Host,
     policy: ClientPolicy,
-    hashed_pass: Option<String>,
+    /// The client's one password hash, read at each login: a changed
+    /// password is used from the next connection on.
+    password_hash: PasswordHash,
     /// Latest session token produced by a successful LOGIN against this
     /// host. Subsequent connections in the same pool authenticate via
     /// AUTHENTICATE with the token instead of paying for a full login.
@@ -313,7 +315,9 @@ struct SharedQueue {
 pub struct Queue(Arc<SharedQueue>);
 
 impl Queue {
-    /// Creates a connection pool with a fixed capacity.
+    /// Creates a connection pool with a fixed capacity and a password hash
+    /// of its own, for a test that has no cluster to take one from.
+    #[cfg(test)]
     pub fn with_capacity(
         capacity: usize,
         host: Host,
@@ -322,15 +326,28 @@ impl Queue {
         metrics: Option<Arc<NodeMetrics>>,
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
     ) -> Self {
-        // `ClientPolicy::validate` already proved the password hashable.
-        let hashed_pass = policy.hashed_pass().ok().flatten();
+        let password_hash = PasswordHash::of_tested(&policy);
+        Self::with_password_hash(capacity, host, policy, login_only, metrics, buffer_pool, password_hash)
+    }
+
+    /// Creates a connection pool with a fixed capacity that logs in with
+    /// the given password hash.
+    pub(crate) fn with_password_hash(
+        capacity: usize,
+        host: Host,
+        policy: ClientPolicy,
+        login_only: Option<LoginOnly>,
+        metrics: Option<Arc<NodeMetrics>>,
+        buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+        password_hash: PasswordHash,
+    ) -> Self {
         let session = Mutex::new(login_only.as_ref().and_then(|l| l.session.clone()));
         let shared = SharedQueue {
             slots: Slots::new(capacity),
             recovering: AtomicUsize::new(0),
             host,
             policy,
-            hashed_pass,
+            password_hash,
             session,
             login_only,
             metrics,
@@ -437,7 +454,7 @@ impl Queue {
             Connection::open_tls_login(
                 &login.tls_host,
                 &self.0.policy,
-                self.0.hashed_pass.as_ref(),
+                self.0.password_hash.get().as_ref(),
             ),
         )
         .await
@@ -481,7 +498,7 @@ impl Queue {
             Connection::open(
                 &self.0.host,
                 &self.0.policy,
-                self.0.hashed_pass.as_ref(),
+                self.0.password_hash.get().as_ref(),
                 cached_session.as_ref(),
             ),
         )
@@ -719,12 +736,28 @@ pub struct ConnectionPool {
 }
 
 impl ConnectionPool {
+    /// A pool with a password hash of its own, for a test that has no
+    /// cluster to take one from.
+    #[cfg(test)]
     pub fn new(
         host: Host,
         policy: ClientPolicy,
         login_only: Option<LoginOnly>,
         metrics: Option<Arc<NodeMetrics>>,
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+    ) -> Self {
+        let password_hash = PasswordHash::of_tested(&policy);
+        Self::with_password_hash(host, policy, login_only, metrics, buffer_pool, password_hash)
+    }
+
+    /// A pool whose queues all log in with the given password hash.
+    pub(crate) fn with_password_hash(
+        host: Host,
+        policy: ClientPolicy,
+        login_only: Option<LoginOnly>,
+        metrics: Option<Arc<NodeMetrics>>,
+        buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+        password_hash: PasswordHash,
     ) -> Self {
         let num_conns = policy.max_conns_per_node;
         // A pool has at least one queue, whatever the policy says.
@@ -737,6 +770,7 @@ impl ConnectionPool {
             login_only,
             metrics,
             buffer_pool,
+            &password_hash,
         );
         ConnectionPool { num_queues, queues }
     }
@@ -749,20 +783,28 @@ impl ConnectionPool {
         login_only: Option<LoginOnly>,
         metrics: Option<Arc<NodeMetrics>>,
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+        password_hash: &PasswordHash,
     ) -> Vec<Queue> {
         let num_queues = usize::from(num_queues);
         let mut queues = Vec::with_capacity(num_queues);
         for index in 0..num_queues {
-            queues.push(Queue::with_capacity(
+            queues.push(Queue::with_password_hash(
                 queue_capacity(num_conns, num_queues, index),
                 host.clone(),
                 policy.clone(),
                 login_only.clone(),
                 metrics.clone(),
                 buffer_pool.clone(),
+                password_hash.clone(),
             ));
         }
         queues
+    }
+
+    /// The password hash each queue logs in with.
+    #[cfg(test)]
+    pub(crate) fn password_hashes(&self) -> Vec<Option<String>> {
+        self.queues.iter().map(|queue| queue.0.password_hash.get()).collect()
     }
 
     /// Total number of connections owned across all queues, including those
