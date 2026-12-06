@@ -120,6 +120,12 @@ impl Command for ServerCommand<'_> {
         true
     }
 
+    /// A background query changes records: a request that was sent and not
+    /// answered may have started the job.
+    fn is_write(&self) -> bool {
+        true
+    }
+
     fn can_recover_connection(&mut self) -> bool {
         false
     }

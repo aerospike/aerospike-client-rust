@@ -392,6 +392,10 @@
     panicked on an overflow when the query started, in a build with overflow checks, and passed
     the range check without them. A cursor read with `serde` had the same check. Both are now an
     invalid-argument error.
+  * [CLIENT-6171] The error of `Client::query_operate` and `Client::query_execute_udf` never
+    said that the job might be running: `Error::in_doubt()` was false when a node was sent the
+    request and did not answer, and when one node refused a job that another node had taken.
+    Both are in doubt now. An error is not in doubt only when no node can be running the job.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

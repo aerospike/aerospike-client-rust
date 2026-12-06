@@ -264,6 +264,40 @@ async fn a_range_past_the_last_partition_is_refused() {
 // A query that writes in the background
 // ---------------------------------------------------------------------------
 
+/// A background query changes records, so its failure says whether it may
+/// have started: a node that was sent the request and did not answer may be
+/// running it, one that refused it is not, and a job one node took is
+/// running there whatever the other node said.
+#[aerospike_macro::test]
+async fn a_background_query_that_may_have_started_is_in_doubt() {
+    let mut statement = scan();
+    statement.set_operations([aerospike::operations::touch()]);
+    let once = super::retry_steps::budget(0, 1000, 300, 0);
+
+    // One node: refused, then not answered.
+    for (answer, in_doubt) in [(Act::Code(PARAMETER_ERROR), false), (Act::Close, true)] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = client(&[&node]).await;
+        node.next(&[answer]);
+        let error = client.query_operate(&once, statement.clone()).await.expect_err("the job is not started");
+        assert_eq!(error.in_doubt(), in_doubt, "{answer:?}: {error:?}");
+    }
+
+    // Two nodes: one takes the job, the other refuses it.
+    for refuses_first in [true, false] {
+        let (most, one) = split(9).await;
+        let client = client(&[&most, &one]).await;
+        most.then(Act::Rows(0));
+        one.then(Act::Rows(0));
+        let order: Vec<String> = client.nodes().iter().map(|node| node.name().to_string()).collect();
+        let refusing = if (order[0] == "A1") == refuses_first { &most } else { &one };
+        refusing.then(Act::Code(PARAMETER_ERROR));
+        let error = client.query_operate(&once, statement.clone()).await.expect_err("one node refuses");
+        assert_eq!(most.tries() + one.tries(), 2, "a node was not asked");
+        assert!(error.in_doubt(), "the job runs on one node: {error:?}");
+    }
+}
+
 /// The last message of a node's answer carries an error. It is the failure
 /// of that request, not the end of the answer: the records the node did not
 /// send are still to read, and the cursor does not say done.

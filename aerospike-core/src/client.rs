@@ -2247,6 +2247,7 @@ impl Client {
         let scan = statement.filter().is_none();
 
         let mut last_err: Option<Error> = None;
+        let mut started = false;
         for node in &nodes {
             let mut cmd = ServerCommand::new(
                 node.clone(),
@@ -2255,13 +2256,14 @@ impl Client {
                 task_id,
                 self.cluster.clone(),
             );
-            if let Err(err) = cmd.execute().await {
-                last_err = Some(err);
+            match cmd.execute().await {
+                Ok(()) => started = true,
+                Err(err) => last_err = Some(err),
             }
         }
 
         if let Some(err) = last_err {
-            return Err(err);
+            return Err(Self::background_failure(err, started));
         }
 
         Ok(ExecuteTask::new(self.cluster.clone(), task_id, scan))
@@ -2323,6 +2325,7 @@ impl Client {
         let scan = statement.filter().is_none();
 
         let mut last_err: Option<Error> = None;
+        let mut started = false;
         for node in &nodes {
             let mut cmd = ServerCommand::new_udf(
                 node.clone(),
@@ -2331,16 +2334,28 @@ impl Client {
                 task_id,
                 self.cluster.clone(),
             );
-            if let Err(err) = cmd.execute().await {
-                last_err = Some(err);
+            match cmd.execute().await {
+                Ok(()) => started = true,
+                Err(err) => last_err = Some(err),
             }
         }
 
         if let Some(err) = last_err {
-            return Err(err);
+            return Err(Self::background_failure(err, started));
         }
 
         Ok(ExecuteTask::new(self.cluster.clone(), task_id, scan))
+    }
+
+    /// The error of a background query that a node did not take. The job is
+    /// sent to every node, so when another node took it the job is running
+    /// there and records may change: the error is in doubt, whatever this
+    /// node answered.
+    fn background_failure(mut error: Error, started_elsewhere: bool) -> Error {
+        if started_elsewhere {
+            error.force_in_doubt();
+        }
+        error
     }
 
     async fn execute_query_timeout(
