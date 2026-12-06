@@ -367,6 +367,58 @@ async fn a_client_closed_twice_at_once_is_closed_once() {
     assert!(node.kinds().is_empty(), "a closed client sent a command");
 }
 
+/// Closes that meet the tend at many moments of its cycle, alone, two at
+/// once, after a close that was dropped, and with the tend held in a
+/// question to its node. Whenever a close returns, the tend has ended: the
+/// list of nodes is empty, which is the last thing the tend does, and the
+/// node is not asked again.
+#[aerospike_macro::test]
+async fn a_close_returns_when_the_tend_has_ended_whenever_it_comes() {
+    let mut policy = client_policy();
+    policy.timeout = 300;
+    for round in 0..20_u64 {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = Arc::new(Client::new(&policy, &vec![node.host()]).await.expect("the node answers"));
+        if round % 3 == 2 {
+            // The next question of the tend is not answered: it is given 300 ms.
+            node.info_pieces(&[Piece::Wait(1)]);
+        }
+        tokio::time::sleep(Duration::from_millis(round * 37 % 300)).await;
+
+        let other = client.clone();
+        match round % 4 {
+            0 => {
+                let (first, second) = tokio::join!(client.close(), other.close());
+                first.expect("the first close");
+                second.expect("the second close");
+            }
+            1 => {
+                // Dropped after a moment, when it has not ended by then.
+                let _ = tokio::time::timeout(Duration::from_millis(round % 6), other.close()).await;
+                client.close().await.expect("the close after a dropped one");
+            }
+            2 => {
+                let first = tokio::spawn(async move { other.close().await });
+                client.close().await.expect("the second close");
+                assert!(client.nodes().is_empty(), "round {round}: the tend ran when the second close returned");
+                first.await.unwrap().expect("the first close");
+            }
+            _ => {
+                let _ = tokio::time::timeout(Duration::from_millis(round % 6), other.close()).await;
+                let (first, second) = tokio::join!(client.close(), other.close());
+                first.expect("the first close");
+                second.expect("the second close");
+            }
+        }
+
+        assert!(client.nodes().is_empty(), "round {round}: the tend ran when the close returned");
+        let asked = node.asked("").len();
+        // Two tend intervals.
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert_eq!(node.asked("").len(), asked, "round {round}: the node is asked after the close");
+    }
+}
+
 /// A call whose future is dropped where no runtime runs (kept after its
 /// runtime was left, dropped by a plain thread) does not panic: its
 /// connection is closed.
