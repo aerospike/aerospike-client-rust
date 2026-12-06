@@ -24,12 +24,12 @@
 //! server is needed.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use aerospike::{Bins, Client, Error, PartitionFilter, QueryPolicy, Statement};
+use aerospike::{Bins, Client, ClientPolicy, Error, PartitionFilter, QueryPolicy, Statement};
 use futures::StreamExt;
 
-use super::retry_steps::{client, split, Act, Asked, Fake, Row, Stream};
+use super::retry_steps::{client, client_policy, client_with, split, Act, Asked, Fake, Row, Stream};
 
 const PARAMETER_ERROR: u8 = 4;
 const TIMEOUT: u8 = 9;
@@ -170,9 +170,76 @@ async fn a_partition_a_node_does_not_serve_is_asked_of_the_next() {
     assert_eq!(replica.queries(), [Asked { full: vec![7], after: Vec::new(), max: 0 }]);
 }
 
+/// Rounds end: a node that never answers a whole reply is asked
+/// `max_retries` more times and the query fails.
+#[aerospike_macro::test]
+async fn the_rounds_of_a_query_are_bounded() {
+    for max_retries in [0, 1, 3] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        node.hold(3, 2);
+        for _ in 0..8 {
+            node.stream(Stream::Held { cut: Some(0), unavailable: Vec::new() });
+        }
+        let client = client(&[&node]).await;
+        let outcome = run(&client, &rounds(max_retries), PartitionFilter::by_range(0, 16)).await;
+        assert_eq!(outcome.errors.len(), 1, "{:?}", outcome.errors);
+        assert!(outcome.records.is_empty());
+        assert!(!outcome.cursor.done());
+        assert_eq!(node.queries().len(), max_retries + 1);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pages
 // ---------------------------------------------------------------------------
+
+/// A query with a limit gives that many records, and a query from its
+/// cursor goes on after them, until the cursor says done.
+#[aerospike_macro::test]
+async fn pages_give_every_record_once() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 3).hold(9, 1);
+    let client = client(&[&node]).await;
+    let mut policy = rounds(0);
+    policy.max_records = 2;
+    let mut cursor = PartitionFilter::by_range(0, 16);
+    let mut all = Vec::new();
+    let mut pages = 0;
+    while !cursor.done() {
+        let page = run(&client, &policy, cursor).await;
+        assert!(page.errors.is_empty(), "{:?}", page.errors);
+        assert!(page.records.len() <= 2, "{:?}", page.records);
+        all.extend(page.records);
+        cursor = page.cursor;
+        pages += 1;
+        assert!(pages < 10, "the pages do not end");
+    }
+    assert_eq!(sorted(all), [(3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (9, 1)]);
+}
+
+/// A node sends more records than it was asked for. The page gives the
+/// limit and no more, and the record that was dropped comes on the next
+/// page.
+#[aerospike_macro::test]
+async fn a_page_never_gives_more_than_its_limit() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 3);
+    node.stream(Stream::Rows(vec![
+        Row::Record(3, 1),
+        Row::Record(3, 2),
+        Row::Record(3, 3),
+        Row::Done(3, 0),
+        Row::End(0),
+    ]));
+    let client = client(&[&node]).await;
+    let mut policy = rounds(0);
+    policy.max_records = 2;
+    let first = run(&client, &policy, PartitionFilter::by_range(0, 16)).await;
+    assert_eq!(first.records, [(3, 1), (3, 2)]);
+    assert!(!first.cursor.done(), "a record was dropped and the cursor says done");
+    let second = run(&client, &policy, first.cursor).await;
+    assert_eq!(second.records, [(3, 3)]);
+}
 
 /// Two nodes and a limit. One node has fewer records than its share, so its
 /// partitions are read to their end; the other gives its share. The next
@@ -197,6 +264,32 @@ async fn a_page_asks_only_the_nodes_that_may_have_more() {
 // ---------------------------------------------------------------------------
 // A caller that stops
 // ---------------------------------------------------------------------------
+
+/// A caller takes one record and closes the query, after the node has sent
+/// everything and the round has ended well. Its cursor does not say done,
+/// and a query from it gives the records the caller did not take.
+#[aerospike_macro::test]
+async fn a_caller_that_stops_reading_loses_no_record() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 3).hold(7, 2);
+    let client = client(&[&node]).await;
+    let recordset = client.query(&rounds(0), PartitionFilter::by_range(0, 16), scan()).await.expect("the query starts");
+    let mut stream = recordset.into_stream();
+    let taken = stream.next().await.expect("a record").expect("a record");
+    let digest = taken.key.expect("a key").digest();
+    let taken = (u16::from_le_bytes([digest[0], digest[1]]), digest[2]);
+    // The five records fit the queue, so the query is over by now.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stream.as_ref().close();
+    let cursor = stream.partition_filter().expect("the query is closed");
+    assert!(!cursor.done(), "one record of five was taken and the cursor says done");
+
+    let rest = run(&client, &rounds(0), cursor).await;
+    assert!(rest.cursor.done());
+    let mut all = rest.records;
+    all.push(taken);
+    assert_eq!(sorted(all), [(3, 1), (3, 2), (3, 3), (7, 1), (7, 2)]);
+}
 
 /// A callback that says stop is not called again, and the query it stopped
 /// did not fail, whatever its retry limit.
@@ -387,6 +480,177 @@ async fn an_answer_that_ends_with_an_error_is_not_complete() {
 // ---------------------------------------------------------------------------
 // Every record once, whatever the nodes do
 // ---------------------------------------------------------------------------
+
+/// What a node does to one request of a query.
+#[derive(Clone, Copy, Debug)]
+enum Trouble {
+    /// It answers in full.
+    None,
+    /// It closes the connection after this many records.
+    Cut(usize),
+    /// It says that it does not serve this partition.
+    Unserved(u16),
+    /// It ends its answer with a timeout.
+    Timeout,
+}
+
+const TROUBLES: [Trouble; 6] = [
+    Trouble::None,
+    Trouble::Cut(0),
+    Trouble::Cut(1),
+    Trouble::Cut(4),
+    Trouble::Unserved(7),
+    Trouble::Timeout,
+];
+
+const HELD: [(u16, u8); 5] = [(3, 1), (3, 2), (7, 1), (7, 2), (7, 3)];
+
+fn script(node: &Fake, troubles: &[Trouble]) {
+    node.forget_queries();
+    for trouble in troubles {
+        node.stream(match *trouble {
+            Trouble::None => Stream::Held { cut: None, unavailable: Vec::new() },
+            Trouble::Cut(records) => Stream::Held { cut: Some(records), unavailable: Vec::new() },
+            Trouble::Unserved(partition) => Stream::Held { cut: None, unavailable: vec![partition] },
+            Trouble::Timeout => Stream::Rows(vec![Row::End(TIMEOUT)]),
+        });
+    }
+}
+
+/// A master and a replica that hold the same records, and a client of both.
+async fn two_nodes() -> (Fake, Fake, Client) {
+    let (master, replica) = super::retry_steps::pair().await;
+    master.hold(3, 2).hold(7, 3);
+    replica.hold(3, 2).hold(7, 3);
+    // One client runs every case, and most of them fail a node: the limit
+    // on the errors of a node in a window would shut the nodes out.
+    let policy = ClientPolicy { max_error_rate: 0, ..client_policy() };
+    let client = client_with(&policy, &[&master, &replica]).await;
+    (master, replica, client)
+}
+
+fn in_sequence(max_retries: usize) -> QueryPolicy {
+    let mut policy = rounds(max_retries);
+    policy.base_policy.replica = aerospike::Replica::Sequence;
+    policy
+}
+
+/// Two nodes, each doing any of six things to each of its first two
+/// requests: 1296 queries. A query that has the rounds for it gives every
+/// record once and fails for nothing.
+#[aerospike_macro::test]
+async fn every_record_comes_once_whatever_the_nodes_do() {
+    let (master, replica, client) = two_nodes().await;
+    for a in TROUBLES {
+        for b in TROUBLES {
+            for c in TROUBLES {
+                for d in TROUBLES {
+                    script(&master, &[a, b]);
+                    script(&replica, &[c, d]);
+                    let outcome = run(&client, &in_sequence(4), PartitionFilter::by_range(0, 16)).await;
+                    let case = format!("master {a:?} {b:?}, replica {c:?} {d:?}");
+                    assert!(outcome.errors.is_empty(), "{case}: {:?}", outcome.errors);
+                    assert_eq!(sorted(outcome.records), HELD, "{case}");
+                    assert!(outcome.cursor.done(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The same nodes and a query without the rounds for it. It fails, and a
+/// query from its cursor goes on where it stopped: every record comes once
+/// over the queries it takes, and a cursor says done only when all came.
+#[aerospike_macro::test]
+async fn a_query_that_ran_out_of_rounds_goes_on_from_its_cursor() {
+    let (master, replica, client) = two_nodes().await;
+    for max_retries in [0, 1] {
+        for a in TROUBLES {
+            for b in TROUBLES {
+                for c in TROUBLES {
+                    script(&master, &[a, b]);
+                    script(&replica, &[c]);
+                    let case = format!("max_retries {max_retries}, master {a:?} {b:?}, replica {c:?}");
+                    let mut cursor = PartitionFilter::by_range(0, 16);
+                    let mut all = Vec::new();
+                    let mut queries = 0;
+                    while !cursor.done() {
+                        let outcome = run(&client, &in_sequence(max_retries), cursor).await;
+                        assert_eq!(outcome.cursor.done(), outcome.errors.is_empty(), "{case}: {:?}", outcome.errors);
+                        all.extend(outcome.records);
+                        cursor = outcome.cursor;
+                        queries += 1;
+                        assert!(queries < 8, "{case}: the queries do not end");
+                    }
+                    assert_eq!(sorted(all), HELD, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The same nodes and a query with a limit, page after page: no page gives
+/// more than the limit, and every record comes once over the pages.
+#[aerospike_macro::test]
+async fn pages_give_every_record_once_whatever_the_nodes_do() {
+    let (master, replica, client) = two_nodes().await;
+    for limit in [1, 2, 3] {
+        for a in TROUBLES {
+            for b in TROUBLES {
+                for c in TROUBLES {
+                    script(&master, &[a, b]);
+                    script(&replica, &[c]);
+                    let case = format!("limit {limit}, master {a:?} {b:?}, replica {c:?}");
+                    let mut policy = in_sequence(4);
+                    policy.max_records = limit;
+                    let mut cursor = PartitionFilter::by_range(0, 16);
+                    let mut all = Vec::new();
+                    let mut pages = 0;
+                    while !cursor.done() {
+                        let page = run(&client, &policy, cursor).await;
+                        assert!(page.errors.is_empty(), "{case}: {:?}", page.errors);
+                        assert!(page.records.len() as u64 <= limit, "{case}: {:?}", page.records);
+                        all.extend(page.records);
+                        cursor = page.cursor;
+                        pages += 1;
+                        assert!(pages < 16, "{case}: the pages do not end");
+                    }
+                    assert_eq!(sorted(all), HELD, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A query that gives its records to a callback, on the same nodes: every
+/// record once, and it ends well.
+#[aerospike_macro::test]
+async fn a_callback_gets_every_record_once_whatever_the_nodes_do() {
+    let (master, replica, client) = two_nodes().await;
+    for a in TROUBLES {
+        for b in TROUBLES {
+            for c in TROUBLES {
+                script(&master, &[a, b]);
+                script(&replica, &[c]);
+                let case = format!("master {a:?} {b:?}, replica {c:?}");
+                let got = Arc::new(Mutex::new(Vec::new()));
+                let seen = got.clone();
+                let mut handle = client
+                    .query_foreach(&in_sequence(4), PartitionFilter::by_range(0, 16), scan(), move |row| {
+                        let digest = row.expect("a record").key.expect("a key").digest();
+                        seen.lock().unwrap().push((u16::from_le_bytes([digest[0], digest[1]]), digest[2]));
+                        async { true }
+                    })
+                    .await
+                    .expect("the query starts");
+                let ended = handle.wait().await;
+                assert!(ended.is_ok(), "{case}: {ended:?}");
+                assert_eq!(sorted(got.lock().unwrap().clone()), HELD, "{case}");
+                assert!(handle.partition_filter().expect("the query is over").done(), "{case}");
+            }
+        }
+    }
+}
 
 /// A page whose first round was cut, read by a caller that takes its
 /// records after the second round began. The caller took every record of

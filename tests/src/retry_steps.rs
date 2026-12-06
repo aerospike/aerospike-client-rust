@@ -533,6 +533,14 @@ impl Fake {
         self.seen.lock().unwrap().clear();
     }
 
+    /// Drops what is left of the answers scripted for queries, and what the
+    /// queries asked for.
+    pub(super) fn forget_queries(&self) {
+        let mut script = self.script.lock().unwrap();
+        script.streams.clear();
+        script.queries.clear();
+    }
+
     pub(super) fn accepted(&self) -> usize {
         self.accepted.load(Ordering::SeqCst)
     }

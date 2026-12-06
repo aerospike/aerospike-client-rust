@@ -21,7 +21,7 @@ fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
 on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `commands/error_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
+`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `commands/error_rules.rs`, `query/round_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
@@ -407,6 +407,49 @@ the server holds that record until the transaction's deadline. And a transaction
 forward failed is committed; a second commit sends nothing and the server finishes the roll, as
 in the Java client.
 
+### Query and scan (`aerospike-core/src/query/round_rules.rs`, `partition_tracker.rs`, the executor in `client.rs`)
+
+A query or a scan asks every node for its partitions, and asks again, in another round, for the
+partitions a node failed on or did not serve. Its cursor (`PartitionFilter`) says where each
+partition stands and whether everything was read. What follows a round, how many records each
+node may return, whether a range of partitions exists and how far the cursor of a partition may
+move are functions of plain values in `round_rules.rs`. `PartitionTracker` holds the state and
+calls them. The Java client's `PartitionTracker` is the reference for the rounds. The cursor is
+this client's own: it moves as the caller takes records, not as they arrive. The tests named
+`query_steps::` are in `tests/src/query_steps.rs`, on the fake nodes of `retry_steps`: a fake
+holds records by partition and answers a query with the ones asked for, each partition from
+where the request resumes it, or it closes the connection in the middle, says that it does not
+serve a partition, or ends its answer with an error. It keeps what every request asked for. No
+server is needed.
+
+| Property | Harness or test |
+| --- | --- |
+| A range of partitions is taken when it has a partition and ends within the namespace, and the check wraps for no input | `a_range_fits_when_its_end_is_a_partition`, tests `a_range_is_refused_when_it_passes_the_last_partition`, `query_steps::a_range_past_the_last_partition_is_refused` |
+| The shares of the nodes add up to the records the query may return, and no node is asked for none | `the_shares_add_up_to_the_limit` (one to four nodes, any limit), test `the_shares_of_the_nodes_add_up_to_the_limit` |
+| The cursor says a query is over only after a round in which no node failed and every partition was served, and that everything was read only for a query with no limit | `only_a_clean_round_ends_a_query_for_good` |
+| A query makes at most `max_retries` rounds after the first | `the_rounds_of_a_query_are_bounded`, test `query_steps::the_rounds_of_a_query_are_bounded` |
+| The records left for the next round are the limit less what the rounds returned, and a query with a limit never runs a round without one | `a_limit_is_never_lost_between_rounds` |
+| The cursor of a partition is at the end of the records taken without a gap, in whatever order they are taken, and passes each once | test `the_cursor_follows_the_records_taken_without_a_gap` (every order of six records), `a_record_the_cursor_has_passed_is_ignored` |
+| Every record comes once and the query fails for nothing, whatever two nodes do to their first two requests each (answer, close after 0, 1 or 4 records, not serve a partition, time out) | tests `query_steps::every_record_comes_once_whatever_the_nodes_do` (1296 queries), `a_callback_gets_every_record_once_whatever_the_nodes_do` (216) |
+| A query that ran out of rounds leaves a cursor that is not done, and queries from it give every record once; a cursor says done only when all came | test `query_steps::a_query_that_ran_out_of_rounds_goes_on_from_its_cursor` (432 cases) |
+| No page gives more than its limit, also when a node sends more, and the pages give every record once | tests `query_steps::pages_give_every_record_once`, `pages_give_every_record_once_whatever_the_nodes_do` (648 cases), `a_page_never_gives_more_than_its_limit` |
+| A record the caller takes after another round began still moves the cursor, so a later page does not give it again | test `query_steps::a_record_taken_after_another_round_began_is_not_given_again` |
+| A page asks only the nodes that may have more records | test `query_steps::a_page_asks_only_the_nodes_that_may_have_more` |
+| Another round follows the server's timeout, an index that is not there or not readable and a partition that is not served; any other code ends the query with the node's own error; a Top-K goes on after the timeout alone | tests `a_query_goes_on_after_the_codes_the_java_client_goes_on_after`, `the_codes_another_round_follows`, `query_steps::a_query_goes_on_after_some_codes_and_ends_with_the_others` |
+| A round after a cut asks for each partition after the last record that came; a partition a node does not serve is asked of the next replica, and only that partition | tests `query_steps::a_round_after_a_cut_resumes_after_the_last_record`, `a_partition_a_node_does_not_serve_is_asked_of_the_next` |
+| The cursor of a query that a node refused, whose node task died, or whose answer ended with an error is not done, and a query from it reads the rest; a query whose node task died asks no node again | tests `query_steps::a_query_a_node_refused_is_not_done`, `a_query_whose_node_task_died_ends_and_is_not_done`, `an_answer_that_ends_with_an_error_is_not_complete` |
+| A callback query that a node refused ends with that error; a callback that stopped its query is not called again and the query did not fail | tests `query_steps::a_callback_query_a_node_refused_ends_with_the_error`, `a_callback_that_stops_the_query_is_not_called_again` |
+| A caller that stops reading loses no record: the cursor is behind what had come from the nodes and was not taken | test `query_steps::a_caller_that_stops_reading_loses_no_record` |
+| A background query that failed is in doubt when a request was sent and not answered, or when another node took the job | test `query_steps::a_background_query_that_may_have_started_is_in_doubt` |
+
+The proofs and the tests were checked against 41 mutants. Among them are the faults that were
+fixed, put back, one mutant or more each. The others break each rule of `round_rules.rs`, the
+three conditions of a clean round, the position a round resumes from, the mark of a cursor that
+is behind its caller, the limit of a page, and each code another round follows. The 10 mutants
+of what Kani states each fail their harness. One survives and is equal to the code: after a page
+that needed a second round the cursor is told to ask every partition again, and every partition
+that was not read to its end is marked for that on its own already.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -510,7 +553,7 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   that size; the code does not depend on the counts.
 - The retry loops themselves. The rules are proved for every input; that the two loops ask them
   the right questions is tested on fake nodes, for the budgets named above. The rounds of a query
-  or a scan (`PartitionTracker`) spend their retries by their own count and are not covered here.
+  or a scan (`PartitionTracker`) spend their retries by their own count: see "Query and scan".
   That a query stream gets one try in the single-record loop is proved as a rule and has no
   fake-node test: the integration suite runs it against a server.
 - Timings beyond a margin. The fake-node tests allow 250 ms for a loaded machine, so they show
@@ -538,6 +581,14 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   Requests the generator does not draw are not checked: an aggregation query, a Top-K query (its
   own tests check its two fields), a query that resumes with a `WHERE` clause compiled by the
   server, the vector expressions, and an expression deeper than the filters drawn.
+- The rounds of a query against every cluster. The rules are proved for every input; that the
+  tracker asks them the right questions is tested on two fake nodes, for two requests of
+  trouble each. More nodes, more rounds, a partition map that changes between two rounds, a
+  query on a secondary index (its cursor also carries the value a record was found by) and a
+  Top-K query are not enumerated; the integration suite runs them against a server. The rule of
+  the cursor has an exhaustive test and no proof: the solver does not finish it on a `Vec`.
+  Several callers that take the records of one query side by side are tested by the unit tests
+  of the tracker, not on fake nodes.
 - That the server takes a request the reader here takes. The reader is the wire format as the
   client and the protocol documents state it; the integration suite is what runs the requests.
 - The five early returns of the single-record loop (a request that cannot be built, a namespace

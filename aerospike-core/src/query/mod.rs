@@ -53,6 +53,7 @@ mod partition_tracker;
 #[doc(hidden)]
 pub mod plan;
 mod recordset;
+mod round_rules;
 #[cfg(feature = "lua")]
 mod result_set;
 mod sink;

@@ -19,6 +19,10 @@ use parking_lot::Mutex;
 
 use std::sync::{Arc, OnceLock};
 
+/// Where a record stands in its partition: its digest and, for a query on
+/// a secondary index, the value it was found by.
+pub type Position = ([u8; 20], Option<u64>);
+
 /// One partition's slot in a filter's range: empty until the partition first
 /// needs state, which is a record delivered, a cursor committed, or an entry
 /// loaded from a saved cursor. An empty slot reads as a fresh status: retry
@@ -85,7 +89,7 @@ pub struct PartitionStatus {
     /// Consumed-out-of-order stamps waiting for the gap below them to close:
     /// `(seq, digest, bval)`, sorted by `seq`. Empty whenever a single
     /// consumer drains the stream in order.
-    pub(crate) pending: Vec<(u32, [u8; 20], Option<u64>)>,
+    pub(crate) pending: Vec<(u32, Position)>,
     /// The last record of this partition stamped for the record channel,
     /// with its bval: where a later round of the *same* run resumes.
     /// Everything up to it is queued or consumed, so resuming after it

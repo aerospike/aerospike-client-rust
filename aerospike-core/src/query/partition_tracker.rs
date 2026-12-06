@@ -22,7 +22,9 @@ use crate::policy::Replica;
 use crate::policy::StreamPolicy;
 use crate::query::NodePartitions;
 use crate::query::PartitionFilter;
+use crate::query::round_rules::{self, Cursor, Round, Verdict};
 use crate::query::PartitionSlot;
+use crate::query::PartitionStatus;
 use crate::Node;
 
 use aerospike_rt::time::{Duration, Instant};
@@ -198,31 +200,19 @@ impl TrackerShared {
             return; // a leftover from an earlier round; its range was re-queried
         }
 
-        if seq == ps.consumed + 1 {
-            ps.consumed = seq;
-            ps.digest = Some(digest);
+        let PartitionStatus {
+            consumed,
+            pending,
+            digest: cursor,
+            bval: cursor_bval,
+            ..
+        } = &mut *ps;
+        round_rules::consume(consumed, pending, seq, (digest, bval), |(digest, bval)| {
+            *cursor = Some(digest);
             if bval.is_some() {
-                ps.bval = bval;
+                *cursor_bval = bval;
             }
-            // Anything parked contiguously above this seq commits with it.
-            while ps
-                .pending
-                .first()
-                .is_some_and(|&(s, ..)| s == ps.consumed + 1)
-            {
-                let (s, d, b) = ps.pending.remove(0);
-                ps.consumed = s;
-                ps.digest = Some(d);
-                if b.is_some() {
-                    ps.bval = b;
-                }
-            }
-        } else if seq > ps.consumed {
-            // Out of order: park until the gap beneath it closes.
-            let at = ps.pending.partition_point(|&(s, ..)| s < seq);
-            ps.pending.insert(at, (seq, digest, bval));
-        }
-        // seq <= consumed cannot happen: each entry is delivered exactly once.
+        });
     }
 
     /// The cursor as it stands, for a caller resuming a later scan/query.
@@ -341,9 +331,11 @@ impl PartitionTracker {
             )));
         }
 
-        // `begin` is below the number of partitions here, so the
-        // subtraction cannot wrap; adding the two could, for a huge count.
-        if partition_filter.count > node::PARTITIONS - partition_filter.begin {
+        if !round_rules::range_fits(
+            partition_filter.begin,
+            partition_filter.count,
+            node::PARTITIONS,
+        ) {
             return Err(Error::invalid_argument(format!(
                 "Invalid partition range ({},{})",
                 partition_filter.begin, partition_filter.count
@@ -622,29 +614,13 @@ impl PartitionTracker {
 
         self.shared.record_count.store(0, Ordering::Relaxed);
 
+        // Distribute max_records across nodes. With fewer records than
+        // nodes each node is asked for one, and the excess is filtered out
+        // as the records come from the servers.
         let max_records = self.shared.max_records.load(Ordering::Relaxed);
         if max_records > 0 {
-            if max_records >= node_size as u64 {
-                // Distribute max_records across nodes.
-                let max = max_records / node_size as u64;
-                let rem = max_records - (max * node_size as u64);
-
-                for (i, np) in list.iter_mut().enumerate() {
-                    if (i as u64) < rem {
-                        np.record_max = max + 1;
-                    } else {
-                        np.record_max = max;
-                    }
-                }
-            } else {
-                // If max_records < nodeSize, the retry = true, ensure each node receives at least one max record
-                // allocation and filter out excess records when receiving records from the server.
-                for np in &mut list {
-                    np.record_max = 1;
-                }
-
-                // Track records returned for this iteration.
-                self.shared.record_count.store(0, Ordering::Relaxed);
+            for (i, np) in list.iter_mut().enumerate() {
+                np.record_max = round_rules::share(max_records, node_size as u64, i as u64);
             }
         }
 
@@ -706,54 +682,62 @@ impl PartitionTracker {
         // declare the scan done: its partitions still hold undelivered
         // records, and the cursor's `done` flag is a promise that a resume
         // has nothing left to fetch.
-        if !timed_out && !faulted && parts_unavailable == 0 {
-            let pf = &self.shared.partition_filter;
-            if max_records == 0 {
-                pf.retry.store(false, Ordering::Relaxed);
-                pf.done.store(true, Ordering::Relaxed);
-            } else if self.iteration > 1 {
-                // A round after the first runs only the partitions marked for it. When it
-                // succeeds, the nodes of the first round still need to be retried if partition
-                // state is reused in the next scan/query command.
-                // Force retry on all node partitions.
-                pf.retry.store(true, Ordering::Relaxed);
-                pf.done.store(false, Ordering::Relaxed);
-            } else {
-                // Server version >= 6.0 will return all records for each node up to
-                // that node's max. If node's record count reached max, there still
-                // may be records available for that node.
-                let mut done = true;
+        let round = Round {
+            clean: !timed_out && !faulted && parts_unavailable == 0,
+            max_records,
+            records: record_count,
+            iteration: self.iteration,
+            max_retries: policy.max_retries(),
+        };
+        let left = match round.verdict() {
+            Verdict::Over(cursor) => {
+                let pf = &self.shared.partition_filter;
+                match cursor {
+                    Cursor::Done => {
+                        pf.retry.store(false, Ordering::Relaxed);
+                        pf.done.store(true, Ordering::Relaxed);
+                    }
+                    // A round after the first runs only the partitions marked for it. When it
+                    // succeeds, the nodes of the first round still need to be retried if partition
+                    // state is reused in the next scan/query command.
+                    // Force retry on all node partitions.
+                    Cursor::AskAll => {
+                        pf.retry.store(true, Ordering::Relaxed);
+                        pf.done.store(false, Ordering::Relaxed);
+                    }
+                    // Server version >= 6.0 will return all records for each node up to
+                    // that node's max. If node's record count reached max, there still
+                    // may be records available for that node.
+                    Cursor::ByNode => {
+                        let mut done = true;
 
-                for np in &self.node_partitions_list {
-                    if np.record_count + np.disallowed_count >= np.record_max {
-                        Self::mark_retry(np);
-                        done = false;
-                    } else {
-                        Self::mark_read(np);
+                        for np in &self.node_partitions_list {
+                            if np.record_count + np.disallowed_count >= np.record_max {
+                                Self::mark_retry(np);
+                                done = false;
+                            } else {
+                                Self::mark_read(np);
+                            }
+                        }
+
+                        pf.retry.store(false, Ordering::Relaxed);
+                        pf.done.store(done, Ordering::Relaxed);
                     }
                 }
-
-                pf.retry.store(false, Ordering::Relaxed);
-                pf.done.store(done, Ordering::Relaxed);
+                return Ok(true);
             }
-            return Ok(true);
-        }
-
-        if max_records > 0 && record_count >= max_records {
-            return Ok(true);
-        }
-
-        // Check if limits have been reached. `max_retries` rounds follow the
-        // first, so 0 is one round: what it means to a single-record command
-        // and a batch, and to the Java and Go trackers. (It was skipped at 0,
-        // which made 0 the one setting with no limit: a query with no total
-        // timeout then retried for ever.)
-        if self.iteration > policy.max_retries() {
-            return Err(self.exhausted(Error::max_retries_exceeded(format!(
-                "Max retries exceeded: {}",
-                policy.max_retries()
-            ))));
-        }
+            Verdict::Filled => return Ok(true),
+            // (A limit of 0 was skipped once, which made 0 the one setting
+            // with no limit: a query with no total timeout then retried for
+            // ever.)
+            Verdict::OutOfRounds => {
+                return Err(self.exhausted(Error::max_retries_exceeded(format!(
+                    "Max retries exceeded: {}",
+                    policy.max_retries()
+                ))));
+            }
+            Verdict::Another { max_records } => max_records,
+        };
 
         if let Some(deadline) = self.deadline {
             // Check for total timeout.
@@ -783,9 +767,7 @@ impl PartitionTracker {
 
         // Prepare for next iteration.
         if max_records > 0 {
-            self.shared
-                .max_records
-                .store(max_records - record_count, Ordering::Relaxed);
+            self.shared.max_records.store(left, Ordering::Relaxed);
         }
 
         self.iteration += 1;

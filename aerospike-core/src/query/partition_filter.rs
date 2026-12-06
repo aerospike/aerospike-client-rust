@@ -264,7 +264,7 @@ impl<'de> Deserialize<'de> for PartitionFilter {
             partitions,
         } = FilterRepr::deserialize(deserializer)?;
 
-        if count == 0 || begin >= node::PARTITIONS || count > node::PARTITIONS - begin {
+        if !crate::query::round_rules::range_fits(begin, count, node::PARTITIONS) {
             return Err(D::Error::custom(format!(
                 "invalid partition range ({begin},{count})"
             )));
