@@ -695,3 +695,27 @@ async fn a_query_whose_stream_is_dropped_ends() {
     assert_eq!(held.strong_count(), 0, "the query still runs, with nobody to read it");
     assert!(idle(), "the query still holds a connection: {:?}", node_of_client.pool_gauges());
 }
+
+// ---------------------------------------------------------------------------
+// A client that is dropped while it connects
+// ---------------------------------------------------------------------------
+
+/// `Client::new` whose future is dropped while it waits for the first
+/// answer of its seed leaves nothing behind. The tends that find the
+/// cluster run on a task of their own and go on to their end, which the
+/// client's timeout bounds; after that the node is not asked again and no
+/// connection to it is opened.
+#[aerospike_macro::test]
+async fn a_client_dropped_while_it_connects_leaves_nothing_behind() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    // The first question is not answered: the client gives it 1000 ms.
+    node.info_pieces(&[Piece::Wait(1)]);
+    dropped_after(100, Client::new(&client_policy(), &vec![node.host()])).await;
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (asked, accepted) = (node.asked("").len(), node.accepted());
+    // Four tend intervals of a client that was left running.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(node.asked("").len(), asked, "the node is still asked: {:?}", node.asked(""));
+    assert_eq!(node.accepted(), accepted, "connections are still opened");
+}
