@@ -149,6 +149,37 @@ async fn a_batch_that_no_node_can_take_keeps_its_rows() {
     assert!(ops[2].record().is_some() && ops[3].record().is_some());
 }
 
+/// A batch whose request cannot be built is not sent: the call fails with
+/// the reason, every row carries it, and no write of it is in doubt. The
+/// connection that was taken for it carried nothing and goes back to the
+/// pool. Here the rows write a vector and the node is of a server that
+/// takes none, which the client finds when the request is built.
+#[aerospike_macro::test]
+async fn a_batch_whose_request_cannot_be_built_is_not_sent() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops: Vec<BatchOperation> = keys(3)
+        .iter()
+        .map(|key| {
+            let vector = aerospike::Value::Vector(aerospike::Vector::float32(vec![1.0, 2.0]));
+            let ops = vec![operations::put(&aerospike::Bin::new("v", vector))];
+            BatchOperation::write(&BatchWritePolicy::default(), key.clone(), ops)
+        })
+        .collect();
+    // Retries would change nothing: the request is the same each time.
+    let err = client.batch(&batch_budget(3, 0, 0, 0), &mut ops).await.expect_err("the request is not built");
+    assert!(err.to_string().contains("Vector is not supported"), "{err}");
+    assert!(!err.in_doubt(), "nothing was sent: {err}");
+    for (row, op) in ops.iter().enumerate() {
+        let of_row = op.error().unwrap_or_else(|| panic!("row {row} has no error"));
+        assert!(of_row.to_string().contains("Vector is not supported"), "row {row}: {of_row}");
+        assert!(!op.in_doubt(), "row {row} was not sent and is in doubt");
+    }
+    assert_eq!(node.batch_rows(), Vec::<usize>::new(), "a batch was sent");
+    let gauges = client.nodes()[0].pool_gauges();
+    assert_eq!((gauges.total, gauges.in_pool), (1, 1), "the connection is not back in the pool");
+}
+
 // ---------------------------------------------------------------------------
 // The end of an answer
 // ---------------------------------------------------------------------------

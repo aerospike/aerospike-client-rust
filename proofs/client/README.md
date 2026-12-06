@@ -478,6 +478,7 @@ is needed.
 | The first try carries every row; a later one carries them all only when it goes to the same node and none was answered | `a_try_carries_every_row_only_when_none_is_settled`, test `the_rows_of_a_try` |
 | Every row comes back at its place with its key and the outcome its node gave, no answered row is sent again, the hook is given every row once with the outcome the row keeps, and the call fails exactly when a node failed for good: two nodes with two rows each, every pair of twelve things a node can do with them (answer, close after 0, 1 or 2 rows, refuse a row, refuse the batch for good or for now, before or after a row, leave a row out, answer a row twice, answer a row it was not sent), two replica policies, the nodes in turn and at once, with a hook and without | test `batch_steps::every_row_comes_back_with_one_outcome_whatever_the_nodes_do` (1152 batches) |
 | A batch no key of which has a node fails and gives its rows back, each with the reason; with one key that has a node it is sent and does not fail for the others | test `batch_steps::a_batch_that_no_node_can_take_keeps_its_rows`, `a_batch_with_no_group_sent_nothing` |
+| A batch whose request cannot be built is not sent: the call and every row carry the reason, no write of it is in doubt, and the connection taken for it goes back to the pool | test `batch_steps::a_batch_whose_request_cannot_be_built_is_not_sent` |
 | A batch that a node refused fails with the node's code, and so do the rows not yet answered, whatever the code; one refused by an overloaded node is tried again | tests `batch_steps::a_batch_that_a_node_refused_fails_with_the_code_of_the_node`, `a_batch_that_an_overloaded_node_refused_is_tried_again` |
 | A row left out of an answer that ended well has an error that says so and names the node, in doubt only when an earlier request carried it | test `batch_steps::a_row_that_a_node_left_out_of_its_answer_says_so` |
 | A row that was answered is not sent again, to the same node or to a replica | tests `batch_steps::a_row_that_was_answered_is_not_sent_again`, `a_row_that_was_answered_is_not_sent_to_another_node` |
@@ -725,8 +726,11 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   record is then rolled forward or back is the server's part and the transaction tests'.
 - The steps of a transaction against a server. The rules are proved for every state and outcome;
   that the client asks them the right questions is tested on fake nodes, and on a server for the
-  reads a commit verifies. A batch of rolls that cannot be built at all has no test: its rows
-  take the in-doubt flag of the failure, which is not in doubt.
+  reads a commit verifies. A batch of rolls that cannot be built has no test of its own: its
+  request holds no value of the caller, so it fails to build only past the largest buffer, with
+  some five million writes of one node. It ends as every batch that cannot be built does, which
+  `batch_steps::a_batch_whose_request_cannot_be_built_is_not_sent` holds: rows that are not in
+  doubt.
 - A command of a transaction whose future is dropped after its request was sent. It is no longer
   counted as running, and what it wrote is not among the writes the commit rolls.
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
