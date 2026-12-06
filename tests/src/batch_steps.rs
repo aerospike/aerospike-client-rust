@@ -344,6 +344,39 @@ async fn a_batch_cut_off_by_its_deadline_does_not_leave_its_connection() {
 }
 
 // ---------------------------------------------------------------------------
+// A node that fails beside one that answers
+// ---------------------------------------------------------------------------
+
+/// A node that fails does not stop the batch for the other nodes, in either
+/// `Concurrency` and whatever `respond_all_keys` says: that setting is for
+/// the server and its rows. The call fails, and the rows of the node that
+/// answered have their records.
+#[aerospike_macro::test]
+async fn a_node_that_fails_does_not_stop_the_batch_for_the_others() {
+    let (even, odd) = halves().await;
+    let client = client(&[&even, &odd]).await;
+    for concurrency in [Concurrency::Sequential, Concurrency::Parallel] {
+        for respond_all_keys in [true, false] {
+            let case = format!("{concurrency:?}, respond_all_keys {respond_all_keys}");
+            let mut policy = batch_budget(0, 1000, 0, 0);
+            policy.concurrency = concurrency;
+            policy.respond_all_keys = respond_all_keys;
+            let mut keys = keys_of_half(false, 2);
+            keys.extend(keys_of_half(true, 2));
+            let mut ops = reads(&keys);
+            even.forget();
+            odd.forget();
+            even.then(Act::Close);
+            odd.then(Act::Found);
+            client.batch(&policy, &mut ops).await.expect_err(&case);
+            assert_eq!((even.tries(), odd.tries()), (1, 1), "{case}");
+            assert!(ops[..2].iter().all(|op| op.error().is_some()), "{case}");
+            assert!(ops[2..].iter().all(|op| op.record().is_some()), "{case}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A hook that panics
 // ---------------------------------------------------------------------------
 
