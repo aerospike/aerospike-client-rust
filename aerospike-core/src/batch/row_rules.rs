@@ -98,6 +98,135 @@ pub const fn carry(first: bool, same_node: bool, any_settled: bool) -> Carry {
     }
 }
 
+/// Whether the next try of a batch on a strong-consistency namespace goes
+/// to the next replica. Under `linearize` a try that timed out reads the
+/// same replica again; the next one is taken only when the node could not
+/// be reached.
+pub const fn advance_sc(linearize: bool, node_unavailable: bool) -> bool {
+    !linearize || node_unavailable
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    const ROWS: usize = 3;
+    const TRIES: usize = 3;
+    const MESSAGES: usize = 4;
+
+    /// How a try ended.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ended {
+        /// The answer ended well.
+        Well,
+        /// The try may be made again.
+        Again,
+        /// The command fails.
+        Failed,
+    }
+
+    /// A batch command of three rows and up to three tries, against a node
+    /// that answers with any messages at all. Whatever the node does: a row
+    /// that has its outcome is not sent again, an outcome is never replaced,
+    /// an answer is only taken for a row the try carried, and when the
+    /// command ends every row has one outcome.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn every_row_gets_one_outcome_and_is_not_sent_after_it() {
+        let same_node: bool = kani::any();
+        // The try that gave a row its outcome, from 1; 0 is no outcome.
+        let mut outcome = [0usize; ROWS];
+        let mut sent = [0usize; ROWS];
+        let mut ended = Ended::Again;
+        let mut tries = 0;
+        while tries < TRIES && ended == Ended::Again {
+            tries += 1;
+            let any_settled = outcome.iter().any(|at| *at != 0);
+            let carried: [bool; ROWS] = match carry(tries == 1, same_node, any_settled) {
+                Carry::Whole => [true; ROWS],
+                Carry::Unsettled => [outcome[0] == 0, outcome[1] == 0, outcome[2] == 0],
+            };
+            for row in 0..ROWS {
+                if carried[row] {
+                    assert!(outcome[row] == 0, "a row that has its outcome is sent again");
+                    sent[row] += 1;
+                }
+            }
+            // The answer: any messages, cut anywhere.
+            ended = Ended::Again;
+            let cut: usize = kani::any();
+            let mut read = 0;
+            while read < MESSAGES && read < cut {
+                read += 1;
+                let (last, ok, index): (bool, bool, usize) = (kani::any(), kani::any(), kani::any());
+                match message(last, ok) {
+                    Message::End => {
+                        ended = Ended::Well;
+                        break;
+                    }
+                    Message::Refused => {
+                        ended = if kani::any() { Ended::Again } else { Ended::Failed };
+                        break;
+                    }
+                    Message::Row => {
+                        // A row the try did not carry is not a row of the request.
+                        if index >= ROWS || !carried[index] {
+                            ended = Ended::Failed;
+                            break;
+                        }
+                        match place(settled(outcome[index] != 0, false)) {
+                            Place::Twice => {
+                                ended = Ended::Failed;
+                                break;
+                            }
+                            Place::Take => {
+                                assert!(outcome[index] == 0, "an outcome is replaced");
+                                outcome[index] = tries;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The command ends: the rows that are left take what ended it.
+        for row in 0..ROWS {
+            if !settled(outcome[row] != 0, false) {
+                outcome[row] = tries;
+            }
+            assert!(outcome[row] >= 1 && outcome[row] <= tries);
+            // A row is carried by every try up to the one that settled it,
+            // and by none after.
+            assert!(sent[row] <= outcome[row]);
+        }
+    }
+
+    /// A last message is never taken for a row, and a message that is not
+    /// the last is always one.
+    #[kani::proof]
+    fn a_last_message_names_no_row() {
+        let (last, ok): (bool, bool) = (kani::any(), kani::any());
+        assert_eq!(message(last, ok) == Message::Row, !last);
+        assert_eq!(message(last, ok) == Message::Refused, last && !ok);
+    }
+
+    /// The first try carries every row. A later try carries them all only
+    /// when none has its outcome.
+    #[kani::proof]
+    fn a_try_carries_every_row_only_when_none_is_settled() {
+        let (first, same_node, any_settled): (bool, bool, bool) = (kani::any(), kani::any(), kani::any());
+        let whole = carry(first, same_node, any_settled) == Carry::Whole;
+        if first {
+            assert!(whole);
+        } else if whole {
+            assert!(same_node && !any_settled);
+        }
+        // A replica policy that walks the replicas routes every later try anew.
+        if !first && !same_node {
+            assert!(!whole);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +268,13 @@ mod tests {
         assert_eq!(carry(false, true, true), Carry::Unsettled);
         assert_eq!(carry(false, false, false), Carry::Unsettled);
         assert_eq!(carry(false, false, true), Carry::Unsettled);
+    }
+
+    /// Java `BatchCommand.prepareRetry`.
+    #[test]
+    fn the_next_replica_of_a_strong_consistency_namespace() {
+        assert!(advance_sc(false, false) && advance_sc(false, true));
+        assert!(advance_sc(true, true));
+        assert!(!advance_sc(true, false));
     }
 }

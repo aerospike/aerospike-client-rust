@@ -21,7 +21,7 @@ fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
 on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `commands/error_rules.rs`, `query/round_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
+`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `commands/error_rules.rs`, `query/round_rules.rs`, `batch/row_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
@@ -450,6 +450,47 @@ of what Kani states each fail their harness. One survives and is equal to the co
 that needed a second round the cursor is told to ask every partition again, and every partition
 that was not read to its end is marked for that on its own already.
 
+### Batch (`aerospike-core/src/batch/row_rules.rs`, `batch_executor.rs`, `commands/batch_operate_command.rs`)
+
+A batch is split by node. Each node is sent its rows in one request and answers them one by
+one, in any order, then ends its answer; the rows of a node that failed are sent again, to the
+same node or to the next replica. The caller's rows travel through all of that and come back,
+each with a record or an error. What a message of an answer is, when a row has its outcome,
+whether an answer for a row is taken, which rows a try carries and when a batch sent nothing are
+functions of plain values in `row_rules.rs`. The executor and the batch command hold the rows
+and call them. The Java client's `BatchCommand` is the reference, but for the rows a try
+carries: that client sends an answered row again when a try goes back to the same node, and
+this one never does. The tests named `batch_steps::` are in `tests/src/batch_steps.rs`, on the
+fake nodes of `retry_steps`: a fake answers a batch with the rows a test gives it (a row that is
+found, a row with a result code, a last message with a result code), closes the connection in
+the middle, or stops sending. It keeps the number of rows of every batch it received. No server
+is needed.
+
+| Property | Harness or test |
+| --- | --- |
+| Whatever a node answers, in three tries of three rows: a row that has its outcome is not sent again, no outcome is replaced, an answer is taken only for a row the try carried, and every row ends with one outcome | `every_row_gets_one_outcome_and_is_not_sent_after_it` |
+| A last message is never the answer for a row, and it refuses the batch exactly when its code is not OK | `a_last_message_names_no_row`, test `the_kinds_of_message` |
+| The first try carries every row; a later one carries them all only when it goes to the same node and none was answered | `a_try_carries_every_row_only_when_none_is_settled`, test `the_rows_of_a_try` |
+| Every row comes back at its place with its key and the outcome its node gave, no answered row is sent again, the hook is given every row once with the outcome the row keeps, and the call fails exactly when a node failed for good: two nodes with two rows each, every pair of twelve things a node can do with them (answer, close after 0, 1 or 2 rows, refuse a row, refuse the batch for good or for now, before or after a row, leave a row out, answer a row twice, answer a row it was not sent), two replica policies, the nodes in turn and at once, with a hook and without | test `batch_steps::every_row_comes_back_with_one_outcome_whatever_the_nodes_do` (1152 batches) |
+| A batch no key of which has a node fails and gives its rows back, each with the reason; with one key that has a node it is sent and does not fail for the others | test `batch_steps::a_batch_that_no_node_can_take_keeps_its_rows`, `a_batch_with_no_group_sent_nothing` |
+| A batch that a node refused fails with the node's code, and so do the rows not yet answered, whatever the code; one refused by an overloaded node is tried again | tests `batch_steps::a_batch_that_a_node_refused_fails_with_the_code_of_the_node`, `a_batch_that_an_overloaded_node_refused_is_tried_again` |
+| A row left out of an answer that ended well has an error that says so and names the node, in doubt only when an earlier request carried it | test `batch_steps::a_row_that_a_node_left_out_of_its_answer_says_so` |
+| A row that was answered is not sent again, to the same node or to a replica | tests `batch_steps::a_row_that_was_answered_is_not_sent_again`, `a_row_that_was_answered_is_not_sent_to_another_node` |
+| A row answered twice fails the batch and keeps its first answer | test `batch_steps::a_row_answered_twice_fails_the_batch` |
+| A hook that panics takes its caller with it, the nodes asked in turn or at once | test `batch_steps::a_hook_that_panics_panics_its_caller` |
+| A batch cut off by its deadline in the middle of an answer does not leave that connection to the next batch | test `batch_steps::a_batch_cut_off_by_its_deadline_does_not_leave_its_connection` |
+| The rows of a retry are grouped by node, each row in one group, the rows not sent after them | tests `regroup_random_assignments_keep_every_invariant` and the other `regroup_` tests |
+| On a strong-consistency namespace the next try goes to the next replica, but under linearized reads only when the node could not be reached | test `the_next_replica_of_a_strong_consistency_namespace` |
+
+The proofs and the tests were checked against 30 mutants. Among them are the six faults that
+were fixed, put back, one mutant or more each. The others break each rule of `row_rules.rs` and
+each place the batch command asks one. The 7 mutants of what Kani states each fail their
+harness. Two survive. One sends the rows of a retry under `Replica::Master` to the node the
+partition map names now, where the code sends them to the node of the first try: the two are
+the same node while the map does not change, and no fake changes it between two tries. The
+other turns the rule of the next replica of a strong-consistency namespace around where the
+batch command asks it: the rule has its unit test, and the fakes have no such namespace.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -589,6 +630,15 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   the cursor has an exhaustive test and no proof: the solver does not finish it on a `Vec`.
   Several callers that take the records of one query side by side are tested by the unit tests
   of the tracker, not on fake nodes.
+- The rows of a batch against every cluster. The rules are proved for every input, and a model
+  of one command for every answer of three rows in three tries; that the batch command follows
+  the model is tested on two fake nodes with two rows each. More rows, more nodes, a partition
+  map that changes between two tries, compressed answers and the batch commands of a
+  transaction (verify and roll) are not enumerated; the integration suite runs them against a
+  server.
+- A batch whose future is dropped. The rows travel through the client while the call runs, so
+  the caller's operations are left without them; the documentation says so. With the nodes
+  asked at once, the requests already sent go on in their tasks and their writes are applied.
 - That the server takes a request the reader here takes. The reader is the wire format as the
   client and the protocol documents state it; the integration suite is what runs the requests.
 - The five early returns of the single-record loop (a request that cannot be built, a namespace

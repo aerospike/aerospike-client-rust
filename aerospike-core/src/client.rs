@@ -856,6 +856,10 @@ impl Client {
     /// When a batch is tried again, only the rows that have no answer yet
     /// are sent again.
     ///
+    /// The rows travel through the client while the call runs. Dropping the
+    /// returned future before it completes leaves `ops` without them: build
+    /// the operations again before another call.
+    ///
     /// # Performance
     ///
     /// If key routing assigns only a single key to a specific cluster node, the client automatically

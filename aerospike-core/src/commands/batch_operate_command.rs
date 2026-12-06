@@ -418,11 +418,13 @@ impl BatchOperateCommand {
                 // (a client timeout under Linearize must re-read the same
                 // replica).
                 sequence_ap += 1;
-                if !matches!(
-                    self.policy.base_policy.read_mode_sc,
-                    crate::policy::ReadModeSc::Linearize
-                ) || e.client_result_code() == Some(crate::ClientResultCode::ServerNotAvailable)
-                {
+                if row_rules::advance_sc(
+                    matches!(
+                        self.policy.base_policy.read_mode_sc,
+                        crate::policy::ReadModeSc::Linearize
+                    ),
+                    e.client_result_code() == Some(crate::ClientResultCode::ServerNotAvailable),
+                ) {
                     sequence_sc += 1;
                 }
                 // The failures of the last tries, newest first: no more than

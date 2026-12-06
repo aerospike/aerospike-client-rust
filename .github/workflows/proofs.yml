@@ -20,6 +20,7 @@ on:
       - 'aerospike-core/src/commands/retry_rules.rs'
       - 'aerospike-core/src/commands/error_rules.rs'
       - 'aerospike-core/src/query/round_rules.rs'
+      - 'aerospike-core/src/batch/row_rules.rs'
       - 'aerospike-core/src/msgpack/**'
       - 'aerospike-core/src/key.rs'
       - 'aerospike-core/Cargo.toml'
