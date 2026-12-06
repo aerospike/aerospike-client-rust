@@ -1538,7 +1538,12 @@ mod node_tests {
         );
     }
 
-    #[aerospike_macro::test]
+    // On one thread: the opens that the misses start run only where this
+    // test waits. On the shared runtime an open could finish between two
+    // misses and park its connection, which the next call then takes from
+    // the other queue, as it should, where this test expects a miss.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
     async fn get_connection_miss_uses_hint_to_select_queue() {
         // A pool miss must report `ConnectionPoolEmpty` and hand the open to a
         // background task, honoring the hint for queue selection.
