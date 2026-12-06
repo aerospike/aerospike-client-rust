@@ -89,17 +89,23 @@ async fn hostname_cache_first_writer_wins() {
     let nodes = client.nodes();
     let node = nodes.first().unwrap();
 
-    // Fresh node: cache empty.
-    assert!(node.cached_hostname().is_none());
-
-    node.cache_hostname("primary.example.com".to_string());
-    assert_eq!(node.cached_hostname(), Some("primary.example.com"));
+    // A node reached by an address has no name yet, and this test is the
+    // first writer. A node reached by a name (a seed such as `localhost`)
+    // was given that name when it was validated: the client was.
+    let first = match node.cached_hostname() {
+        Some(name) => name.to_string(),
+        None => {
+            node.cache_hostname("primary.example.com".to_string());
+            "primary.example.com".to_string()
+        }
+    };
+    assert_eq!(node.cached_hostname(), Some(first.as_str()));
 
     // Second writer is silently ignored — Java's `node.hostname = h.name`
     // is also effectively first-writer-wins because tend serialization
     // never overwrites a hit.
     node.cache_hostname("other.example.com".to_string());
-    assert_eq!(node.cached_hostname(), Some("primary.example.com"));
+    assert_eq!(node.cached_hostname(), Some(first.as_str()));
 
     client.close().await.unwrap();
 }
