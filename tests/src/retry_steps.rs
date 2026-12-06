@@ -61,7 +61,8 @@ pub(super) enum Act {
     Code(u8),
     /// Answers a batch: every row is not found.
     Rows(usize),
-    /// Answers a batch of any number of rows: every row is found.
+    /// Answers a batch of any number of rows: every row is found. Any other
+    /// command is answered with success.
     Found,
     /// Closes the connection without an answer.
     Close,
@@ -475,6 +476,7 @@ impl Fake {
                                 script.next.pop_front().or(script.then).expect("an answer is scripted")
                             };
                             match act {
+                                Act::Found if kind_of(&payload) != "batch" => framed(&header(0, 0, 0)),
                                 Act::Found => {
                                     let mut body = Vec::new();
                                     for row in 0..batch_rows_of(&payload) {

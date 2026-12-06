@@ -211,6 +211,11 @@ type TxnRead = (Key, Option<u64>);
 /// Multi-Record Transaction.
 ///
 /// Each command in the transaction must use the same namespace.
+///
+/// A command of a transaction whose future is dropped before its answer (a
+/// timeout or a `select!` around the call) may have written: the
+/// transaction counts the write as one in doubt, and the commit or the
+/// abort settles it with the others.
 /// The default client transaction timeout is zero, meaning use the server
 /// configuration `transaction-duration` as the timeout (default 10 seconds).
 pub struct Txn {

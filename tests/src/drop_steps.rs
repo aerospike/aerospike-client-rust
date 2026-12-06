@@ -1,0 +1,88 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! What a call leaves behind when its future is dropped before it is over:
+//! a caller that puts a timeout of its own around a call, or that selects
+//! between a call and something else, drops the future of the call.
+//!
+//! The fake nodes are the ones of `retry_steps`. No Aerospike server is
+//! needed.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aerospike::{as_bin, as_key, BatchPolicy, Key, Txn, TxnRollPolicy, TxnVerifyPolicy, WritePolicy};
+
+use super::retry_steps::{budget, client, Act, Fake};
+
+/// Runs `call` for this long and drops it. Panics when the call ends first.
+async fn dropped_after<T>(millis: u64, call: impl Future<Output = T>) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(millis), call).await.is_err(),
+        "the call ended before it was dropped"
+    );
+}
+
+fn key(id: i64) -> Key {
+    as_key!("test", "drop", id)
+}
+
+/// A transaction and a write policy that carries it, with no retry and a
+/// long timeout: the call is dropped long before it gives up.
+fn begin() -> (Arc<Txn>, WritePolicy) {
+    let txn = Arc::new(Txn::new());
+    let mut write = budget(0, 5000, 5000, 0);
+    write.base_policy.txn = Some(txn.clone());
+    (txn, write)
+}
+
+fn once() -> (TxnVerifyPolicy, TxnRollPolicy) {
+    let mut batch = BatchPolicy::default();
+    batch.base_policy.max_retries = 0;
+    batch.base_policy.total_timeout = 5000;
+    batch.base_policy.socket_timeout = 5000;
+    (TxnVerifyPolicy { batch_policy: batch.clone() }, TxnRollPolicy { batch_policy: batch })
+}
+
+/// A write of a transaction that was sent and whose future is dropped before
+/// the answer may have been made: the commit rolls it forward and the abort
+/// rolls it back, as they do for a write that timed out, and the transaction
+/// is not closed over it.
+#[aerospike_macro::test]
+async fn a_write_dropped_before_its_answer_is_settled_with_its_transaction() {
+    for committed in [true, false] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = client(&[&node]).await;
+        let (txn, write) = begin();
+
+        // The key is registered, the write is sent and never answered.
+        node.next(&[Act::Deadline, Act::Stall]);
+        dropped_after(300, client.put(&write, &key(1), &[as_bin!("a", 1)])).await;
+        assert_eq!(node.kinds(), ["add-keys", "write"]);
+        assert!(txn.write_in_doubt(), "the transaction was not told of the write");
+        assert!(txn.write_exists_for_key(&key(1)), "the write is not one of the transaction");
+
+        node.forget();
+        let (verify, roll) = once();
+        if committed {
+            client.commit_with_policies(&verify, &roll, &txn).await.expect("the steps are answered");
+            assert_eq!(node.kinds(), ["mark", "roll-forward"]);
+        } else {
+            client.abort_with_policy(&roll, &txn).await.expect("the steps are answered");
+            assert_eq!(node.kinds(), ["roll-back"]);
+        }
+    }
+}

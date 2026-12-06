@@ -440,6 +440,11 @@
     at once (`Concurrency::Parallel`, the default) made the call return a client error and left
     `ops` holding rows with no key. The panic now reaches the caller, as it did with
     `Concurrency::Sequential`.
+  * [CLIENT-6183] A write of a transaction whose future was dropped after its request was sent
+    (a `tokio::time::timeout` or a `select!` around the call) was unknown to the transaction: the
+    commit did not roll it forward and the abort did not roll it back, and the record kept its
+    lock until the transaction expired on the server. The transaction is now told when the
+    future is dropped, as it is told of a write that timed out.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

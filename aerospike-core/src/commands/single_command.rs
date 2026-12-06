@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
-use crate::commands::error_rules::Answer;
+use crate::commands::error_rules::{self, Answer};
 use crate::commands::retry_rules::{self, Budget, Left, Next, Stop};
 use crate::commands::{self};
 use crate::errors::{Error, Result};
@@ -25,6 +25,23 @@ use crate::policy::Policy;
 use crate::{Key, ResultCode};
 use aerospike_rt::sleep;
 use aerospike_rt::time::Instant;
+
+/// A call of a command, from its first try to its result. When its future
+/// is dropped while a write of it may have been applied, the command is told
+/// as it is told of an error in doubt: nobody else will be.
+struct Call<'c> {
+    cmd: &'c mut (dyn commands::Command + Send),
+    /// Whether dropping the call now leaves a write in doubt.
+    doubt: bool,
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        if self.doubt {
+            self.cmd.on_in_doubt();
+        }
+    }
+}
 
 pub struct SingleCommand<'a> {
     cluster: Arc<Cluster>,
@@ -104,17 +121,21 @@ impl<'a> SingleCommand<'a> {
         // `total_timeout` is enforced per-IO via `Connection::deadline()` —
         // an outer wrapper here would just duplicate it under the global
         // Tokio time-driver mutex.
-        let result = Self::execute_command(policy, cmd).await;
+        let mut call = Call { cmd, doubt: false };
+        let result = Self::execute_command(policy, &mut call).await;
+        // The call is over: what it leaves is in its result.
+        call.doubt = false;
         if result.as_ref().is_err_and(Error::in_doubt) {
-            cmd.on_in_doubt();
+            call.cmd.on_in_doubt();
         }
         result
     }
 
-    pub async fn execute_command(
+    async fn execute_command(
         policy: &(dyn Policy + Send + Sync),
-        cmd: &mut (dyn commands::Command + Send),
+        call: &mut Call<'_>,
     ) -> Result<()> {
+        let Call { cmd, doubt } = call;
         // Number of times the command was actually sent on the wire (matches
         // Java's `commandSentCounter`). Used to compute `in_doubt` on failure.
         let mut commands_sent: u32 = 0;
@@ -394,7 +415,11 @@ impl<'a> SingleCommand<'a> {
                 }
             }
 
-            // Send command.
+            // Send command. From here until the try is answered the request
+            // is on the wire: a caller that drops the call now has a write
+            // in doubt.
+            let before = *doubt;
+            *doubt = error_rules::dropped_in_doubt(is_write, commands_sent, true, Answer::Nothing);
             let write_result = cmd.write_buffer(&mut conn).await;
             // Bytes are accounted for whatever the outcome: the socket layer
             // counted exactly what left the client, including a partial write
@@ -406,6 +431,8 @@ impl<'a> SingleCommand<'a> {
                 }
             }
             if let Err(err) = write_result {
+                // The request did not leave in full: no server applies it.
+                *doubt = before;
                 // IO errors are considered temporary anomalies. Retry.
                 // Close socket to flush out possible garbage. Do not put back in pool.
                 conn.invalidate();
@@ -435,6 +462,8 @@ impl<'a> SingleCommand<'a> {
                 }
             }
             if let Err(err) = parse_result {
+                *doubt =
+                    error_rules::dropped_in_doubt(is_write, commands_sent, false, err.answer());
                 // close the connection if the error is not safe to pool
                 if !commands::keep_connection(&err) {
                     conn.invalidate();
