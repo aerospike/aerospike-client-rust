@@ -157,8 +157,34 @@ fn copy_timeout_policy(policy: &BasePolicy, txn: &Arc<Txn>) -> WritePolicy {
     wp.base_policy.timeout_delay = policy.timeout_delay;
     wp.base_policy.max_retries = policy.max_retries;
     wp.base_policy.sleep_between_retries = policy.sleep_between_retries;
+    wp.base_policy.sleep_multiplier = policy.sleep_multiplier;
     wp.base_policy.use_compression = policy.use_compression;
     wp.respond_per_each_op = true;
     wp.expiration = Expiration::Seconds(txn.timeout_secs());
     wp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command that adds keys to the monitor record is tried again as
+    /// its caller's command is: same number of tries, same sleep between
+    /// them, growing by the same factor.
+    #[test]
+    fn the_monitor_command_is_retried_as_its_caller_says() {
+        let mut policy = BasePolicy::default();
+        policy.max_retries = 5;
+        policy.sleep_between_retries = 20;
+        policy.sleep_multiplier = 2.5;
+        policy.total_timeout = 700;
+        policy.socket_timeout = 300;
+        policy.timeout_delay = 40;
+
+        let ours = copy_timeout_policy(&policy, &Arc::new(Txn::new())).base_policy;
+        assert_eq!(ours.max_retries, 5);
+        assert_eq!(ours.sleep_between_retries, 20);
+        assert!((ours.sleep_multiplier - 2.5).abs() < f64::EPSILON, "{}", ours.sleep_multiplier);
+        assert_eq!((ours.total_timeout, ours.socket_timeout, ours.timeout_delay), (700, 300, 40));
+    }
 }
