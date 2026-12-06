@@ -566,7 +566,17 @@ impl PartitionTracker {
             // already what a new round would set.
             let has_digest = status.as_mut().is_some_and(|status| {
                 status.rerun = false;
-                status.begin_delivery_round();
+                // A partition that gave records in this run goes on
+                // numbering them: the request resumes after the last one
+                // queued, so the records of the rounds follow each other
+                // without a gap, and one that the caller takes after this
+                // round began still moves the cursor. (Each round used to
+                // start the numbers again and ignore the records of the
+                // round before, so the cursor fell behind what the caller
+                // had taken, and a query from it gave those records again.)
+                if status.pushed.is_none() {
+                    status.begin_delivery_round();
+                }
                 status.resume_position().0.is_some()
             });
             drop(status);

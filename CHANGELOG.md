@@ -396,6 +396,11 @@
     said that the job might be running: `Error::in_doubt()` was false when a node was sent the
     request and did not answer, and when one node refused a job that another node had taken.
     Both are in doubt now. An error is not in doubt only when no node can be running the job.
+  * [CLIENT-6172] A query or a scan could give a record twice: once in a page, or in a query
+    that then failed, and once more from the cursor it left. It took a round that a node cut
+    short, another round after it, and a caller that took a record of the first after the second
+    had begun: the cursor did not count that record. The cursor now follows every record the
+    caller takes, whichever round delivered it.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

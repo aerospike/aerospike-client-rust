@@ -318,3 +318,42 @@ async fn an_answer_that_ends_with_an_error_is_not_complete() {
         assert!(again.cursor.done(), "code {code}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Every record once, whatever the nodes do
+// ---------------------------------------------------------------------------
+
+/// A page whose first round was cut, read by a caller that takes its
+/// records after the second round began. The caller took every record of
+/// the page, so the next page gives none of them again.
+#[aerospike_macro::test]
+async fn a_record_taken_after_another_round_began_is_not_given_again() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 2);
+    node.stream(Stream::Rows(vec![Row::Record(7, 1), Row::Cut]));
+    let client = client(&[&node]).await;
+    let mut policy = rounds(2);
+    policy.max_records = 2;
+
+    let recordset = client.query(&policy, PartitionFilter::by_range(0, 16), scan()).await.expect("the query starts");
+    while node.queries().len() < 2 {
+        aerospike_rt::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    aerospike_rt::sleep(std::time::Duration::from_millis(50)).await;
+    let mut stream = recordset.into_stream();
+    let mut first = Vec::new();
+    while let Some(next) = stream.next().await {
+        let digest = next.expect("a record").key.expect("a key").digest();
+        first.push((u16::from_le_bytes([digest[0], digest[1]]), digest[2]));
+    }
+    assert_eq!(sorted(first), [(3, 1), (7, 1)]);
+    let mut cursor = stream.partition_filter().expect("the query is over");
+    let mut rest = Vec::new();
+    while !cursor.done() {
+        let page = run(&client, &policy, cursor).await;
+        assert!(!page.records.is_empty() || page.cursor.done(), "the pages do not end");
+        rest.extend(page.records);
+        cursor = page.cursor;
+    }
+    assert_eq!(sorted(rest), [(3, 2), (7, 2)], "a later page repeats a record of the first");
+}
