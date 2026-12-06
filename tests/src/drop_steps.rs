@@ -172,3 +172,10 @@ async fn settled_after_its_drop(concurrency: Concurrency) {
 async fn a_batch_dropped_before_its_answers_is_settled_with_its_transaction() {
     settled_after_its_drop(Concurrency::Sequential).await;
 }
+
+/// The same with the nodes asked at once, each from a task of its own: the
+/// tasks stop with the batch, and no connection is left in use.
+#[aerospike_macro::test]
+async fn a_batch_asked_at_once_stops_when_it_is_dropped() {
+    settled_after_its_drop(Concurrency::Parallel).await;
+}

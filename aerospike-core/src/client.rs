@@ -859,6 +859,10 @@ impl Client {
     /// The rows travel through the client while the call runs. Dropping the
     /// returned future before it completes leaves `ops` without them: build
     /// the operations again before another call.
+    /// The requests on their way are given up, also the ones that
+    /// [`Concurrency::Parallel`](crate::policy::Concurrency::Parallel) sends
+    /// from tasks of their own, and the writes of a transaction that were
+    /// sent are left to its commit or its abort, as writes in doubt.
     ///
     /// # Performance
     ///

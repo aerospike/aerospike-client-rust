@@ -24,6 +24,21 @@ use crate::policy::{BatchPolicy, Concurrency};
 use crate::{Error, Key, ResultCode};
 use std::sync::Arc;
 
+/// The tasks of a batch whose nodes are asked at once. A caller that drops
+/// the batch has lost interest: the tasks are stopped, each at its next
+/// wait, and what each leaves behind is what a dropped command leaves.
+#[cfg(feature = "rt-tokio")]
+struct Tasks(Vec<aerospike_rt::task::JoinHandle<Result<BatchOperateCommand>>>);
+
+#[cfg(feature = "rt-tokio")]
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 pub struct BatchExecutor {
     cluster: Arc<Cluster>,
 }
@@ -197,7 +212,7 @@ impl BatchExecutor {
         }
         if !multi_jobs.is_empty() {
             let cmds = self
-                .execute_batch_operate_jobs(multi_jobs, policy.concurrency)
+                .execute_batch_operate_jobs(multi_jobs, policy.concurrency, policy.base_policy.txn.as_ref())
                 .await?;
             for mut cmd in cmds {
                 if let Some(e) = cmd.terminal_error.take() {
@@ -402,6 +417,7 @@ impl BatchExecutor {
         &self,
         jobs: Vec<BatchOperateCommand>,
         concurrency: Concurrency,
+        txn: Option<&Arc<crate::txn::Txn>>,
     ) -> Result<Vec<BatchOperateCommand>> {
         let handles = jobs
             .into_iter()
@@ -418,17 +434,36 @@ impl BatchExecutor {
                 .map(|value| value.map_err(|e| Error::client_error(e.to_string())))
                 .collect(),
             #[cfg(feature = "rt-tokio")]
-            Concurrency::Parallel => futures::future::join_all(handles.map(aerospike_rt::spawn))
-                .await
-                .into_iter()
-                .map(|value| match value {
-                    Ok(done) => done,
-                    // The task ran the caller's hook. A panic of the hook is
-                    // the caller's, as it is when the nodes run in sequence.
-                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    Err(e) => Err(Error::client_error(e.to_string())),
-                })
-                .collect(),
+            Concurrency::Parallel => {
+                // Each task counts as a command of the transaction for as
+                // long as it runs, so no commit and no abort starts beside
+                // it, also when the caller has dropped the batch. The batch
+                // is a command of the transaction itself, so a task is
+                // never refused.
+                let mut tasks = Tasks(
+                    handles
+                        .map(|job| {
+                            let running = txn.and_then(|txn| txn.enter_command().ok());
+                            aerospike_rt::spawn(async move {
+                                let done = job.await;
+                                drop(running);
+                                done
+                            })
+                        })
+                        .collect(),
+                );
+                futures::future::join_all(tasks.0.iter_mut())
+                    .await
+                    .into_iter()
+                    .map(|value| match value {
+                        Ok(done) => done,
+                        // The task ran the caller's hook. A panic of the hook is
+                        // the caller's, as it is when the nodes run in sequence.
+                        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                        Err(e) => Err(Error::client_error(e.to_string())),
+                    })
+                    .collect()
+            }
         }
     }
 

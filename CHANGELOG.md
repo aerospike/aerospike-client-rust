@@ -453,6 +453,12 @@
   * [CLIENT-6185] The writes of a batch of a transaction whose future was dropped after they
     were sent were unknown to the transaction, like the single write above. They are now told
     to it when the future is dropped.
+  * [CLIENT-6186] Dropping the future of a batch whose nodes are asked at once
+    (`Concurrency::Parallel`, the default, on Tokio) left the request of each node running in a
+    task of its own: the writes were still sent and answered, their connections stayed in use,
+    and inside a transaction a `commit` or an `abort` could start beside them. The tasks are now
+    stopped when the future is dropped, and each one counts as a command of its transaction for
+    as long as it runs.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
