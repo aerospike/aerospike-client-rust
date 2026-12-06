@@ -445,6 +445,11 @@
     commit did not roll it forward and the abort did not roll it back, and the record kept its
     lock until the transaction expired on the server. The transaction is now told when the
     future is dropped, as it is told of a write that timed out.
+  * [CLIENT-6184] A `commit` whose future was dropped while its mark was on the way to the
+    server left the transaction as it was before the mark, so an `abort` was accepted and could
+    roll back writes the server was rolling forward. The transaction is now left in
+    `TxnState::CommitFailed` and in doubt, as after a mark that timed out: the abort is refused
+    and another `commit` settles it.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

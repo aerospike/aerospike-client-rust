@@ -41,6 +41,25 @@ pub struct TxnRoll {
     roll_records: Vec<BatchRecord>,
 }
 
+/// The mark of a commit, from the moment it is sent to its answer. A commit
+/// whose future is dropped in between cannot know whether the server has the
+/// mark, so the transaction is left as after a mark that failed in doubt:
+/// an abort is refused, and only another commit settles it.
+struct MarkOnItsWay<'t> {
+    txn: &'t Txn,
+    over: bool,
+}
+
+impl Drop for MarkOnItsWay<'_> {
+    fn drop(&mut self) {
+        if !self.over {
+            let left = after_mark_failure(self.txn.state(), false, self.txn.in_doubt(), true);
+            self.txn.set_in_doubt(left.in_doubt);
+            self.txn.set_state(left.state);
+        }
+    }
+}
+
 impl TxnRoll {
     pub const fn new(cluster: Arc<Cluster>, txn: Arc<Txn>) -> Self {
         TxnRoll {
@@ -110,7 +129,12 @@ impl TxnRoll {
 
         if self.txn.monitor_exists() {
             if let Some(txn_key) = get_txn_monitor_key(&self.txn) {
-                match self.mark_roll_forward(&wp, &txn_key).await {
+                // A commit dropped from here on may have marked the
+                // transaction: it is left as a mark that failed in doubt.
+                let mut mark = MarkOnItsWay { txn: &self.txn, over: false };
+                let marked = self.mark_roll_forward(&wp, &txn_key).await;
+                mark.over = true;
+                match marked {
                     Ok(ResultCode::MrtCommitted) => already_committed = true,
                     Ok(_) => (),
                     Err(err) => {

@@ -4031,6 +4031,12 @@ impl Client {
     /// the transaction roll-forward, it completes the roll and returns
     /// `AlreadyCommitted`.
     ///
+    /// Dropping the future of `commit` while its mark may have reached the
+    /// server leaves the transaction in that same state, to be committed
+    /// again. Dropped later, while the writes are rolled forward, the
+    /// transaction is committed and the server finishes the roll when the
+    /// transaction expires.
+    ///
     /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn commit(&self, txn: &Arc<Txn>) -> Result<CommitStatus> {
         self.commit_with_policies(&TxnVerifyPolicy::default(), &TxnRollPolicy::default(), txn)

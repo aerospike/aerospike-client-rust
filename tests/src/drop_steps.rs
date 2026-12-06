@@ -24,9 +24,12 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aerospike::{as_bin, as_key, BatchPolicy, Key, Txn, TxnRollPolicy, TxnVerifyPolicy, WritePolicy};
+use aerospike::{
+    as_bin, as_key, BatchPolicy, ClientResultCode, Key, Txn, TxnRollPolicy, TxnState,
+    TxnVerifyPolicy, WritePolicy,
+};
 
-use super::retry_steps::{budget, client, Act, Fake};
+use super::retry_steps::{budget, client, is, Act, Fake};
 
 /// Runs `call` for this long and drops it. Panics when the call ends first.
 async fn dropped_after<T>(millis: u64, call: impl Future<Output = T>) {
@@ -85,4 +88,33 @@ async fn a_write_dropped_before_its_answer_is_settled_with_its_transaction() {
             assert_eq!(node.kinds(), ["roll-back"]);
         }
     }
+}
+
+/// A commit whose future is dropped while the mark is on its way: the server
+/// may have the mark, so the transaction can only be committed again. An
+/// abort is refused.
+#[aerospike_macro::test]
+async fn a_commit_dropped_at_its_mark_can_only_be_committed_again() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let (txn, write) = begin();
+    node.next(&[Act::Deadline, Act::Code(0)]);
+    client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
+    node.forget();
+
+    let (verify, roll) = once();
+    node.next(&[Act::Stall]);
+    dropped_after(300, client.commit_with_policies(&verify, &roll, &txn)).await;
+    assert_eq!(node.kinds(), ["mark"]);
+    assert_eq!(txn.state(), TxnState::CommitFailed);
+    assert!(txn.in_doubt());
+
+    node.forget();
+    let refused = client.abort_with_policy(&roll, &txn).await.expect_err("an abort after a mark in doubt");
+    assert!(is(&refused, ClientResultCode::TxnFailed), "{refused:?}");
+    assert!(node.kinds().is_empty(), "{:?}", node.kinds());
+
+    client.commit_with_policies(&verify, &roll, &txn).await.expect("the commit is tried again");
+    assert_eq!(node.kinds(), ["mark", "roll-forward", "close"]);
+    assert_eq!(txn.state(), TxnState::Committed);
 }
