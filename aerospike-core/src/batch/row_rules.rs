@@ -52,6 +52,31 @@ pub const fn message(last: bool, ok: bool) -> Message {
     }
 }
 
+/// The rows a try of a batch command carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carry {
+    /// Every row of the command, to the node of the command.
+    Whole,
+    /// The rows that have no outcome, each to the node the replica policy
+    /// gives it now.
+    Unsettled,
+}
+
+/// Which rows a try carries. `first`: it is the first try. `same_node`: the
+/// replica policy sends every try to the same node. `any_settled`: a row of
+/// the command has its outcome. The first try carries every row, and none
+/// of them has an outcome. A later try carries every row only when it goes
+/// to the same node and no row was answered. The Java client's
+/// `BatchCommand` sends an answered row again when a try goes back to the
+/// same node; this client never does.
+pub const fn carry(first: bool, same_node: bool, any_settled: bool) -> Carry {
+    if first || (same_node && !any_settled) {
+        Carry::Whole
+    } else {
+        Carry::Unsettled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +99,18 @@ mod tests {
         assert_eq!(message(false, false), Message::Row);
         assert_eq!(message(true, true), Message::End);
         assert_eq!(message(true, false), Message::Refused);
+    }
+
+    #[test]
+    fn the_rows_of_a_try() {
+        for same_node in [false, true] {
+            for any_settled in [false, true] {
+                assert_eq!(carry(true, same_node, any_settled), Carry::Whole);
+            }
+        }
+        assert_eq!(carry(false, true, false), Carry::Whole);
+        assert_eq!(carry(false, true, true), Carry::Unsettled);
+        assert_eq!(carry(false, false, false), Carry::Unsettled);
+        assert_eq!(carry(false, false, true), Carry::Unsettled);
     }
 }

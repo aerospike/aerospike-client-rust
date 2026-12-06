@@ -427,6 +427,12 @@
     error, like nothing a caller could tell from a success by its `error()`. It now has an error
     with `ClientResultCode::NoResponse`. After `Client::batch` returns, every row has a record or
     an error.
+  * [CLIENT-6179] A batch that was tried again on the same node (`Replica::Master`,
+    `MasterProles`, `Random`) sent every row again, the ones the node had answered among them:
+    a write was applied twice, and its second answer replaced the first, so a create-only write
+    that had succeeded came back as `KEY_EXISTS`. Only the rows that have no answer are sent
+    again now, as was already the case for `Sequence` and `PreferRack`. The Java client sends
+    them all again.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

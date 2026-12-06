@@ -26,13 +26,14 @@ use std::sync::{Arc, Mutex};
 
 use aerospike::{
     as_bin, as_key, operations, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
-    Bins, ClientResultCode, Key, ResultCode,
+    Bins, ClientResultCode, Key, Replica, ResultCode,
 };
 
 use super::retry_steps::{batch_budget, client, Act, Fake, Reply};
 
 const PARAMETER_ERROR: u8 = 4;
 const KEY_NOT_FOUND: u8 = 2;
+const KEY_EXISTS: u8 = 5;
 const DEVICE_OVERLOAD: u8 = 18;
 const BATCH_DISABLED: u8 = 150;
 
@@ -231,6 +232,35 @@ async fn a_row_that_a_node_left_out_of_its_answer_says_so() {
     let (result, given) = foreach(&client, &batch_budget(0, 0, 0, 0), &mut ops).await;
     result.expect("the answer ended well");
     assert_eq!(given, [(0, true), (1, false), (2, true)]);
+}
+
+// ---------------------------------------------------------------------------
+// The tries of a batch
+// ---------------------------------------------------------------------------
+
+/// A row that a node answered is not sent again when the batch is tried
+/// again for the rows that had no answer: a write is not applied twice, and
+/// the answer the caller was given is not replaced by another.
+#[aerospike_macro::test]
+async fn a_row_that_was_answered_is_not_sent_again() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for replica in [Replica::Master, Replica::Sequence] {
+        let mut policy = batch_budget(2, 0, 0, 0);
+        policy.base_policy.replica = replica;
+        let mut ops = writes(&keys(3));
+        node.forget_batches();
+        // The second answer is for the two rows that are left: the node
+        // refuses the first of them.
+        node.batch(&[Reply::Found(1), Reply::Cut]).batch(&[Reply::Code(0, KEY_EXISTS), Reply::Found(1), Reply::End(0)]);
+        let (result, given) = foreach(&client, &policy, &mut ops).await;
+        result.expect("the second try is answered");
+        assert_eq!(node.batch_rows(), [3, 2], "{replica:?}: the rows of each try");
+        assert_eq!(given, [(0, true), (1, false), (2, false)], "{replica:?}");
+        assert!(ops[1].record().is_some() && ops[1].error().is_none(), "{replica:?}: {:?}", ops[1].error());
+        assert_eq!(ops[0].result_code(), Some(ResultCode::KeyExistsError), "{replica:?}");
+        assert!(ops[2].record().is_some(), "{replica:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

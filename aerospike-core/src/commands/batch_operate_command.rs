@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 
-use crate::batch::row_rules::{self, Message};
+use crate::batch::row_rules::{self, Carry, Message};
 use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
@@ -264,9 +264,15 @@ impl BatchOperateCommand {
             }
             self.tries = budget.tries_u32();
 
-            let retry_err = if budget.tries() == 1 || same_node_retry {
-                // First attempt, and every retry for non-sequence replicas:
-                // the whole group goes to the originally selected node.
+            // A row that has its outcome is not sent again: its write would
+            // be applied twice, and the answer the caller was given replaced.
+            let any_settled =
+                budget.tries() > 1 && self.batch_ops.iter().any(|(op, _)| op.has_outcome());
+            let carry = row_rules::carry(budget.tries() == 1, same_node_retry, any_settled);
+            let retry_err = if carry == Carry::Whole {
+                // First attempt, and every retry for non-sequence replicas
+                // that has no answered row to leave out: the whole group
+                // goes to the originally selected node.
                 match Self::request_group(
                     &mut self.batch_ops,
                     &self.policy,
@@ -299,11 +305,17 @@ impl BatchOperateCommand {
                 // Route every row this round. A row that already carries a
                 // result is settled — answered on an earlier attempt, or
                 // stranded on an earlier retry — and is not routed again.
+                // For non-sequence replicas the rows that are left go to
+                // the originally selected node again.
                 let mut routed: Vec<Option<Arc<Node>>> = Vec::with_capacity(self.batch_ops.len());
                 let mut route_err: Option<Error> = None;
                 for (op, _) in &self.batch_ops {
-                    if op.batch_record().result_code().is_some() {
+                    if op.has_outcome() {
                         routed.push(None);
+                        continue;
+                    }
+                    if same_node_retry {
+                        routed.push(Some(self.node.clone()));
                         continue;
                     }
                     // Borrow the key: `key()` clones two Strings per call.
@@ -346,12 +358,14 @@ impl BatchOperateCommand {
                 let (regrouped, ranges) =
                     Self::regroup_for_retry(std::mem::take(&mut self.batch_ops), routed);
                 self.batch_ops = regrouped;
+                // With no row left to send and none that could not be
+                // routed, every row has its outcome: the command is done.
                 if ranges.is_empty() {
                     if let Some(err) = route_err {
                         let last = err.answer();
                         self.set_terminal_error(err, is_write, self.commands_sent, last);
+                        return Ok(());
                     }
-                    return Ok(());
                 }
 
                 // Run every group this round even if one fails (Java's
@@ -515,7 +529,7 @@ impl BatchOperateCommand {
             if let Some(b) = bucket {
                 buckets[b].1.push(pair);
             } else {
-                if pair.0.batch_record().result_code().is_none() {
+                if !pair.0.has_outcome() {
                     pair.0
                         .set_error(Error::server_error_bare(ResultCode::PartitionUnavailable));
                 }

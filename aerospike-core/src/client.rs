@@ -853,6 +853,9 @@ impl Client {
     /// well has an error with
     /// [`ClientResultCode::NoResponse`](crate::ClientResultCode::NoResponse).
     ///
+    /// When a batch is tried again, only the rows that have no answer yet
+    /// are sent again.
+    ///
     /// # Performance
     ///
     /// If key routing assigns only a single key to a specific cluster node, the client automatically
