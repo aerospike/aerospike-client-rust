@@ -728,6 +728,8 @@ impl PartitionTracker {
                     if np.record_count + np.disallowed_count >= np.record_max {
                         Self::mark_retry(np);
                         done = false;
+                    } else {
+                        Self::mark_read(np);
                     }
                 }
 
@@ -816,6 +818,21 @@ impl PartitionTracker {
             .chain(&node_partitions.parts_partial)
         {
             node_partitions.status(index).rerun = true;
+        }
+    }
+
+    /// The partitions of a node that returned fewer records than it might
+    /// are read to their end: the next page does not ask for them. (The Java
+    /// client clears the mark of a partition as it assigns it. Here a
+    /// partition that was never marked has no status at all, so the mark is
+    /// cleared where it comes to matter, at the end of a page.)
+    fn mark_read(node_partitions: &NodePartitions) {
+        for &index in node_partitions
+            .parts_full
+            .iter()
+            .chain(&node_partitions.parts_partial)
+        {
+            node_partitions.status(index).retry = false;
         }
     }
 

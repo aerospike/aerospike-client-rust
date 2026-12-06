@@ -401,6 +401,11 @@
     short, another round after it, and a caller that took a record of the first after the second
     had begun: the cursor did not count that record. The cursor now follows every record the
     caller takes, whichever round delivered it.
+  * [CLIENT-6173] Every page of a query with `max_records` asked every node for every
+    partition again, the nodes that had already returned all their records among them. Each
+    such request came back empty, so the records were right and the work was not. A node that
+    returns fewer records than its share is now left out of the pages that follow, as in the
+    Java client.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -166,6 +166,30 @@ async fn a_partition_a_node_does_not_serve_is_asked_of_the_next() {
 }
 
 // ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
+
+/// Two nodes and a limit. One node has fewer records than its share, so its
+/// partitions are read to their end; the other gives its share. The next
+/// page asks only the node that may have more.
+#[aerospike_macro::test]
+async fn a_page_asks_only_the_nodes_that_may_have_more() {
+    let (most, one) = split(9).await;
+    most.hold(3, 1);
+    one.hold(9, 5);
+    let client = client(&[&most, &one]).await;
+    let mut policy = rounds(0);
+    policy.max_records = 4;
+    let first = run(&client, &policy, PartitionFilter::all()).await;
+    assert_eq!(sorted(first.records), [(3, 1), (9, 1), (9, 2)]);
+    assert!(!first.cursor.done());
+    let second = run(&client, &policy, first.cursor).await;
+    assert_eq!(sorted(second.records), [(9, 3), (9, 4), (9, 5)]);
+    assert_eq!(most.queries().len(), 1, "a node whose partitions were read to their end was asked again");
+    assert_eq!(one.queries()[1], Asked { full: Vec::new(), after: vec![(9, 2)], max: 4 });
+}
+
+// ---------------------------------------------------------------------------
 // A caller that stops
 // ---------------------------------------------------------------------------
 
