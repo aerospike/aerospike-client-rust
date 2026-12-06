@@ -13,7 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-use crate::batch::{BatchHook, BatchOp, BatchOperation};
+use crate::batch::{row_rules, BatchHook, BatchOp, BatchOperation};
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
 use crate::commands::{
@@ -136,7 +136,8 @@ impl BatchExecutor {
         let BatchSplit {
             groups: batch_nodes,
             unroutable,
-        } = self.get_batch_operate_nodes(rows, policy.base_policy.replica, policy.base_policy.read_mode_sc)?;
+            nothing_sent,
+        } = self.get_batch_operate_nodes(rows, policy.base_policy.replica, policy.base_policy.read_mode_sc);
 
         // Unroutable keys are decided already: report them now rather than
         // making the hook wait on the nodes that can answer.
@@ -184,7 +185,9 @@ impl BatchExecutor {
         // First failure across all per-node groups. The batch keeps running so
         // every per-key outcome is collected; the rows go back to the caller's
         // slice whatever happens, and the call returns that first failure.
-        let mut first_err: Option<Error> = None;
+        // A batch with no key that a node can take fails with the first
+        // reason; its rows go back to the caller like any others.
+        let mut first_err: Option<Error> = nothing_sent;
 
         if !active() {
             // Aborted before the groups ran: their rows come back untouched.
@@ -432,16 +435,16 @@ impl BatchExecutor {
     /// node has the error written onto *its* record (`record.setError(...)`,
     /// then `continue`) and the rest of the batch still runs. One key naming a
     /// namespace this cluster does not have is that key's problem, not the
-    /// other ninety-nine's. The call fails outright only when no key could be
-    /// routed, because then there is no batch left to send — and the error
-    /// returned is the first routing failure, which is more specific than
-    /// "empty batch".
+    /// other ninety-nine's. The call fails only when no key could be routed,
+    /// because then there is no batch left to send: `nothing_sent` is the
+    /// first routing failure, which is more specific than "empty batch". The
+    /// rows are returned then too.
     fn get_batch_operate_nodes(
         &self,
         rows: Vec<(BatchOperation, usize)>,
         replica: crate::policy::Replica,
         read_mode_sc: crate::policy::ReadModeSc,
-    ) -> Result<BatchSplit> {
+    ) -> BatchSplit {
         #![allow(clippy::type_complexity)]
         // Grouped by node in first-seen order. A `HashMap<Arc<Node>, _>` did
         // this before, hashing the node's ~40-character name string once per
@@ -479,13 +482,12 @@ impl BatchExecutor {
             }
         }
 
-        if groups.is_empty() {
-            if let Some(err) = first_err {
-                return Err(err);
-            }
+        let nothing_sent = first_err.filter(|_| row_rules::nothing_sent(groups.len()));
+        BatchSplit {
+            groups,
+            unroutable,
+            nothing_sent,
         }
-
-        Ok(BatchSplit { groups, unroutable })
     }
 }
 
@@ -499,6 +501,8 @@ struct BatchSplit {
     /// Keys that resolved to nothing, each already marked with its result code
     /// and carrying its original input index.
     unroutable: Vec<(BatchOperation, usize)>,
+    /// Why the first key resolved to nothing, when no key resolved to a node.
+    nothing_sent: Option<Error>,
 }
 
 /// The per-key result code for a key the client could not route.

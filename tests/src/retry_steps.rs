@@ -93,6 +93,21 @@ pub(super) enum Row {
     Cut,
 }
 
+/// A row of a fake's answer to a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reply {
+    /// The row at this place in the request is found: a record with no bin.
+    Found(u32),
+    /// The row at this place in the request has this result code.
+    Code(u32, u8),
+    /// The last message of the answer, with this result code.
+    End(u8),
+    /// The connection is closed here.
+    Cut,
+    /// The node sends nothing more and keeps the connection.
+    Stall,
+}
+
 /// How a fake answers one query or scan.
 #[derive(Clone, Debug)]
 pub(super) enum Stream {
@@ -199,6 +214,20 @@ fn held_rows(held: &HashMap<u16, u8>, asked: &Asked, cut: Option<usize>, unavail
     rows
 }
 
+/// The number of rows a batch carries: the head of its field of rows.
+fn batch_rows_of(payload: &[u8]) -> usize {
+    let fields = u16::from_be_bytes([payload[18], payload[19]]);
+    let mut at = 22;
+    for _ in 0..fields {
+        let len = u32::from_be_bytes(payload[at..at + 4].try_into().unwrap()) as usize;
+        if payload[at + 4] == 41 {
+            return u32::from_be_bytes(payload[at + 5..at + 9].try_into().unwrap()) as usize;
+        }
+        at += 4 + len;
+    }
+    panic!("a batch has a field of rows");
+}
+
 /// A command as a fake received it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Seen {
@@ -252,6 +281,11 @@ struct Script {
     held: HashMap<u16, u8>,
     /// What the queries and scans asked for, in order.
     queries: Vec<Asked>,
+    /// The answers to the next batches, in order. One with no answer
+    /// scripted is answered as a command is.
+    batches: VecDeque<Vec<Reply>>,
+    /// The number of rows of each batch received, in order.
+    batch_rows: Vec<usize>,
 }
 
 /// A server on the loopback that answers the tend from a table and every
@@ -400,6 +434,40 @@ impl Fake {
                                 }
                                 continue;
                             }
+                            if kind_of(&payload) == "batch" {
+                                let rows = {
+                                    let mut script = script.lock().unwrap();
+                                    script.batch_rows.push(batch_rows_of(&payload));
+                                    script.batches.pop_front()
+                                };
+                                if let Some(rows) = rows {
+                                    let mut body = Vec::new();
+                                    let mut end = None;
+                                    for row in rows {
+                                        match row {
+                                            Reply::Found(index) => body.extend_from_slice(&header(0, 0, index)),
+                                            Reply::Code(index, code) => body.extend_from_slice(&header(code, 0, index)),
+                                            Reply::End(code) => body.extend_from_slice(&header(code, 1, 0)),
+                                            Reply::Cut | Reply::Stall => {
+                                                end = Some(row);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !body.is_empty() && sock.write_all(&framed(&body)).await.is_err() {
+                                        return;
+                                    }
+                                    match end {
+                                        Some(Reply::Stall) => {
+                                            // Until the client gives the connection up.
+                                            let _ = sock.read(&mut [0u8; 1]).await;
+                                            return;
+                                        }
+                                        Some(_) => return,
+                                        None => continue,
+                                    }
+                                }
+                            }
                             let act = {
                                 let mut script = script.lock().unwrap();
                                 script.next.pop_front().or(script.then).expect("an answer is scripted")
@@ -539,6 +607,25 @@ impl Fake {
         let mut script = self.script.lock().unwrap();
         script.streams.clear();
         script.queries.clear();
+    }
+
+    /// The answer to the next batch that has none yet.
+    pub(super) fn batch(&self, rows: &[Reply]) -> &Self {
+        self.script.lock().unwrap().batches.push_back(rows.to_vec());
+        self
+    }
+
+    /// The number of rows of each batch received, in order.
+    pub(super) fn batch_rows(&self) -> Vec<usize> {
+        self.script.lock().unwrap().batch_rows.clone()
+    }
+
+    /// Drops what is left of the answers scripted for batches, and what the
+    /// batches carried.
+    pub(super) fn forget_batches(&self) {
+        let mut script = self.script.lock().unwrap();
+        script.batches.clear();
+        script.batch_rows.clear();
     }
 
     pub(super) fn accepted(&self) -> usize {

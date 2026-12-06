@@ -1,0 +1,145 @@
+// Copyright 2015-2026 Aerospike, Inc.
+//
+// Portions may be licensed to Aerospike, Inc. under one or more contributor
+// license agreements.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not
+// use this file except in compliance with the License. You may obtain a copy of
+// the License at http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+// License for the specific language governing permissions and limitations under
+// the License.
+
+//! The rows of a batch, against nodes that answer each request row by row
+//! the way a test scripted.
+//!
+//! The fake nodes are the ones of `retry_steps`. A fake answers a batch with
+//! the rows a test gives it: a row that is found, a row with a result code,
+//! a last message with a result code; or it closes the connection in the
+//! middle, or stops sending. It keeps the number of rows of every batch it
+//! received. No Aerospike server is needed.
+
+use std::sync::{Arc, Mutex};
+
+use aerospike::{as_key, BatchOperation, BatchPolicy, BatchReadPolicy, Bins, Key, ResultCode};
+
+use super::retry_steps::{batch_budget, client, Act, Fake, Reply};
+
+const KEY_NOT_FOUND: u8 = 2;
+
+/// Keys of `test`, as many as asked for.
+fn keys(count: usize) -> Vec<Key> {
+    (0..count as i64).map(|i| as_key!("test", "batch", i)).collect()
+}
+
+fn reads(keys: &[Key]) -> Vec<BatchOperation> {
+    keys.iter().map(|key| BatchOperation::read(&BatchReadPolicy::default(), key.clone(), Bins::All)).collect()
+}
+
+/// A hook that keeps the rows it was given: the place of each row and
+/// whether the row failed.
+type Given = Arc<Mutex<Vec<(usize, bool)>>>;
+
+async fn foreach(client: &aerospike::Client, policy: &BatchPolicy, ops: &mut [BatchOperation]) -> (Result<(), aerospike::Error>, Vec<(usize, bool)>) {
+    let given: Given = Arc::default();
+    let keep = given.clone();
+    let result = client
+        .batch_foreach(policy, ops, move |index, row| {
+            keep.lock().unwrap().push((index, row.error().is_some()));
+            async { true }
+        })
+        .await;
+    let mut given = given.lock().unwrap().clone();
+    given.sort_unstable();
+    (result, given)
+}
+
+// ---------------------------------------------------------------------------
+// The fake
+// ---------------------------------------------------------------------------
+
+/// A fake answers a batch with the rows it was given, and keeps the number
+/// of rows of the batch.
+#[aerospike_macro::test]
+async fn a_fake_answers_a_batch_row_by_row() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops = reads(&keys(3));
+    node.batch(&[Reply::Found(0), Reply::Code(1, KEY_NOT_FOUND), Reply::Cut]);
+    client.batch(&batch_budget(0, 0, 0, 0), &mut ops).await.expect_err("the node closed the connection");
+    assert!(ops[0].record().is_some());
+    assert_eq!(ops[1].result_code(), Some(ResultCode::KeyNotFoundError));
+    assert!(ops[2].record().is_none() && ops[2].error().is_some());
+    assert_eq!(node.batch_rows(), [3]);
+    node.forget_batches();
+    assert!(node.batch_rows().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The rows come back
+// ---------------------------------------------------------------------------
+
+/// A batch no key of which has a node fails, and the caller still has the
+/// rows it gave: each with its key and with the reason it was not sent.
+#[aerospike_macro::test]
+async fn a_batch_that_no_node_can_take_keeps_its_rows() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let nowhere = || -> Vec<BatchOperation> {
+        (0..2i64)
+            .map(|i| BatchOperation::read(&BatchReadPolicy::default(), as_key!("nowhere", "batch", i), Bins::All))
+            .collect()
+    };
+
+    let mut ops = nowhere();
+    client.batch(&batch_budget(0, 0, 0, 0), &mut ops).await.expect_err("no key has a node");
+    for (row, op) in ops.iter().enumerate() {
+        assert_eq!(op.batch_record().key.namespace(), "nowhere", "row {row} lost its key");
+        assert_eq!(op.result_code(), Some(ResultCode::InvalidNamespace), "row {row}");
+    }
+
+    let mut ops = nowhere();
+    let (result, given) = foreach(&client, &batch_budget(0, 0, 0, 0), &mut ops).await;
+    result.expect_err("no key has a node");
+    assert_eq!(given, [(0, true), (1, true)], "the hook is given every row");
+    for (row, op) in ops.iter().enumerate() {
+        assert_eq!(op.batch_record().key.namespace(), "nowhere", "row {row} lost its key");
+    }
+
+    // With one key that has a node the batch is sent, and it does not fail
+    // for the others.
+    let mut ops = nowhere();
+    ops.extend(reads(&keys(2)));
+    node.batch(&[Reply::Found(0), Reply::Found(1), Reply::End(0)]);
+    client.batch(&batch_budget(0, 0, 0, 0), &mut ops).await.expect("two keys have a node");
+    assert_eq!(ops[1].result_code(), Some(ResultCode::InvalidNamespace));
+    assert!(ops[2].record().is_some() && ops[3].record().is_some());
+}
+
+// ---------------------------------------------------------------------------
+// The connection of a batch that ran out of time
+// ---------------------------------------------------------------------------
+
+/// A batch that runs out of time in the middle of an answer leaves its
+/// connection with half an answer on it: the next batch does not read that.
+#[aerospike_macro::test]
+async fn a_batch_cut_off_by_its_deadline_does_not_leave_its_connection() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops = reads(&keys(2));
+    node.batch(&[Reply::Found(0), Reply::Stall]);
+    let err = client.batch(&batch_budget(0, 200, 0, 0), &mut ops).await.expect_err("the node stalls");
+    assert!(err.is_client_timeout(), "{err:?}");
+    assert!(ops[0].record().is_some(), "row 0 was answered");
+    assert!(ops[1].error().is_some(), "row 1 was not");
+
+    for _ in 0..3 {
+        let mut ops = reads(&keys(2));
+        node.batch(&[Reply::Found(0), Reply::Found(1), Reply::End(0)]);
+        client.batch(&batch_budget(0, 1000, 0, 0), &mut ops).await.expect("the node answers");
+        assert!(ops.iter().all(|op| op.record().is_some()));
+    }
+}

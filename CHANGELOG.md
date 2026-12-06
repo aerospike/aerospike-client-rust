@@ -413,6 +413,10 @@
     reached, `INDEX_NOTFOUND`, `INDEX_NOTREADABLE` and a partition the node does not serve; any
     other answer ends the query with the node's own error, and its cursor is not done. A Top-K
     query goes on after the server's timeout alone, as before.
+  * [CLIENT-6176] `Client::batch` with no key that a node could take (every key in a namespace
+    the cluster does not have, or in partitions no node serves) failed and left `ops` holding
+    rows with no key, no policy and no error; `batch_foreach` did not call its hook. The rows now
+    come back, each with the reason it was not sent, and the hook is given every one.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

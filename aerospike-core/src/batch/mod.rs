@@ -17,6 +17,7 @@ pub mod batch_executor;
 #[cfg(test)]
 mod encode_tests;
 pub mod hook;
+pub mod row_rules;
 pub use hook::BatchHook;
 pub mod batch_record;
 
