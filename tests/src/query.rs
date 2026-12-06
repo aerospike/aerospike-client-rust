@@ -103,6 +103,7 @@ async fn ranked_ids(client: &Client, statement: Statement) -> Vec<i64> {
 
 #[aerospike_macro::test]
 async fn query_top_k_pushdown_returns_ordered_results() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -161,6 +162,7 @@ async fn query_top_k_pushdown_returns_ordered_results() {
 
 #[aerospike_macro::test]
 async fn query_top_k_pushdown_handles_nan_and_nil_double_keys() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2421,6 +2423,7 @@ async fn query_ops_projection_multiple_bins() {
 
 #[aerospike_macro::test]
 async fn top_k_second_order_key_breaks_ties() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2461,6 +2464,7 @@ async fn top_k_second_order_key_breaks_ties() {
 // without the order-by bin still comes back and ranks last.
 #[aerospike_macro::test]
 async fn top_k_missing_order_key_ranks_last_with_an_operations_projection() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2497,6 +2501,7 @@ async fn top_k_missing_order_key_ranks_last_with_an_operations_projection() {
 
 #[aerospike_macro::test]
 async fn top_k_bytes_key_compares_unsigned() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2526,6 +2531,7 @@ async fn top_k_bytes_key_compares_unsigned() {
 
 #[aerospike_macro::test]
 async fn top_k_k_above_match_count_returns_every_match_and_an_empty_set_nothing() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2558,6 +2564,7 @@ async fn top_k_k_above_match_count_returns_every_match_and_an_empty_set_nothing(
 // refuses it.
 #[aerospike_macro::test]
 async fn an_order_key_without_k_is_rejected_by_the_server() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2589,6 +2596,7 @@ async fn an_order_key_without_k_is_rejected_by_the_server() {
 
 #[aerospike_macro::test]
 async fn top_k_rejects_a_resumed_partition_filter() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2953,6 +2961,7 @@ mod guardrails_and_top_k_retries {
     /// The same table for a scan, a query and a Top-K: guardrail on or off,
     /// before or after the client's total timeout.
     async fn guardrail_and_total_timeout(kind: Kind) {
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(kind).await else { return };
         let nodes = f.client.nodes();
         let with_total = |ms: u32| {
@@ -3014,6 +3023,7 @@ mod guardrails_and_top_k_retries {
     /// keeps retrying until its retries run out, as before.
     #[aerospike_macro::test]
     async fn a_socket_timeout_ends_a_top_k_but_a_scan_or_query_retries() {
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let mut policy = f.throttled();
         policy.base_policy.socket_timeout = 500;
@@ -3044,6 +3054,7 @@ mod guardrails_and_top_k_retries {
     #[aerospike_macro::test]
     async fn a_top_k_with_no_timeouts_waits_at_most_10_seconds_for_its_reply() {
         const TOP_K_READ_TIMEOUT: Duration = Duration::from_secs(10);
+        let _jobs = common::top_k_jobs().await;
         let Some(client) = top_k_client().await else { return };
         // The server's throttle bottoms out near 4 s for 400 records, so use
         // 1 600 per node at 100/s (~16 s) to run past 10 s.
@@ -3103,6 +3114,7 @@ mod guardrails_and_top_k_retries {
     /// and the query returns its full, exact result.
     #[aerospike_macro::test]
     async fn a_node_that_failed_before_sending_is_retried_and_the_result_is_complete() {
+        let _jobs = common::top_k_jobs().await;
         let Some(client) = breaker_client().await else { return };
         let f = Fixture::new(client).await;
         let victim = f.client.nodes().pop().unwrap();
@@ -3124,6 +3136,7 @@ mod guardrails_and_top_k_retries {
     /// one error and no rows, though the other nodes answered.
     #[aerospike_macro::test]
     async fn a_top_k_whose_node_never_recovers_returns_no_rows() {
+        let _jobs = common::top_k_jobs().await;
         let Some(client) = breaker_client().await else { return };
         let f = Fixture::new(client).await;
         let victim = f.client.nodes().pop().unwrap();
@@ -3151,6 +3164,7 @@ mod guardrails_and_top_k_retries {
     /// "retry later" text, no rows and no retry; queries already running complete.
     #[aerospike_macro::test]
     async fn a_top_k_over_the_job_limit_is_refused_with_22_and_not_retried() {
+        let _jobs = common::top_k_jobs_limited().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let nodes = f.client.nodes();
         let mut policy = f.throttled();
@@ -3184,6 +3198,7 @@ mod guardrails_and_top_k_retries {
     /// slot, so the next Top-K is admitted and completes.
     #[aerospike_macro::test]
     async fn a_top_k_stopped_by_the_guardrail_frees_its_job_slot() {
+        let _jobs = common::top_k_jobs_limited().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let nodes = f.client.nodes();
         let policy = f.throttled();
@@ -3210,6 +3225,7 @@ mod guardrails_and_top_k_retries {
             println!("skipped: AEROSPIKE_KILL_NODE_CMD not set");
             return;
         };
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let size = f.client.nodes().len();
         if size < 2 {
@@ -3256,6 +3272,7 @@ mod guardrails_and_top_k_retries {
     /// query keeps the rows it streamed. Needs 2+ nodes.
     #[aerospike_macro::test]
     async fn a_top_k_rejected_by_one_node_returns_no_partial_result() {
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let nodes = f.client.nodes();
         if nodes.len() < 2 {

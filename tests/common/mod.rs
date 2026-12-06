@@ -209,6 +209,24 @@ pub async fn lock_index_ops() -> tokio::sync::MutexGuard<'static, ()> {
     index_ops().await.lock().await
 }
 
+/// The Top-K queries of the suite against the tests that set the limit of
+/// Top-K jobs. The limit (`order-by-jobs-limit`) is one for the whole node:
+/// while a test holds it at 1, the node refuses the Top-K of every other test
+/// with FORBIDDEN (22).
+static TOP_K_JOBS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// Held by a test while it runs Top-K queries: no test sets the job limit
+/// meanwhile. Any number of tests hold it together.
+pub async fn top_k_jobs() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    TOP_K_JOBS.read().await
+}
+
+/// Held by a test that sets the job limit of the node: no other test runs a
+/// Top-K meanwhile.
+pub async fn top_k_jobs_limited() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    TOP_K_JOBS.write().await
+}
+
 async fn list_indexes(client: &Client, namespace: &str) -> Vec<HashMap<String, String>> {
     let node = client
         .random_node()
