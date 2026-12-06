@@ -747,7 +747,8 @@ impl Cluster {
                     if drained.is_empty() {
                         break;
                     }
-                    self.add_nodes_and_aliases(&drained);
+                    let taken = self.add_nodes_and_aliases(&drained);
+                    self.name_client_to(&taken).await;
                     added.extend(drained.iter().cloned());
 
                     let peer_fetches = drained.iter().map(|node| {
@@ -1081,7 +1082,8 @@ impl Cluster {
             // The old node goes first, so no reader of the node list finds
             // two nodes of one name.
             self.remove_nodes_and_aliases(vec![old]);
-            self.add_nodes_and_aliases(&[new]);
+            let taken = self.add_nodes_and_aliases(&[new]);
+            self.name_client_to(&taken).await;
             moved = true;
         }
         moved
@@ -1138,7 +1140,7 @@ impl Cluster {
             return None;
         }
 
-        let moved = Arc::new(self.create_node(nv).await);
+        let moved = Arc::new(self.create_node(nv));
         if let Some(advertised) = node.advertised() {
             moved.update_advertised(advertised);
         }
@@ -1267,7 +1269,7 @@ impl Cluster {
                 );
             }
 
-            let node = Arc::new(self.create_node(nv).await);
+            let node = Arc::new(self.create_node(nv));
             node.update_advertised(peer.advertised.clone());
             Some(Validated {
                 peer_name: peer.node_name.clone(),
@@ -1838,7 +1840,7 @@ impl Cluster {
             // Construct the seed Node up front — Java's
             // `validatePeers → Node.refreshPeers` flow needs a Node so it
             // can issue `peers-…` over its own pool.
-            let seed_node = Arc::new(self.create_node(seed_node_validator).await);
+            let seed_node = Arc::new(self.create_node(seed_node_validator));
 
             // Under `seed_only_cluster` peer discovery is the very
             // thing the option disables. Add the seed Node and move on
@@ -1946,7 +1948,7 @@ impl Cluster {
                         );
                     }
 
-                    let node = Arc::new(self.create_node(peer_nv).await);
+                    let node = Arc::new(self.create_node(peer_nv));
                     node.update_advertised(peer.advertised.clone());
                     let v = Validated {
                         peer_name: peer.node_name.clone(),
@@ -2027,7 +2029,8 @@ impl Cluster {
         // The aliases are written here, with the nodes and for the nodes the
         // list takes: one written as a node was validated would outlive a
         // node dropped later in this pass, or one the list refuses.
-        self.add_nodes_and_aliases(&list);
+        let taken = self.add_nodes_and_aliases(&list);
+        self.name_client_to(&taken).await;
         !list.is_empty()
     }
 
@@ -2035,7 +2038,7 @@ impl Cluster {
         list.iter().any(|node| node.name() == name)
     }
 
-    async fn create_node(&self, nv: NodeValidator) -> Node {
+    fn create_node(&self, nv: NodeValidator) -> Node {
         // Shape the node's metrics with the current metrics policy and enable
         // collection immediately if the cluster already has metrics on (so
         // nodes discovered after `enable_metrics` still record).
@@ -2043,15 +2046,20 @@ impl Cluster {
         if self.metrics_enabled() {
             metrics.set_enabled(true);
         }
-        let res = Node::new(
+        Node::new(
             self.client_policy(),
             Arc::new(nv),
             metrics,
             self.opening_connections.clone(),
             self.buffer_pool.clone(),
-        );
-        res.send_user_agent_id().await;
-        res
+        )
+    }
+
+    /// Names the client to the nodes the list has just taken. A node that
+    /// was made and then dropped, as a second find of a node or as one the
+    /// list refused, is not told.
+    async fn name_client_to(&self, nodes: &[Arc<Node>]) {
+        futures::future::join_all(nodes.iter().map(|node| node.send_user_agent_id())).await;
     }
 
     // ---- Metrics API ----
@@ -2723,7 +2731,7 @@ impl Cluster {
         }
     }
 
-    fn add_nodes_and_aliases(&self, friend_list: &[Arc<Node>]) {
+    fn add_nodes_and_aliases(&self, friend_list: &[Arc<Node>]) -> Vec<Arc<Node>> {
         // Aliases and the count go to the nodes the list took, not to the
         // ones offered: an alias of a node the list refused would name a
         // node outside the list and keep it alive there.
@@ -2735,7 +2743,7 @@ impl Cluster {
         // the policy can change before the node is in the list, where a
         // change finds it. It takes the policy of now, under the lock a
         // change holds.
-        let _metrics = lock(&self.metrics);
+        let metrics = lock(&self.metrics);
         let enabled = self.metrics_enabled();
         let policy = self.metrics_policy();
         for node in &added {
@@ -2745,6 +2753,8 @@ impl Cluster {
                 node.metrics().incr_node_added();
             }
         }
+        drop(metrics);
+        added
     }
 
     fn remove_nodes_and_aliases(&self, mut nodes_to_remove: Vec<Arc<Node>>) {

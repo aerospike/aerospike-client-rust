@@ -154,6 +154,24 @@ async fn the_client_names_itself_only_to_a_node_that_knows_the_command() {
     }
 }
 
+/// A node is named to once, when it joins the cluster. With two seeds that
+/// list each other, each is found twice, as a seed and as the peer of the
+/// other; the second find is dropped and is not named to.
+#[aerospike_macro::test]
+async fn the_client_names_itself_once_to_a_node_found_twice() {
+    let (a, b) = pair_of("8.1.0.0", "8.1.0.0").await;
+    a.unset("*");
+    b.unset("*");
+    let client = client_of(&[&a, &b]).await;
+    assert_eq!(client.nodes().len(), 2);
+    for _ in 0..3 {
+        let _ = client.tend_once().await;
+    }
+    for node in [&a, &b] {
+        assert_eq!(node.asked("user-agent-set:value=").len(), 1, "{:?}", node.asked("user-agent-set"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // What every node must support
 // ---------------------------------------------------------------------------

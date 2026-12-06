@@ -524,6 +524,9 @@
     never stops the batch for the others, and `Sequential` asks the nodes from the task of the
     caller, those that hold several keys at the same time. The documentation now says what the
     client does. No behaviour changes.
+  * [CLIENT-6204] The client named itself (`user-agent-set`) to every node it validated, also to
+    one it then dropped: a node found a second time, as a seed and as the peer of another seed, was
+    told twice at every start. A node is now told once, when it joins the cluster.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
