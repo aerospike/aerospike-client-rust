@@ -29,7 +29,7 @@ use aerospike_rt::time::{Duration, Instant};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::vec::Vec;
 
 pub use self::node::Node;
@@ -393,8 +393,9 @@ impl Cluster {
         let discovered: Vec<Host> = cluster.nodes().iter().map(|n| n.host()).collect();
         cluster.merge_seeds(&discovered);
 
-        let cluster_for_tend = cluster.clone();
-        let handle = aerospike_rt::spawn(Cluster::tend_thread(cluster_for_tend, rx));
+        // The tend does not keep the cluster alive: a client that is dropped
+        // without `close` ends it.
+        let handle = aerospike_rt::spawn(Cluster::tend_thread(Arc::downgrade(&cluster), rx));
         *lock(&cluster.tend_task) = Some(handle);
         debug!("New cluster initialized and ready to be used...");
         Ok(cluster)
@@ -498,15 +499,34 @@ impl Cluster {
         Self::assemble(policy, seeds, refresher, tx)
     }
 
-    async fn tend_thread(cluster: Arc<Cluster>, mut rx: Receiver<()>) {
+    /// The tend task. It holds the cluster only while a tend runs, so the
+    /// cluster goes away with its last user: a client that was dropped
+    /// without `close` leaves no task that asks the nodes for good. The
+    /// channel is the cluster's, and closes with it.
+    async fn tend_thread(weak: Weak<Cluster>, mut rx: Receiver<()>) {
         use futures::{FutureExt, StreamExt};
 
-        let tend_interval = cluster.client_policy.load().tend_interval;
+        let Some(tend_interval) = weak.upgrade().map(|c| c.client_policy.load().tend_interval)
+        else {
+            return;
+        };
 
+        // The cluster to close: the one `close` was called on, or the one
+        // whose last user went away while a tend ran.
+        let mut closing: Option<Arc<Cluster>> = None;
         loop {
             match rx.try_recv() {
                 Err(TryRecvError::Closed) => break,
                 Ok(()) | Err(TryRecvError::Empty) => {
+                    let Some(cluster) = weak.upgrade() else {
+                        break;
+                    };
+                    // A `close` whose future was dropped before it closed the
+                    // channel has still closed the cluster.
+                    if cluster.closed.load(Ordering::Relaxed) {
+                        closing = Some(cluster);
+                        break;
+                    }
                     // A panic inside one tend cycle (a malformed partition
                     // map, say) must not end the tend task: that would freeze
                     // the cluster view silently for the life of the client.
@@ -522,11 +542,16 @@ impl Cluster {
                             error!("Cluster tend cycle panicked; the cluster view was not refreshed");
                         }
                     }
+                    // The last client may have been dropped while this tend
+                    // ran: the cluster then goes away here, with its nodes
+                    // and their connections.
+                    drop(cluster);
                     // Sleep until the next cycle, but wake immediately when
                     // `close()` closes the channel — otherwise shutdown
                     // cleanup (clearing nodes/aliases below) would lag up to
                     // a full tend interval behind close() — or when a peer
-                    // validated in the background is waiting to be added.
+                    // validated in the background is waiting to be added,
+                    // or when the cluster is dropped.
                     let sleep =
                         aerospike_rt::sleep(Duration::from_millis(u64::from(tend_interval)));
                     futures::select! {
@@ -536,6 +561,12 @@ impl Cluster {
                 }
             }
         }
+
+        // A cluster that was dropped between two tends is gone with its
+        // nodes and its seed provider; there is nothing left to close.
+        let Some(cluster) = closing.or_else(|| weak.upgrade()) else {
+            return;
+        };
 
         // The provider is closed here, after the last refresh has returned
         // and never concurrently with one.
@@ -2386,8 +2417,7 @@ impl Cluster {
         }
         // OnceLock: set once at construction; ignore the (impossible) re-set.
         let _ = self.dyn_config.set(dyn_config);
-        let cluster = self.clone();
-        let handle = aerospike_rt::spawn(Cluster::config_watch_thread(cluster));
+        let handle = aerospike_rt::spawn(Cluster::config_watch_thread(Arc::downgrade(self)));
         *lock(&self.config_watch_task) = Some(handle);
     }
 
@@ -2494,21 +2524,28 @@ impl Cluster {
     /// changes until the cluster is closed. Interval comes from
     /// `static.client.config_interval` (minimum 1s).
     #[cfg(feature = "dynamic-config")]
-    async fn config_watch_thread(cluster: Arc<Cluster>) {
-        let Some(dyn_config) = cluster.dyn_config.get().cloned() else {
+    async fn config_watch_thread(weak: Weak<Cluster>) {
+        let Some(dyn_config) = weak.upgrade().and_then(|c| c.dyn_config.get().cloned()) else {
             return;
         };
         debug!("Starting dynamic-config watch task...");
+        // The cluster is held only while a document is applied: a client
+        // that is dropped without `close` ends this task too.
         loop {
-            if cluster.closed.load(Ordering::Relaxed) {
+            let Some(interval_ms) = weak
+                .upgrade()
+                .filter(|c| !c.closed.load(Ordering::Relaxed))
+                .map(|c| u64::from(c.client_policy.load().config_interval.max(1000)))
+            else {
                 break;
-            }
-            let interval_ms = u64::from(cluster.client_policy.load().config_interval.max(1000));
+            };
             aerospike_rt::sleep(Duration::from_millis(interval_ms)).await;
-            if cluster.closed.load(Ordering::Relaxed) {
+            let loaded = dyn_config.provider().load().await;
+            let Some(cluster) = weak.upgrade().filter(|c| !c.closed.load(Ordering::Relaxed))
+            else {
                 break;
-            }
-            match dyn_config.provider().load().await {
+            };
+            match loaded {
                 Ok(Some(doc)) => cluster.apply_config_doc(&dyn_config, doc),
                 Ok(None) => {}
                 Err(err) => {

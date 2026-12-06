@@ -459,6 +459,11 @@
     and inside a transaction a `commit` or an `abort` could start beside them. The tasks are now
     stopped when the future is dropped, and each one counts as a command of its transaction for
     as long as it runs.
+  * [CLIENT-6187] A `Client` that was dropped without `close` kept its tend task, and with the
+    task its nodes and their connections, until the process ended; a `close` whose future was
+    dropped at the wrong moment did the same. The tend task and the watcher of the configuration
+    file no longer keep the cluster alive: they end, and the connections are closed, within one
+    tend interval of the last `Client` (and the last query that reads from it) going away.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

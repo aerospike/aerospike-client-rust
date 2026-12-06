@@ -26,11 +26,11 @@ use std::time::Duration;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchOperation, BatchPolicy, BatchWritePolicy, ClientResultCode,
+    as_bin, as_key, BatchOperation, BatchPolicy, BatchWritePolicy, Client, ClientResultCode,
     Concurrency, Key, Txn, TxnRollPolicy, TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
-use super::retry_steps::{batch_budget, budget, client, halves, is, Act, Fake, Reply};
+use super::retry_steps::{batch_budget, budget, client, client_policy, halves, is, Act, Fake, Reply};
 
 /// Runs `call` for this long and drops it. Panics when the call ends first.
 async fn dropped_after<T>(millis: u64, call: impl Future<Output = T>) {
@@ -178,4 +178,23 @@ async fn a_batch_dropped_before_its_answers_is_settled_with_its_transaction() {
 #[aerospike_macro::test]
 async fn a_batch_asked_at_once_stops_when_it_is_dropped() {
     settled_after_its_drop(Concurrency::Parallel).await;
+}
+
+/// A client that is dropped without `close` leaves nothing running: its
+/// tend stops asking the nodes.
+#[aerospike_macro::test]
+async fn a_client_that_is_dropped_stops_tending() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = Client::new(&client_policy(), &vec![node.host()]).await.expect("the node answers");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let while_alive = node.asked("").len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(node.asked("").len() > while_alive, "the client does not tend");
+
+    drop(client);
+    // A tend that was running ends; no other one starts.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_the_drop = node.asked("").len();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(node.asked("").len(), after_the_drop, "the tend of a dropped client goes on");
 }
