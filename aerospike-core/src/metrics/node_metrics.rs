@@ -425,13 +425,8 @@ impl NodeMetrics {
             return false;
         }
         let range = self.sampler_range.load(Ordering::Relaxed);
-        if range == 0 {
-            // Unreachable via the constructors (range >= 1), but `Sampler`'s
-            // fields are public — guard the modulo against a hand-built 0.
-            return false;
-        }
         let threshold = self.sampler_threshold.load(Ordering::Relaxed);
-        draw % range < threshold
+        Sampler::takes(range, threshold, draw)
     }
 
     /// [`should_sample_draw`](Self::should_sample_draw) with the draw taken
@@ -745,6 +740,13 @@ impl NodeMetrics {
 
     /// Drains the live counters and histograms into an owned snapshot, resetting
     /// the live values.
+    ///
+    /// The counters are taken one after the other with no lock, while the
+    /// commands go on counting. A snapshot can therefore hold one of two
+    /// counts that belong together without the other: a connection that
+    /// was opened whose attempt is in the snapshot before, a close whose
+    /// reason is in the next. Each event is in exactly one snapshot, so the
+    /// sums over the snapshots, which is what the cluster reports, are exact.
     #[must_use]
     pub(crate) fn get_and_reset(&self) -> NodeMetricsSnapshot {
         let mut snapshot = NodeMetricsSnapshot::new(read(&self.policy).clone());

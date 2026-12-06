@@ -535,6 +535,33 @@ third takes away the count of a task of a dropped batch as a running command of 
 transaction. It holds a commit back only until the runtime has dropped the stopped task, a
 moment no fake can time.
 
+### Metrics (`aerospike-core/src/metrics/histogram.rs`, `sampler.rs`, the metrics of `cluster/mod.rs`)
+
+A command records its time in a histogram of its node, when the sampler takes it. Every tend,
+and every `Client::metrics`, drains the nodes into the metrics the cluster keeps for each
+host, and a change of policy (`enable_metrics`) reshapes both. Which bucket a value lands in,
+what a merge keeps and which draws a sampler takes are functions of plain values. The change
+of policy is the one place where the nodes and the kept metrics must be seen together: it
+holds the lock of the kept metrics from the store of the policy to the last node, a drain
+holds the same lock, and a node takes the policy of the moment it joins the list under it.
+
+| Property | Harness or test |
+| --- | --- |
+| Whatever shape is asked for, a value lands in a bucket the histogram has, and a larger value never in a lower one | `a_value_lands_in_a_bucket_and_a_larger_one_not_below_it` |
+| A bucket is closed at its upper bound: the bound is in it and the next value in the next, up to the last bucket, which takes everything above | `a_bucket_is_closed_at_its_upper_bound`, test `default_layout_is_upper_closed_powers_of_two` |
+| A sample is in exactly one bucket; a merge of two histograms of a shape loses none and keeps the smallest and the largest | `no_sample_is_lost_or_counted_twice`, tests `merge_combines_counts`, `merge_of_empty_histogram_keeps_min` |
+| A sampler is a fraction between none and all, whatever it is built from | `a_sampler_is_a_fraction_between_none_and_all` |
+| Any two numbers and any draw give an answer, and of `range` draws in a row exactly `threshold` are taken (ranges up to 4) | `a_sampler_records_its_fraction_of_the_draws` |
+| After a change of unit, no time taken in the unit of before is reported, while another thread reads the metrics: 20000 changes | test `a_change_of_unit_leaves_no_time_in_the_unit_of_before` |
+| A node that joins after the metrics were enabled records under the policy of now, and one that joins after they were disabled does not | test `a_node_that_joins_after_the_metrics_were_enabled_records` |
+
+The proofs and the tests were checked against 18 mutants: the two faults that were fixed, put
+back, and each line of the bucket rule, of the merge and of the sampler broken. Each fails a
+harness or a test; four fail only their harness (a smallest value not kept by a sample or by a
+merge into an empty histogram, a sampler with a range of 0, a bucket past the last one, whose
+test run was stopped by its time limit). One survives: `disable_metrics` without the lock,
+which matters only against a node that joins at that moment.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of

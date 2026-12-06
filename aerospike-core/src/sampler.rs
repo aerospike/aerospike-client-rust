@@ -100,17 +100,68 @@ impl Sampler {
         Sampler::new(RANGE, (p * RANGE as f64) as u64)
     }
 
+    /// Whether a command with this draw is recorded by a sampler of
+    /// `threshold` in `range`. The one place the decision is made: a node
+    /// keeps the two numbers apart from the `Sampler` and asks here.
+    ///
+    /// A `range` of 0 records nothing. No constructor gives one, but a node
+    /// reads its two numbers one after the other while a policy changes.
+    #[must_use]
+    pub(crate) const fn takes(range: u64, threshold: u64, draw: u64) -> bool {
+        range != 0 && draw % range < threshold
+    }
+
     /// Returns `true` if the event should be sampled, drawing from `rand`.
     #[must_use]
     #[cfg(test)]
     pub(crate) const fn should_sample(&self, rand: &mut XorShift) -> bool {
-        // `range` is always >= 1 via the constructors, which are the only
-        // way to build one outside this module; the guard keeps a test-built
-        // `Sampler { range: 0, .. }` from dividing by zero.
-        if self.range == 0 {
-            return false;
+        Self::takes(self.range, self.threshold, rand.next_u64())
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever it is built from, a sampler has a range of 1 or more and a
+    /// threshold that is not above it; one of all records every draw and one
+    /// of none records no draw.
+    #[kani::proof]
+    fn a_sampler_is_a_fraction_between_none_and_all() {
+        let s = Sampler::new(kani::any(), kani::any());
+        assert!(s.range >= 1 && s.threshold <= s.range);
+        let draw: u64 = kani::any();
+        assert!(Sampler::takes(Sampler::all().range, Sampler::all().threshold, draw));
+        assert!(!Sampler::takes(Sampler::never().range, Sampler::never().threshold, draw));
+        if s.threshold == s.range {
+            assert!(Sampler::takes(s.range, s.threshold, draw));
         }
-        rand.next_u64() % self.range < self.threshold
+        if s.threshold == 0 {
+            assert!(!Sampler::takes(s.range, s.threshold, draw));
+        }
+    }
+
+    /// Any two numbers and any draw give an answer: the pair a node reads
+    /// in the middle of a change of policy does not stop the command. And
+    /// of `range` draws in a row, exactly `threshold` are recorded: here for
+    /// every sampler of a range up to 4.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_sampler_records_its_fraction_of_the_draws() {
+        let _ = Sampler::takes(kani::any(), kani::any(), kani::any());
+        let s = Sampler::new(kani::any(), kani::any());
+        kani::assume(s.range <= 4);
+        let first: u64 = kani::any();
+        kani::assume(first <= u64::MAX - 4);
+        let mut taken = 0;
+        let mut k = 0;
+        while k < s.range {
+            if Sampler::takes(s.range, s.threshold, first + k) {
+                taken += 1;
+            }
+            k += 1;
+        }
+        assert_eq!(taken, s.threshold);
     }
 }
 
