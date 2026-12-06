@@ -52,6 +52,27 @@ pub const fn message(last: bool, ok: bool) -> Message {
     }
 }
 
+/// What the client does with the answer for a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// It is the outcome of the row.
+    Take,
+    /// The row has its outcome already: the answer cannot be trusted, and
+    /// the try ends as one whose answer cannot be read.
+    Twice,
+}
+
+/// What to do with the answer for a row that is `settled` or not. Every
+/// row of a request is sent without an outcome, so a row that has one was
+/// answered before in the same answer.
+pub const fn place(settled: bool) -> Place {
+    if settled {
+        Place::Twice
+    } else {
+        Place::Take
+    }
+}
+
 /// The rows a try of a batch command carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Carry {
@@ -85,6 +106,12 @@ mod tests {
     fn a_row_is_settled_by_a_record_or_an_error() {
         assert!(!settled(false, false));
         assert!(settled(true, false) && settled(false, true) && settled(true, true));
+    }
+
+    #[test]
+    fn an_answer_is_taken_for_a_row_that_has_none() {
+        assert_eq!(place(false), Place::Take);
+        assert_eq!(place(true), Place::Twice);
     }
 
     #[test]

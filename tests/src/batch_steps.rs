@@ -234,6 +234,21 @@ async fn a_row_that_a_node_left_out_of_its_answer_says_so() {
     assert_eq!(given, [(0, true), (1, false), (2, true)]);
 }
 
+/// A row that a node answers twice in one answer: the answer cannot be
+/// trusted. The call fails, and the row keeps the first of the two.
+#[aerospike_macro::test]
+async fn a_row_answered_twice_fails_the_batch() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops = writes(&keys(2));
+    node.batch(&[Reply::Found(0), Reply::Code(0, KEY_EXISTS), Reply::Found(1), Reply::End(0)]);
+    let err = client.batch(&batch_budget(2, 0, 0, 0), &mut ops).await.expect_err("the answer is damaged");
+    assert_eq!(err.client_result_code(), Some(ClientResultCode::ParseError), "{err:?}");
+    assert_eq!(node.tries(), 1, "an answer that cannot be read is not retried");
+    assert!(ops[0].record().is_some() && ops[0].error().is_none(), "{:?}", ops[0].error());
+    assert!(ops[1].in_doubt(), "row 1 was sent and its answer was not read: {:?}", ops[1].error());
+}
+
 // ---------------------------------------------------------------------------
 // The tries of a batch
 // ---------------------------------------------------------------------------

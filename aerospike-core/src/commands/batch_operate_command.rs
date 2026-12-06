@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 
-use crate::batch::row_rules::{self, Carry, Message};
+use crate::batch::row_rules::{self, Carry, Message, Place};
 use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
@@ -787,6 +787,9 @@ impl BatchOperateCommand {
                     let batch_op = batch_ops
                         .get_mut(batch_record.batch_index)
                         .ok_or_else(|| Error::bad_response("batch row index out of range"))?;
+                    if row_rules::place(batch_op.0.has_outcome()) == Place::Twice {
+                        return Err(Error::bad_response("batch row answered twice"));
+                    }
 
                     // Update transaction state with version info
                     if let Some(txn) = txn {
@@ -849,6 +852,9 @@ impl BatchOperateCommand {
                     let batch_op = batch_ops
                         .get_mut(index as usize)
                         .ok_or_else(|| Error::bad_response("batch row index out of range"))?;
+                    if row_rules::place(batch_op.0.has_outcome()) == Place::Twice {
+                        return Err(Error::bad_response("batch row answered twice"));
+                    }
                     // In-doubt mirrors Java's `Command.batchInDoubt`: a row
                     // error in this response is definitive for this attempt,
                     // so a write is only in doubt when an earlier attempt was

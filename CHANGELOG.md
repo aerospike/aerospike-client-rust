@@ -433,6 +433,9 @@
     that had succeeded came back as `KEY_EXISTS`. Only the rows that have no answer are sent
     again now, as was already the case for `Sequence` and `PreferRack`. The Java client sends
     them all again.
+  * [CLIENT-6180] A batch answer that named the same row twice replaced the first answer of
+    that row with the second. It now fails the batch like any answer that cannot be read; the
+    row keeps its first answer.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
