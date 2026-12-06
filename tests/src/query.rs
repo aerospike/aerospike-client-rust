@@ -3033,13 +3033,19 @@ mod guardrails_and_top_k_retries {
         o.assert_not_retried();
         o.assert_ended_at(Duration::from_millis(500));
 
-        // With no retries the top error is -11, with the socket timeout (9) as its cause.
+        // With no retries the error is the same: a timeout (9) with the socket
+        // timeout as its cause. The one attempt of a stream is not counted
+        // against `max_retries`, and a Top-K that was not retried does not say
+        // that its retries ran out (-11).
         let mut no_retries = policy.clone();
         no_retries.base_policy.max_retries = 0;
         let o = f.run(&no_retries, Kind::TopK).await;
-        o.assert_failed("-11 over a socket timeout", |e| {
-            e.matches_client(&[ClientResultCode::MaxRetriesExceeded]) && e.cause().is_some_and(is_client_timeout)
+        o.assert_failed("a timeout over a socket timeout, and no -11", |e| {
+            is_client_timeout(e)
+                && e.cause().is_some_and(is_client_timeout)
+                && !e.matches_client(&[ClientResultCode::MaxRetriesExceeded])
         });
+        o.assert_not_retried();
 
         for kind in [Kind::Scan, Kind::Query] {
             let o = f.run(&policy, kind).await;
