@@ -26,6 +26,7 @@ use crate::commands::admin_command::AdminCommand;
 use crate::commands::buffer::{self, Buffer, MAX_BUFFER_SIZE};
 use crate::commands::retry_rules::{self, Left};
 use crate::errors::{Error, Result};
+use crate::net::recovery_rules::{self, Reading};
 use crate::net::Host;
 #[cfg(not(test))]
 use crate::policy::AuthMode;
@@ -1540,6 +1541,20 @@ impl<'a> ConnectionRecovery<'a> {
         }
 
         self.conn.set_socket_timeout(None, self.conn.timeout_delay);
+        // The reader of a batch answer keeps what it read in a buffer of its
+        // own, and that buffer is gone. With a part of a message head read
+        // (the eight bytes that give its length, or the bytes that say
+        // whether it is the last message), the end of the answer cannot be
+        // found from what is left on the wire: the connection is not
+        // recovered, and is closed.
+        let reading = match self.conn.state {
+            ConnectionState::ReadingStreamHeader(_) => Reading::MessageHead,
+            ConnectionState::ReadingStreamBody(_) => Reading::MessageBody,
+            _ => Reading::Single,
+        };
+        if !recovery_rules::can_resume(reading, self.conn.bytes_read, self.compressed_msg) {
+            return;
+        }
         match self.conn.state {
             ConnectionState::Ready | ConnectionState::Closed | ConnectionState::Writing => (),
             ConnectionState::ReadingHeader(total_size) => {
@@ -1661,12 +1676,16 @@ impl<'a> ConnectionRecovery<'a> {
             }
         }
 
-        assert!(self.conn.bytes_read == total_size);
+        if self.conn.bytes_read != total_size {
+            return Err(Error::bad_response("recovery read past the end of a message"));
+        }
         Ok(())
     }
 
     async fn read_stream_header(&mut self, total_size: usize) -> Result<usize> {
-        assert_eq!(total_size, 8);
+        if total_size != recovery_rules::MESSAGE_HEAD {
+            return Err(Error::bad_response("a message head is eight bytes"));
+        }
         if total_size > self.conn.bytes_read {
             // read the rest of the header
             if let Err(cause) = self
@@ -1680,6 +1699,9 @@ impl<'a> ConnectionRecovery<'a> {
         }
 
         let proto = self.conn.buffer.read_u64(Some(0))?;
+        // Bytes that are not the head of a message: the place in the answer
+        // is lost.
+        self.conn.validate_header(proto)?;
         let msg_type = ((proto >> 48) & 0xFF) as u8;
         self.compressed_msg = msg_type == buffer::AS_MSG_TYPE_COMPRESSED;
 
@@ -1705,7 +1727,9 @@ impl<'a> ConnectionRecovery<'a> {
                 }
             }
 
-            assert!(self.conn.bytes_read == total_size);
+            if self.conn.bytes_read != total_size {
+                return Err(Error::bad_response("recovery read past the end of a message"));
+            }
             self.compressed_msg = false;
             return Ok(false);
         }
@@ -1728,17 +1752,17 @@ impl<'a> ConnectionRecovery<'a> {
                 }
             }
 
-            assert!(self.conn.bytes_read == total_size);
+            if self.conn.bytes_read != total_size {
+                return Err(Error::bad_response("recovery read past the end of a message"));
+            }
             return Ok(false);
         }
 
         // Still the header portion, so we need to read the rest of it and
-        // figure out if this is the last message in the stream.
+        // figure out if this is the last message in the stream. No more than
+        // the message has: the bytes after it are the next message's.
         if usize::from(crate::commands::buffer::MSG_TOTAL_HEADER_SIZE) > self.conn.bytes_read {
-            let remaining = min(
-                total_size,
-                usize::from(crate::commands::buffer::MSG_TOTAL_HEADER_SIZE) - self.conn.bytes_read,
-            );
+            let remaining = recovery_rules::head_left(total_size, self.conn.bytes_read);
             if let Err(cause) = self
                 .conn
                 .read_buffer_at(self.conn.bytes_read, remaining)
@@ -1768,7 +1792,9 @@ impl<'a> ConnectionRecovery<'a> {
             }
         }
 
-        assert!(self.conn.bytes_read == total_size);
+        if self.conn.bytes_read != total_size {
+            return Err(Error::bad_response("recovery read past the end of a message"));
+        }
         Ok(last_record)
     }
 }

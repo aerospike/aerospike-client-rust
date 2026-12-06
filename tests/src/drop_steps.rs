@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchOperation, BatchPolicy, BatchWritePolicy, Bins, Client,
-    ClientResultCode, Concurrency, Key, ReadPolicy, ResultCode, Txn, TxnRollPolicy, TxnState,
-    TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy, Bins,
+    Client, ClientResultCode, Concurrency, Key, ReadPolicy, ResultCode, Txn, TxnRollPolicy,
+    TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
 use super::retry_steps::{
@@ -229,6 +229,71 @@ fn a_call_dropped_outside_a_runtime_does_not_panic() {
     runtime.block_on(async {
         assert_eq!(client.metrics().connections_in_use, 0, "the connection is not closed");
     });
+}
+
+/// A batch that timed out with the head of a message cut: the bytes the
+/// client has of that head are not enough to find the end of the answer, so
+/// the connection is not used again. The next command gets its own answer.
+#[aerospike_macro::test]
+async fn a_batch_cut_in_the_head_of_a_message_does_not_leave_its_connection() {
+    // The second message of the answer is 304 bytes long. Inside it, record
+    // bytes that read as a message of 22 bytes with the end mark, for a
+    // reader that took the message for 48 bytes long.
+    let mut second = vec![0u8; 304];
+    second[48..56].copy_from_slice(&[2, 3, 0, 0, 0, 0, 0, 22]);
+    second[56..78].copy_from_slice(&header(0, 1, 0));
+    // What is left reads as the answer to a read: a record of generation 7.
+    let mut record = header(0, 0, 0);
+    record[6..10].copy_from_slice(&7u32.to_be_bytes());
+    let record = framed(&record);
+    second[78..78 + record.len()].copy_from_slice(&record);
+    let head = framed(&second)[..8].to_vec();
+
+    // The read of the head ends at its own timeout, or is dropped with the
+    // batch at the deadline of the batch.
+    for (cut, socket_timeout) in (1..8).flat_map(|cut| [(cut, 300), (cut, 5000)]) {
+        let node = Fake::start("A1", Act::Code(2)).await;
+        let client = client(&[&node]).await;
+        // A read first: its answer leaves the head of a message in the
+        // buffer of the connection, where a reader that looks for the head
+        // of the batch message finds bytes that pass for one.
+        let mut read = ReadPolicy::default();
+        read.base_policy.max_retries = 0;
+        client.get(&read, &key(9), Bins::All).await.expect_err("the node has no such record");
+        let mut first = framed(&header(0, 0, 0));
+        first.extend_from_slice(&head[..cut]);
+        let mut rest = head[cut..].to_vec();
+        rest.extend_from_slice(&second[..78]);
+        node.pieces(&[
+            Piece::Bytes(first),
+            Piece::Wait(600),
+            Piece::Bytes(rest),
+            Piece::Wait(600),
+            Piece::Bytes(second[78..].to_vec()),
+        ]);
+
+        // The answer is late: the batch gives up, and its connection is
+        // given two seconds to get the rest of the answer.
+        let mut policy = batch_budget(0, 300, socket_timeout, 0);
+        policy.base_policy.timeout_delay = 2000;
+        let read = BatchReadPolicy::default();
+        let mut ops: Vec<BatchOperation> =
+            (1..=2).map(|id| BatchOperation::read(&read, key(id), Bins::All)).collect();
+        client.batch(&policy, &mut ops).await.expect_err("the answer is late");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut read = ReadPolicy::default();
+        read.base_policy.max_retries = 0;
+        read.base_policy.total_timeout = 2000;
+        read.base_policy.socket_timeout = 2000;
+        let answer = client.get(&read, &key(3), Bins::All).await;
+        let error = answer.expect_err("the node has no such record");
+        assert_eq!(
+            error.server_result_code(),
+            Some(ResultCode::KeyNotFoundError),
+            "cut after {cut} byte(s), socket timeout {socket_timeout}: {error:?}"
+        );
+    }
 }
 
 /// A read whose future is dropped in the middle of the head of its answer:

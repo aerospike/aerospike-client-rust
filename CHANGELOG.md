@@ -471,6 +471,12 @@
     its answer lost count of the bytes it had taken. The connection was read on from the wrong
     place, went back to the pool in the middle of the answer, and the next command on it could
     return the record of another key. The count is kept now.
+  * [CLIENT-6190] With `timeout_delay` set, a batch that gave up in the middle of the head of
+    a message left a connection whose late answer was read with a wrong length. The connection
+    could go back to the pool in the middle of the answer, and the next command on it could
+    return a row of the batch as its own answer; an answer that did not add up panicked the task
+    that read it. Such a connection is closed now, and so is one whose late answer cannot be
+    read.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

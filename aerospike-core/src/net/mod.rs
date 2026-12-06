@@ -27,4 +27,5 @@ mod connection;
 mod connection_pool;
 pub mod host;
 mod parser;
+pub mod recovery_rules;
 pub mod sync;
