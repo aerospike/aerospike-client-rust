@@ -450,6 +450,9 @@
     roll back writes the server was rolling forward. The transaction is now left in
     `TxnState::CommitFailed` and in doubt, as after a mark that timed out: the abort is refused
     and another `commit` settles it.
+  * [CLIENT-6185] The writes of a batch of a transaction whose future was dropped after they
+    were sent were unknown to the transaction, like the single write above. They are now told
+    to it when the future is dropped.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

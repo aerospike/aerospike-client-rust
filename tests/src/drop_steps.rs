@@ -24,12 +24,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchPolicy, ClientResultCode, Key, Txn, TxnRollPolicy, TxnState,
-    TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, BatchOperation, BatchPolicy, BatchWritePolicy, ClientResultCode,
+    Concurrency, Key, Txn, TxnRollPolicy, TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
-use super::retry_steps::{budget, client, is, Act, Fake};
+use super::retry_steps::{batch_budget, budget, client, halves, is, Act, Fake, Reply};
 
 /// Runs `call` for this long and drops it. Panics when the call ends first.
 async fn dropped_after<T>(millis: u64, call: impl Future<Output = T>) {
@@ -117,4 +118,57 @@ async fn a_commit_dropped_at_its_mark_can_only_be_committed_again() {
     client.commit_with_policies(&verify, &roll, &txn).await.expect("the commit is tried again");
     assert_eq!(node.kinds(), ["mark", "roll-forward", "close"]);
     assert_eq!(txn.state(), TxnState::Committed);
+}
+
+/// Drops a batch of writes of a transaction before its nodes answered, and
+/// commits the transaction: every write that was sent is settled with it,
+/// and nothing of the batch is still running.
+async fn settled_after_its_drop(concurrency: Concurrency) {
+    let (even, odd) = halves().await;
+    let client = client(&[&even, &odd]).await;
+    let txn = Arc::new(Txn::new());
+    let mut policy = batch_budget(0, 5000, 5000, 0);
+    policy.concurrency = concurrency;
+    policy.base_policy.txn = Some(txn.clone());
+
+    // The keys are registered, the batch is sent and never answered.
+    for node in [&even, &odd] {
+        node.then(Act::Deadline);
+        node.batch(&[Reply::Stall]);
+    }
+    let write = BatchWritePolicy::default();
+    let bin = as_bin!("a", 1);
+    let keys: Vec<Key> = (1..=8).map(key).collect();
+    let mut ops: Vec<BatchOperation> = keys
+        .iter()
+        .map(|key| BatchOperation::write(&write, key.clone(), vec![operations::put(&bin)]))
+        .collect();
+    dropped_after(300, client.batch(&policy, &mut ops)).await;
+    assert!(even.batch_rows().len() == 1 && odd.batch_rows().len() == 1, "{concurrency:?}");
+
+    // Nothing of the batch is left to run beside a commit.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.metrics().connections_in_use, 0, "{concurrency:?}: the batch is still running");
+    assert!(txn.write_in_doubt(), "{concurrency:?}: the transaction was not told of the writes");
+    for key in &keys {
+        assert!(txn.write_exists_for_key(key), "{concurrency:?}: {key:?} is not a write of the transaction");
+    }
+
+    for node in [&even, &odd] {
+        node.forget();
+        node.then(Act::Found);
+    }
+    let (verify, roll) = once();
+    client.commit_with_policies(&verify, &roll, &txn).await.expect("the steps are answered");
+    let mut kinds = [even.kinds(), odd.kinds()].concat();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["batch", "batch", "mark"], "{concurrency:?}");
+}
+
+/// A batch of writes in a transaction whose future is dropped before its
+/// nodes answered: the transaction is told of every write that was sent,
+/// and its commit rolls them forward.
+#[aerospike_macro::test]
+async fn a_batch_dropped_before_its_answers_is_settled_with_its_transaction() {
+    settled_after_its_drop(Concurrency::Sequential).await;
 }

@@ -62,6 +62,34 @@ type IndexedOp = (BatchOperation, usize);
 /// pairs, plus one `(node, range)` for every command that has to be sent.
 type NodeGroups = (Vec<IndexedOp>, Vec<(Arc<Node>, std::ops::Range<usize>)>);
 
+/// The writes of a transaction that a batch command has sent and that have
+/// no outcome the command has handed on yet. A command that runs to its end
+/// tells the transaction itself which of them are in doubt, and empties
+/// this. A command whose future is dropped before that cannot, so this tells
+/// the transaction of all of them: nobody else will, and a write the commit
+/// or the abort does not know of is left as it is.
+struct OnTheWire {
+    txn: Option<Arc<crate::txn::Txn>>,
+    keys: Vec<crate::Key>,
+}
+
+impl OnTheWire {
+    /// The command is over, or has its rows back.
+    fn over(&mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Drop for OnTheWire {
+    fn drop(&mut self) {
+        if let Some(txn) = &self.txn {
+            for key in &self.keys {
+                txn.on_write_in_doubt(key);
+            }
+        }
+    }
+}
+
 pub struct BatchOperateCommand {
     policy: BatchPolicy,
     pub node: Arc<Node>,
@@ -76,6 +104,9 @@ pub struct BatchOperateCommand {
     /// not the loop, so the whole-command deadline can mark the rows with the
     /// same in-doubt rule as every other terminal failure.
     commands_sent: u32,
+    /// The writes of a transaction this command has sent, for the case that
+    /// its future is dropped.
+    on_the_wire: OnTheWire,
     /// The tries made so far and what the last one failed with, each try's
     /// failure chained on the one before. On the command for the same
     /// reason: when the whole-command deadline ends the loop from outside,
@@ -98,6 +129,7 @@ impl BatchOperateCommand {
             batch_ops,
             terminal_error: None,
             commands_sent: 0,
+            on_the_wire: OnTheWire { txn: None, keys: Vec::new() },
             tries: 0,
             last_err: None,
             hook: None,
@@ -123,6 +155,9 @@ impl BatchOperateCommand {
                 self.execute_command(cluster.clone()),
             )
             .await;
+            // The rows are back with the command: what is in doubt is said
+            // below and by the loop, row by row.
+            self.on_the_wire.over();
             if let Ok(res) = res {
                 res?;
             } else {
@@ -150,7 +185,9 @@ impl BatchOperateCommand {
                 );
             }
         } else {
-            self.execute_command(cluster).await?;
+            let res = self.execute_command(cluster).await;
+            self.on_the_wire.over();
+            res?;
         }
         Ok(self)
     }
@@ -269,6 +306,21 @@ impl BatchOperateCommand {
             let any_settled =
                 budget.tries() > 1 && self.batch_ops.iter().any(|(op, _)| op.has_outcome());
             let carry = row_rules::carry(budget.tries() == 1, same_node_retry, any_settled);
+            // From the first try on, a caller that drops the batch leaves
+            // the writes of a transaction in doubt.
+            if self.on_the_wire.keys.is_empty() {
+                if let Some(txn) = &self.policy.base_policy.txn {
+                    self.on_the_wire = OnTheWire {
+                        txn: Some(txn.clone()),
+                        keys: self
+                            .batch_ops
+                            .iter()
+                            .filter(|(op, _)| op.has_write() && !op.has_outcome())
+                            .map(|(op, _)| op.key().clone())
+                            .collect(),
+                    };
+                }
+            }
             let retry_err = if carry == Carry::Whole {
                 // First attempt, and every retry for non-sequence replicas
                 // that has no answered row to leave out: the whole group
