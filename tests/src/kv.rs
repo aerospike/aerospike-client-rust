@@ -38,32 +38,36 @@ async fn read_touch_ttl() {
     let key = as_key!(namespace, set_name, -1);
     let bin = as_bin!("expireBinName", "expirevalue");
 
-    // Specify that record expires 2 seconds after it's written.
-    let write_policy = WritePolicy::new(0, Expiration::Seconds(2));
+    // The server keeps the end of a record's life in whole seconds, and this
+    // node may be busy with other tests: the test reads how long the record
+    // has left instead of waiting for it to be gone, and leaves seconds of
+    // room around every reading.
+    let left = |record: &aerospike::Record| record.time_to_live().expect("the record expires").as_secs();
+    let write_policy = WritePolicy::new(0, Expiration::Seconds(20));
     let bins = [bin.clone()];
     client.put(&write_policy, &key, &bins).await.unwrap();
 
-    // Read the record before it expires and reset read ttl.
-    sleep(Duration::from_secs(1)).await;
+    // A quarter of its life later, a read that resets the time to live
+    // within the last 80% of it.
+    sleep(Duration::from_secs(5)).await;
     let mut read_policy = ReadPolicy::default();
     read_policy.base_policy.read_touch_ttl = ReadTouchTtl::Percent(80);
     let record = client.get(&read_policy, &key, Bins::All).await.unwrap();
-    assert!(record.bins.get(&bin.clone().name) == Some(&bin.clone().value));
+    assert!(record.bins.get(&bin.name) == Some(&bin.value));
 
-    // Read the record again, but don't reset read ttl.
-    sleep(Duration::from_secs(1)).await;
+    // The record has its whole life again: without the reset it would have
+    // 15 seconds left at most.
     read_policy.base_policy.read_touch_ttl = ReadTouchTtl::DontReset;
     let record = client.get(&read_policy, &key, Bins::All).await.unwrap();
-    assert!(record.bins.get(&bin.clone().name) == Some(&bin.clone().value));
+    assert!(record.bins.get(&bin.name) == Some(&bin.value));
+    let after_reset = left(&record);
+    assert!(after_reset > 15, "the read did not reset the time to live: {after_reset} s left");
 
-    // Read the record after it expires, showing it's gone.
+    // A read that does not reset it leaves it running down.
     sleep(Duration::from_secs(2)).await;
-    let rp = ReadPolicy::default();
-    let record = client.get(&rp, &key, Bins::All).await;
-    match record {
-        Err(_) => (),
-        _ => panic!("expected key not found error"),
-    }
+    let record = client.get(&read_policy, &key, Bins::All).await.unwrap();
+    let later = left(&record);
+    assert!(later < after_reset, "a read that does not reset did: {after_reset} s left, then {later} s");
 }
 
 #[aerospike_macro::test]
