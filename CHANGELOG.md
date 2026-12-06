@@ -500,6 +500,10 @@
     the pool empty then failed at once with "Could not open network connection", although the node
     was up; with `max_retries` of 0 the call was lost. Such a failure is now dropped: only an open
     that began after the node last answered speaks for the node.
+  * [CLIENT-6198] `truncate`, `register_udf`, `remove_udf`, `set_xdr_filter` and the commands that
+    create or drop an index took a reply of the node that did not hold the command for success. A
+    reply that says nothing of the command now fails the call with `ErrorKind::BadResponse`, as the
+    Java client does.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

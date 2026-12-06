@@ -3360,7 +3360,8 @@ impl Client {
     }
 
     /// Sends an info command and turns a non-`ok` response into a server
-    /// error prefixed with `context`. A transport failure on the way
+    /// error prefixed with `context`. A reply that does not hold the command
+    /// is no answer to it and fails too. A transport failure on the way
     /// propagates untouched, as it does in the Java client.
     async fn send_info_cmd(
         &self,
@@ -3370,10 +3371,13 @@ impl Client {
         context: &str,
     ) -> Result<()> {
         let response = node.info(policy, &[cmd]).await?;
-        if let Some(response) = response.get(cmd) {
-            if response != "ok" && !response.is_empty() {
-                return Err(Error::info_command_failure(context, response));
-            }
+        let Some(response) = response.get(cmd) else {
+            return Err(Error::bad_response(format!(
+                "{context}: the reply of the node does not hold the command"
+            )));
+        };
+        if response != "ok" && !response.is_empty() {
+            return Err(Error::info_command_failure(context, response));
         }
 
         Ok(())

@@ -28,8 +28,8 @@ use std::time::Duration;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchDeletePolicy, BatchOperation, BatchReadPolicy, Bins, Client, Error,
-    ReadPolicy, Txn, TxnRollPolicy, TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, AdminPolicy, BatchDeletePolicy, BatchOperation, BatchReadPolicy, Bins, Client, Error,
+    ErrorKind, ReadPolicy, Txn, TxnRollPolicy, TxnVerifyPolicy, WritePolicy,
 };
 
 use super::retry_steps::{
@@ -403,4 +403,31 @@ async fn a_late_answer_is_not_read_by_the_next_command() {
         // The node answers this one with success.
         put(&client, &budget(0, 1000, 1000, 0)).await.0.expect("the late answer was read");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Info commands that change something
+// ---------------------------------------------------------------------------
+
+/// A truncate, an index or a UDF command is done when the node says `ok` to
+/// it. A reply that does not hold the command says nothing: the call fails,
+/// it is not taken for done.
+#[aerospike_macro::test]
+async fn an_info_reply_that_does_not_hold_the_command_is_not_a_success() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let policy = AdminPolicy::default();
+
+    // The fake has no answer for a command with arguments: its reply is empty.
+    let err = client.truncate(&policy, "test", "s", 0).await.expect_err("nothing was answered");
+    assert!(matches!(err.kind(), ErrorKind::BadResponse), "{err}");
+    let err = client.drop_index(&policy, "test", "s", "idx").await.expect_err("nothing was answered");
+    assert!(matches!(err.kind(), ErrorKind::BadResponse), "{err}");
+    assert_eq!(node.asked("truncate:").len() + node.asked("sindex-delete:").len(), 2);
+
+    node.set("*", "ok");
+    client.truncate(&policy, "test", "s", 0).await.expect("the node said ok");
+    node.set("*", "ERROR:4:bad parameter");
+    let err = client.truncate(&policy, "test", "s", 0).await.expect_err("the node refused");
+    assert_eq!(err.result_code(), 4, "{err}");
 }
