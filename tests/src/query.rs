@@ -3138,14 +3138,31 @@ mod guardrails_and_top_k_retries {
         f.cleanup().await;
     }
 
+    /// Whether each partition of the namespace has a second copy on another
+    /// node, which a query goes to when the first node keeps failing.
+    async fn has_a_second_copy(client: &Client) -> bool {
+        let key = format!("namespace/{}", common::namespace());
+        let nodes = client.nodes();
+        let reply = nodes[0].info(&AdminPolicy::default(), &[&key]).await.unwrap();
+        let copies: usize = reply[&key]
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("effective_replication_factor="))
+            .and_then(|v| v.parse().ok())
+            .expect("the namespace reports its replication factor");
+        nodes.len() > 1 && copies > 1
+    }
+
     /// One node keeps failing before the request reaches it: a Top-K ends with
-    /// one error and no rows, though the other nodes answered.
+    /// one error and no rows, though the other nodes answered. Where another
+    /// node holds a copy of its partitions, the retry goes there and the
+    /// Top-K is complete.
     #[aerospike_macro::test]
     async fn a_top_k_whose_node_never_recovers_returns_no_rows() {
         let _jobs = common::top_k_jobs().await;
         let Some(client) = breaker_client().await else { return };
         let f = Fixture::new(client).await;
         let victim = f.client.nodes().pop().unwrap();
+        let second_copy = has_a_second_copy(&f.client).await;
         let mut policy = QueryPolicy::default();
         policy.base_policy.max_retries = 2;
         policy.base_policy.sleep_between_retries = 300;
@@ -3161,8 +3178,12 @@ mod guardrails_and_top_k_retries {
         };
         let o = f.run(&policy, Kind::TopK).await;
         aerospike_rt::abort(keep_open);
-        assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
-        assert!(o.ids.is_empty(), "partial top-k: {} rows", o.ids.len());
+        if second_copy {
+            o.assert_complete();
+        } else {
+            assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+            assert!(o.ids.is_empty(), "partial top-k: {} rows", o.ids.len());
+        }
         f.cleanup().await;
     }
 

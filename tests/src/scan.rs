@@ -312,7 +312,14 @@ async fn scan_out_of_retries_reports_the_node_failures() {
     assert_eq!(err.result_code(), -11, "{err}");
     assert_eq!(err.iteration(), Some(3), "max_retries = 2 is three rounds: {err}");
     assert!(err.node().is_some(), "the node that failed last: {err}");
-    assert_eq!(err.sub_errors().len(), 2, "the first two rounds' failures: {err}");
+    // Every node fails in every round: the last failure is the cause, and
+    // the others are the sub-errors.
+    let nodes = client.nodes().len();
+    assert_eq!(
+        err.sub_errors().len(),
+        3 * nodes - 1,
+        "three rounds on {nodes} node(s), less the cause: {err}"
+    );
 
     let cause = err.cause().expect("the last round's failure");
     assert!(matches!(cause.kind(), ErrorKind::Timeout), "{cause}");
@@ -347,7 +354,11 @@ async fn scan_out_of_retries_reports_the_node_failures() {
         "{err}"
     );
     assert_eq!(err.iteration(), Some(1), "max_retries = 0 is one round: {err}");
-    assert!(err.sub_errors().is_empty(), "{err}");
+    assert_eq!(
+        err.sub_errors().len(),
+        nodes - 1,
+        "one round on {nodes} node(s), less the cause: {err}"
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),
         "one round of 150 ms"

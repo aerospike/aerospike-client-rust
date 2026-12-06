@@ -87,6 +87,26 @@ pub fn normalize_cluster_name(raw: Option<&String>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The error for a reply that should hold the node's name and does not.
+///
+/// A server that refuses the client answers the whole request with one
+/// line, `ERROR:<code>:<message>`, whatever was asked: a server with
+/// security on says `ERROR:80:not authenticated` to a client that has not
+/// logged in. That line is the cause, and it is reported with its code. Any
+/// other reply is that of a node with no name.
+pub fn no_node_name(info_map: &indexmap::IndexMap<String, String>) -> Error {
+    let refusal = match info_map.first() {
+        Some((line, value)) if info_map.len() == 1 && value.is_empty() => Some(line),
+        _ => None,
+    };
+    match refusal {
+        Some(line) if line.starts_with("ERROR") || line.starts_with("FAIL") => {
+            Error::info_command_failure("The node refused the client", line)
+        }
+        _ => Error::invalid_node("Missing node name".to_string()),
+    }
+}
+
 // Generates a node validator
 impl NodeValidator {
     pub fn new(client_policy: ClientPolicy) -> Self {
@@ -334,7 +354,7 @@ impl NodeValidator {
         drop(conn);
 
         match info_map.get("node") {
-            None => return Err(Error::invalid_node(String::from("Missing node name"))),
+            None => return Err(no_node_name(&info_map)),
             Some(node_name) => self.name.clone_from(node_name),
         }
 
@@ -998,5 +1018,55 @@ mod connect_first_tests {
         assert_eq!(started.len(), 2, "the third was due after the deadline: {started:?}");
         assert_eq!(left, vec!["c"], "an address never dialled is not a failed one");
         assert!(took >= deadline && took < deadline * 3, "the deadline, not {TIMEOUT:?}: {took:?}");
+    }
+}
+
+#[cfg(test)]
+mod no_node_name_tests {
+    use super::no_node_name;
+    use crate::errors::ErrorKind;
+    use crate::ResultCode;
+    use indexmap::IndexMap;
+
+    fn reply(lines: &[(&str, &str)]) -> IndexMap<String, String> {
+        lines
+            .iter()
+            .map(|(command, value)| ((*command).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// A server with security on answers a client that has not logged in
+    /// with one line in place of every answer. The error carries its code
+    /// and its text. (It was "Missing node name", which names no cause.)
+    #[test]
+    fn a_refusal_is_reported_with_the_servers_code_and_text() {
+        let err = no_node_name(&reply(&[("ERROR:80:not authenticated", "")]));
+        assert!(err.matches(&[ResultCode::NotAuthenticated]), "{err:?}");
+        assert_eq!(err.result_code(), 80, "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("not authenticated"), "{text}");
+        assert!(text.contains("refused the client"), "{text}");
+
+        // A refusal with no code is a server error with the server's text.
+        let err = no_node_name(&reply(&[("ERROR::role violation", "")]));
+        assert!(matches!(err.kind(), ErrorKind::Server { .. }), "{err:?}");
+        assert!(err.to_string().contains("role violation"), "{err}");
+    }
+
+    /// A reply that answers other commands and not `node` is a node with
+    /// no name, whatever the answers say.
+    #[test]
+    fn a_reply_with_no_name_and_no_refusal_is_a_node_with_no_name() {
+        for lines in [
+            &[][..],
+            &[("build", "8.1.0.0")][..],
+            &[("build", "8.1.0.0"), ("ERROR:80:not authenticated", "")][..],
+            &[("ERROR", "a value")][..],
+            &[("partition-generation", "")][..],
+        ] {
+            let err = no_node_name(&reply(lines));
+            assert!(matches!(err.kind(), ErrorKind::InvalidNode), "{lines:?}: {err:?}");
+            assert!(err.to_string().contains("Missing node name"), "{lines:?}: {err}");
+        }
     }
 }

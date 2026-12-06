@@ -56,6 +56,10 @@ pub async fn run() {
     cpolicy.use_services_alternate = env::var("AEROSPIKE_USE_SERVICES_ALTERNATE")
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false);
+    if let Ok(user) = std::env::var("AEROSPIKE_USER") {
+        let password = std::env::var("AEROSPIKE_PASSWORD").unwrap_or_default();
+        cpolicy.set_auth_mode(aerospike::AuthMode::Internal(user, password));
+    }
     // Rack awareness: the client says which rack(s) it lives in, in order of
     // preference, and `Replica::PreferRack` reads then stay local when a
     // replica is there. `None` turns rack awareness off.

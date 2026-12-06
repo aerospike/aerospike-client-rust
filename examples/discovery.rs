@@ -126,6 +126,10 @@ pub async fn run() {
         translation_on_miss: TranslationMissMode::Strict,
         ..ClientPolicy::default()
     };
+    if let Ok(user) = std::env::var("AEROSPIKE_USER") {
+        let password = std::env::var("AEROSPIKE_PASSWORD").unwrap_or_default();
+        policy.set_auth_mode(aerospike::AuthMode::Internal(user, password));
+    }
 
     let client = Client::new(&policy, &hosts)
         .await

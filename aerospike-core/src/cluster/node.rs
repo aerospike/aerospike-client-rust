@@ -28,7 +28,7 @@ use aerospike_rt::Mutex as AsyncMutex;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hazarc::AtomicArc;
 
-use crate::cluster::node_validator::{normalize_cluster_name, NodeValidator};
+use crate::cluster::node_validator::{no_node_name, normalize_cluster_name, NodeValidator};
 use crate::cluster::peers::{Peer, Peers};
 use crate::cluster::peers_parser::PeersParser;
 use crate::cluster::Cluster;
@@ -798,7 +798,7 @@ impl Node {
 
     fn verify_node_name(&self, info_map: &IndexMap<String, String>) -> Result<()> {
         match info_map.get("node") {
-            None => Err(Error::invalid_node("Missing node name".to_string())),
+            None => Err(no_node_name(info_map)),
             Some(info_name) if info_name == &self.name => Ok(()),
             Some(info_name) => {
                 self.inactivate();

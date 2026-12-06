@@ -71,6 +71,10 @@ impl Drop for Fake {
     }
 }
 
+/// The table entry that holds a node's refusal. No command is empty, so no
+/// request asks for it.
+const REFUSAL: &str = "";
+
 fn bitmap(owned: Range<usize>) -> String {
     let mut bitmap = vec![0u8; PARTITIONS / 8];
     for id in owned {
@@ -141,6 +145,11 @@ impl Fake {
                                 body.push('\n');
                             }
                         }
+                        // A node that refuses the client answers the whole
+                        // request with one line, whatever was asked.
+                        if let Some(refusal) = table.lock().unwrap().get(REFUSAL) {
+                            body = format!("{refusal}\n");
+                        }
                         let mut out = vec![2, 1];
                         out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
                         out.extend_from_slice(body.as_bytes());
@@ -192,6 +201,16 @@ impl Fake {
 
     fn up(&self) {
         self.up.store(true, Ordering::SeqCst);
+    }
+
+    /// The node answers every request with `line` and nothing else, as a
+    /// server with security on answers a client that has not logged in.
+    fn refuses(&self, line: &str) -> &Self {
+        self.set(REFUSAL, line)
+    }
+
+    fn accepts(&self) {
+        self.unset(REFUSAL);
     }
 
     /// How many times `command` was asked since the last [`forget`](Self::forget).
@@ -1182,6 +1201,39 @@ async fn construction_fails_only_when_no_node_produced_a_map() {
     assert!(client.partition_map_complete());
     assert_eq!(node_of(&client, &b).partition_generation(), -1);
     client.close().await.unwrap();
+}
+
+/// A server with security on answers a client that has not logged in with
+/// `ERROR:80:not authenticated` in place of every answer. The client says
+/// that when it cannot be constructed.
+/// (It said "Missing node name", which names no cause.)
+#[aerospike_macro::test]
+async fn a_node_that_refuses_the_client_is_reported_with_the_servers_reason() {
+    // The failures of the seeds are gathered in the text of one error.
+    let refused = |err: &aerospike::Error| {
+        let text = err.to_string();
+        assert!(text.contains("Error 80"), "the server's code: {text}");
+        assert!(text.contains("not authenticated"), "the server's text: {text}");
+        assert!(!text.contains("Missing node name"), "{text}");
+    };
+
+    let strict = ClientPolicy {
+        fail_if_not_connected: true,
+        ..policy()
+    };
+    let secured = Fake::start("A").await;
+    secured.refuses("ERROR:80:not authenticated");
+    match Client::new(&strict, &vec![secured.host()]).await {
+        Ok(_) => panic!("construction should have failed"),
+        Err(err) => refused(&err),
+    }
+
+    // The same node lets the client in once it stops refusing.
+    secured.accepts();
+    let client = Client::new(&strict, &vec![secured.host()]).await.expect("A answers");
+    assert_eq!(names(&client), ["A"]);
+    client.close().await.unwrap();
+
 }
 
 // ---------------------------------------------------------------------------

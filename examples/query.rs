@@ -64,6 +64,10 @@ async fn connect_to_aerospike() -> Client {
     policy.use_services_alternate = std::env::var("AEROSPIKE_USE_SERVICES_ALTERNATE")
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false);
+    if let Ok(user) = std::env::var("AEROSPIKE_USER") {
+        let password = std::env::var("AEROSPIKE_PASSWORD").unwrap_or_default();
+        policy.set_auth_mode(aerospike::AuthMode::Internal(user, password));
+    }
 
     Client::new(&policy, &hosts)
         .await

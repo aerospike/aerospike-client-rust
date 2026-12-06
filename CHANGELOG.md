@@ -555,6 +555,11 @@
     which holds both ends of its queue, so a stream dropped without `close` left them waiting for
     room in the queue for the life of the process, each with a connection to its node.
     `Recordset::close` and `ResultSet::close` are unchanged.
+  * [CLIENT-6228] A client with no credentials that connects to a cluster with security on was
+    told "Invalid cluster node: Missing node name". The server refuses such a client with one line,
+    `ERROR:80:not authenticated`, in place of every answer, and the client now reports that line:
+    the error is the server's code 80 with its text, "The node refused the client: not
+    authenticated". A node that refuses the client during a tend is reported the same way.
   * [CLIENT-6227] With a password, adding a node hashed the password once for each of its connection
     queues and once more for its tend connection, tens of milliseconds each on a runtime worker,
     before the node could be used. And only the cluster learned of a password changed with
