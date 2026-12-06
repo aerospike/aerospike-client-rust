@@ -95,6 +95,47 @@ async fn a_write_dropped_before_its_answer_is_settled_with_its_transaction() {
     }
 }
 
+/// The first write of a transaction registers its key in the monitor record,
+/// which makes that record. When the call is dropped, or gives up, with that
+/// command sent and not answered, the server may have made the record: the
+/// commit and the abort close it, they do not leave it to expire.
+#[aerospike_macro::test]
+async fn a_monitor_that_may_have_been_made_is_closed_with_its_transaction() {
+    for (dropped, committed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = client(&[&node]).await;
+        let (txn, mut write) = begin();
+
+        node.next(&[Act::Stall]);
+        if dropped {
+            dropped_after(300, client.put(&write, &key(1), &[as_bin!("a", 1)])).await;
+        } else {
+            write.base_policy.total_timeout = 300;
+            write.base_policy.socket_timeout = 300;
+            let err = client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect_err("never answered");
+            assert!(err.in_doubt(), "{err:?}");
+        }
+        assert_eq!(node.kinds(), ["add-keys"]);
+        assert!(!txn.monitor_exists(), "nothing said the monitor is there");
+
+        node.forget();
+        let (verify, roll) = once();
+        if committed {
+            client.commit_with_policies(&verify, &roll, &txn).await.expect("the steps are answered");
+        } else {
+            client.abort_with_policy(&roll, &txn).await.expect("the steps are answered");
+        }
+        assert_eq!(node.kinds(), ["close"], "dropped {dropped}, committed {committed}");
+    }
+
+    // A transaction that sent nothing has no monitor to close.
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let (txn, _write) = begin();
+    client.abort(&txn).await.expect("nothing to do");
+    assert!(node.kinds().is_empty(), "{:?}", node.kinds());
+}
+
 /// A commit whose future is dropped while the mark is on its way: the server
 /// may have the mark, so the transaction can only be committed again. An
 /// abort is refused.

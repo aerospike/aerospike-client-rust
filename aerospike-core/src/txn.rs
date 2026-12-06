@@ -230,6 +230,8 @@ pub struct Txn {
     timeout: u32,
     pub(crate) deadline: AtomicI32,
     write_in_doubt: AtomicBool,
+    /// A command that makes the monitor record was sent and not answered.
+    monitor_in_doubt: AtomicBool,
     in_doubt: AtomicBool,
 }
 
@@ -266,6 +268,7 @@ impl Txn {
             timeout: 0,
             deadline: AtomicI32::new(0),
             write_in_doubt: AtomicBool::new(false),
+            monitor_in_doubt: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
         }
     }
@@ -284,6 +287,7 @@ impl Txn {
             timeout: 0,
             deadline: AtomicI32::new(0),
             write_in_doubt: AtomicBool::new(false),
+            monitor_in_doubt: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
         }
     }
@@ -474,9 +478,18 @@ impl Txn {
         self.write_in_doubt.load(Ordering::Relaxed)
     }
 
-    /// Return if the MRT monitor record should be closed/deleted.
+    /// Return if the MRT monitor record should be closed/deleted: when it
+    /// exists, or may exist because the command that makes it was sent and
+    /// not answered, and no write is in doubt.
     pub(crate) fn close_monitor(&self) -> bool {
-        self.deadline.load(Ordering::Relaxed) != 0 && !self.write_in_doubt.load(Ordering::Relaxed)
+        (self.monitor_exists() || self.monitor_in_doubt.load(Ordering::Relaxed))
+            && !self.write_in_doubt.load(Ordering::Relaxed)
+    }
+
+    /// A command that adds keys to the monitor record was sent and not
+    /// answered: the server may have made the record.
+    pub(crate) fn on_monitor_in_doubt(&self) {
+        self.monitor_in_doubt.store(true, Ordering::Relaxed);
     }
 
     /// Does transaction monitor record exist.
@@ -499,6 +512,7 @@ impl Txn {
         *write(&self.namespace) = None;
         self.deadline.store(0, Ordering::Relaxed);
         self.write_in_doubt.store(false, Ordering::Relaxed);
+        self.monitor_in_doubt.store(false, Ordering::Relaxed);
         self.in_doubt.store(false, Ordering::Relaxed);
         write(&self.reads).clear();
         write(&self.writes).clear();

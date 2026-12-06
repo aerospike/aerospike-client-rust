@@ -95,6 +95,12 @@ impl Command for TxnAddKeysCommand<'_> {
         true
     }
 
+    /// Sent and not answered, by a failure or by a dropped call: the monitor
+    /// record may be there, and the client has no deadline to know it by.
+    fn on_in_doubt(&self) {
+        self.txn.on_monitor_in_doubt();
+    }
+
     fn prepare_retry(&mut self, is_client_timeout: bool) {
         self.single_command.prepare_retry(is_client_timeout);
     }
