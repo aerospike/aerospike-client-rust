@@ -561,13 +561,14 @@ holds the same lock, and a node takes the policy of the moment it joins the list
 | Any two numbers and any draw give an answer, and of `range` draws in a row exactly `threshold` are taken (ranges up to 4) | `a_sampler_records_its_fraction_of_the_draws` |
 | After a change of unit, no time taken in the unit of before is reported, while another thread reads the metrics: 20000 changes | test `a_change_of_unit_leaves_no_time_in_the_unit_of_before` |
 | A node that joins after the metrics were enabled records under the policy of now, and one that joins after they were disabled does not | test `a_node_that_joins_after_the_metrics_were_enabled_records` |
+| Metrics turned on by one thread and off by another at the same moment leave the nodes all recording or all not, as the cluster says: 64 nodes, 2000 rounds | test `metrics_turned_on_and_off_at_once_leave_the_nodes_of_one_mind` |
 
 The proofs and the tests were checked against 18 mutants: the two faults that were fixed, put
 back, and each line of the bucket rule, of the merge and of the sampler broken. Each fails a
 harness or a test; four fail only their harness (a smallest value not kept by a sample or by a
 merge into an empty histogram, a sampler with a range of 0, a bucket past the last one, whose
-test run was stopped by its time limit). One survives: `disable_metrics` without the lock,
-which matters only against a node that joins at that moment.
+test run was stopped by its time limit). A nineteenth, `disable_metrics` without the lock,
+survived them and fails the test of the two changes at once in its first round.
 
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 

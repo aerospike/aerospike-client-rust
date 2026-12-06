@@ -3687,4 +3687,33 @@ mod metrics_tests {
             assert_eq!(mixed, None, "(round, times of the unit of before that are reported)");
         });
     }
+
+    /// The metrics are turned on by one thread and off by another at the
+    /// same moment: when both are done, the nodes all record or none does,
+    /// as the cluster says.
+    #[test]
+    fn metrics_turned_on_and_off_at_once_leave_the_nodes_of_one_mind() {
+        let cluster = Cluster::new_unconnected(ClientPolicy::default());
+        let nodes: Vec<Arc<Node>> = (1..=64).map(|i| node(&format!("N{i}"), i)).collect();
+        drop((cluster.begin_turn(), cluster.add_nodes_and_aliases(&nodes)));
+        let mut split = None;
+        for round in 1..=2_000 {
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    cluster.enable_metrics(policy_in(LatencyUnit::Milliseconds));
+                });
+                start.wait();
+                cluster.disable_metrics();
+            });
+            let on = cluster.metrics_enabled();
+            let differ = nodes.iter().filter(|n| n.metrics().is_enabled() != on).count();
+            if differ != 0 {
+                split = Some((round, on, differ));
+                break;
+            }
+        }
+        assert_eq!(split, None, "(round, the cluster records, nodes that do the other)");
+    }
 }
