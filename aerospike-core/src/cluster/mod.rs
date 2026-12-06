@@ -490,6 +490,17 @@ impl Cluster {
         Self::new_untended(policy, Vec::new()).expect("default test policy assembles")
     }
 
+    /// As [`new_unconnected`](Self::new_unconnected), with these nodes in
+    /// its list.
+    #[cfg(test)]
+    pub(crate) fn new_unconnected_of(nodes: &[Arc<Node>]) -> Arc<Self> {
+        let cluster = Self::new_unconnected(ClientPolicy::default());
+        let turn = cluster.begin_turn();
+        cluster.add_nodes_and_aliases(nodes);
+        drop(turn);
+        cluster
+    }
+
     /// A cluster with its seeds and no tend task: it has no node until
     /// [`tend`](Self::tend) is called, and tends only when it is called. The
     /// stepped tend tests drive one this way, a tend at a time.

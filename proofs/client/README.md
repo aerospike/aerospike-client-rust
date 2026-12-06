@@ -302,6 +302,7 @@ either form. They need no server.
 | A transaction is told of every write in doubt, of one record or of a row, and of no read | tests `error_steps::a_transaction_is_told_of_a_write_in_doubt` (put, delete, touch, operate, UDF), `error_steps::a_transaction_is_told_of_a_row_in_doubt` |
 | The writes of a transaction's monitor record follow the rule: a first write that was cut off is in doubt, a commit that was cut off is in doubt and cannot be aborted, a commit the server refused once is not in doubt | tests `error_steps::the_first_write_of_a_transaction_that_was_cut_off_is_in_doubt`, `error_steps::a_commit_that_was_sent_and_not_answered_is_in_doubt`, `error_steps::a_commit_the_server_refused_once_is_not_in_doubt` |
 | A command is tried again after `TIMEOUT`, `DEVICE_OVERLOAD`, `KEY_BUSY` and `PARTITION_UNAVAILABLE` and after no other result code; a connection is kept after every result code but an aborted scan or query | test `every_server_code_is_retried_and_keeps_its_connection_by_the_lists` (`commands/mod.rs`, all 256 codes) |
+| A try that cannot be made (no node can be chosen, the request cannot be built for a reason of the client or of the caller, it carries a vector a node does not take, its timeout cannot be written, it cannot be compressed) ends the call; after a request that was sent and not answered the write is in doubt and the command is told once, on the first try nothing is, and the connection of that try goes back to the pool | tests `a_try_that_cannot_be_made_after_a_request_was_sent_is_in_doubt`, `a_try_that_cannot_be_made_before_any_request_is_not_in_doubt` (`commands/single_command.rs`, a scripted command on a test node) |
 | A connection that carried a result code is used again, and an answer that comes after the client stopped waiting is never read as the answer to a later command | tests `error_steps::a_connection_that_carried_a_result_code_is_used_again`, `error_steps::a_late_answer_is_not_read_by_the_next_command` |
 
 The proofs and the tests were checked against 42 mutants and none survived. Among them are the
@@ -720,9 +721,6 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   asked at once, the requests already sent go on in their tasks and their writes are applied.
 - That the server takes a request the reader here takes. The reader is the wire format as the
   client and the protocol documents state it; the integration suite is what runs the requests.
-- The five early returns of the single-record loop (a request that cannot be built, a namespace
-  that is not in the partition map) after an earlier try was sent. They set the in-doubt flag like
-  every other return now, and no test reaches them in that state.
 - What the server does with a write in doubt. The fake nodes say what the client claims; whether a
   record is then rolled forward or back is the server's part and the transaction tests'.
 - The steps of a transaction against a server. The rules are proved for every state and outcome;

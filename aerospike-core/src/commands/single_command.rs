@@ -558,3 +558,205 @@ impl<'a> SingleCommand<'a> {
         ))
     }
 }
+
+/// The ends of a call that no retry answers (a request that cannot be built,
+/// a node that cannot be chosen), reached on a try that follows one whose
+/// request was sent and not answered. The command is a scripted one on a
+/// test node, whose connections have no socket.
+#[cfg(all(test, feature = "rt-tokio"))]
+mod give_up_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::operations::OperationType;
+    use crate::policy::WritePolicy;
+    use crate::{Bin, ErrorKind, Value};
+
+    /// Where the try fails.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fails {
+        /// No node can be chosen.
+        Node,
+        /// The request cannot be built, for a reason of the client.
+        Request,
+        /// The request cannot be built, for an argument of the caller.
+        Argument,
+        /// The request carries a vector, and a node does not take one.
+        Vector,
+        /// The timeout cannot be written in the request.
+        Timeout,
+        /// The request cannot be compressed: it is past the largest buffer.
+        Compression,
+    }
+
+    impl Fails {
+        /// What the error of the call says of the place.
+        const fn says(self) -> &'static str {
+            match self {
+                Self::Node => "no node",
+                Self::Request => "Failed to prepare send buffer",
+                Self::Argument => "no argument",
+                Self::Vector => "Vector is not supported",
+                Self::Timeout => "Failed to set timeout for send buffer",
+                Self::Compression => "Failed to compress send buffer",
+            }
+        }
+    }
+
+    /// A write whose requests are never answered, and whose tries fail at
+    /// one place once `after` requests were sent.
+    struct Scripted {
+        node: Arc<Node>,
+        cluster: Arc<Cluster>,
+        fails: Fails,
+        after: u32,
+        sent: u32,
+        doubts: AtomicU32,
+    }
+
+    impl Scripted {
+        fn fails_at(&self, place: Fails) -> bool {
+            self.fails == place && self.sent >= self.after
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl commands::Command for Scripted {
+        fn hint(&self) -> u8 {
+            0
+        }
+
+        async fn write_timeout(&mut self, _conn: &mut Connection) -> Result<()> {
+            if self.fails_at(Fails::Timeout) {
+                return Err(Error::client_error("no timeout"));
+            }
+            Ok(())
+        }
+
+        async fn prepare_buffer(&mut self, conn: &mut Connection) -> Result<()> {
+            if self.fails_at(Fails::Request) {
+                return Err(Error::client_error("no request"));
+            }
+            if self.fails_at(Fails::Argument) {
+                return Err(Error::invalid_argument("no argument"));
+            }
+            if self.fails_at(Fails::Vector) {
+                let key = Key::new("test", "set", Value::Int(1))?;
+                let bin = Bin::new("v", Value::Vector(crate::Vector::float32(vec![1.0, 2.0])));
+                return conn.buffer.set_write(&WritePolicy::default(), OperationType::Write, &key, &[bin]);
+            }
+            if self.fails_at(Fails::Compression) {
+                // More than half of the largest buffer: no room is left to
+                // compress it into.
+                return conn.buffer.resize_buffer(commands::buffer::MAX_BUFFER_SIZE / 2 + 1024);
+            }
+            conn.buffer.resize_buffer(64)
+        }
+
+        fn get_node(&mut self) -> Result<Arc<Node>> {
+            if self.fails_at(Fails::Node) {
+                return Err(Error::invalid_argument("no node"));
+            }
+            Ok(self.node.clone())
+        }
+
+        async fn parse_result(&mut self, _conn: &mut Connection) -> Result<()> {
+            Err(Error::timeout("no answer"))
+        }
+
+        async fn write_buffer(&mut self, _conn: &mut Connection) -> Result<()> {
+            self.sent += 1;
+            Ok(())
+        }
+
+        fn can_retry(&mut self) -> bool {
+            true
+        }
+
+        fn can_recover_connection(&mut self) -> bool {
+            false
+        }
+
+        fn is_write(&self) -> bool {
+            true
+        }
+
+        fn on_in_doubt(&self) {
+            self.doubts.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn cluster(&self) -> Option<&Cluster> {
+            Some(&self.cluster)
+        }
+    }
+
+    /// The call of a scripted write, and what it left: the error, the
+    /// requests sent, the times the command was told of a doubt, and the
+    /// connections of the node (owned, idle in the pool).
+    async fn call(fails: Fails, after: u32) -> (Error, u32, u32, (u64, u64)) {
+        let node = Arc::new(Node::test_node("A"));
+        let cluster = Cluster::new_unconnected_of(&[node.clone()]);
+        let mut cmd = Scripted { node: node.clone(), cluster, fails, after, sent: 0, doubts: AtomicU32::new(0) };
+        let mut policy = WritePolicy::default();
+        policy.base_policy.max_retries = 5;
+        policy.base_policy.sleep_between_retries = 0;
+        policy.base_policy.total_timeout = 10_000;
+        policy.base_policy.use_compression = true;
+        let err = SingleCommand::execute(&policy, &mut cmd).await.expect_err("the try fails");
+        // An open that the empty pool started may still be under way.
+        let mut gauges = node.pool_gauges();
+        for _ in 0..200 {
+            if gauges.total == gauges.in_pool {
+                break;
+            }
+            sleep(std::time::Duration::from_millis(10)).await;
+            gauges = node.pool_gauges();
+        }
+        (err, cmd.sent, cmd.doubts.load(Ordering::Relaxed), (gauges.total, gauges.in_pool))
+    }
+
+    const PLACES: [Fails; 6] =
+        [Fails::Node, Fails::Request, Fails::Argument, Fails::Vector, Fails::Timeout, Fails::Compression];
+
+    /// Every connection the node has is idle in its pool, and the one of the
+    /// try that was not made is among them. (How many there are depends on
+    /// the opens that the empty pool started; no connection is taken before
+    /// a node is chosen.)
+    fn idle(fails: Fails, (total, in_pool): (u64, u64)) {
+        assert_eq!(total, in_pool, "{fails:?}: a connection is not back in the pool");
+        assert!(fails == Fails::Node || in_pool >= 1, "{fails:?}: the connection of the try was closed");
+    }
+
+    /// A try that cannot be made ends the call, and the write of the try
+    /// before it, sent and not answered, is in doubt: the error says so and
+    /// the command is told once. The connection of the try that was not made
+    /// carried nothing and goes back to the pool.
+    #[aerospike_macro::test]
+    async fn a_try_that_cannot_be_made_after_a_request_was_sent_is_in_doubt() {
+        for fails in PLACES {
+            let (err, sent, doubts, conns) = call(fails, 1).await;
+            assert_eq!(sent, 1, "{fails:?}: {err}");
+            assert!(err.to_string().contains(fails.says()), "{fails:?} ended the call elsewhere: {err}");
+            assert!(!matches!(err.kind(), ErrorKind::Timeout), "{fails:?} did not end the call: {err}");
+            assert!(err.in_doubt(), "{fails:?}: a write that was sent is not in doubt: {err}");
+            assert_eq!(doubts, 1, "{fails:?}: the times the command was told");
+            // The connection of the first try is closed: its answer may
+            // still come.
+            idle(fails, conns);
+        }
+    }
+
+    /// The same ends on the first try: nothing was sent, and nothing is in
+    /// doubt.
+    #[aerospike_macro::test]
+    async fn a_try_that_cannot_be_made_before_any_request_is_not_in_doubt() {
+        for fails in PLACES {
+            let (err, sent, doubts, conns) = call(fails, 0).await;
+            assert_eq!(sent, 0, "{fails:?}: {err}");
+            assert!(err.to_string().contains(fails.says()), "{fails:?} ended the call elsewhere: {err}");
+            assert!(!err.in_doubt(), "{fails:?}: in doubt with nothing sent: {err}");
+            assert_eq!(doubts, 0, "{fails:?}: the times the command was told");
+            idle(fails, conns);
+        }
+    }
+}
