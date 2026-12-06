@@ -844,6 +844,10 @@ impl Client {
     /// answered before a timeout struck keep their results — the per-command
     /// policy deadlines bound the wait.
     ///
+    /// A node that refuses a whole batch (`BATCH_DISABLED`,
+    /// `BATCH_QUEUES_FULL`, a request it cannot read) fails the call with
+    /// its result code, and so do the rows it had not answered.
+    ///
     /// # Performance
     ///
     /// If key routing assigns only a single key to a specific cluster node, the client automatically

@@ -24,6 +24,28 @@ pub const fn nothing_sent(groups: usize) -> bool {
     groups == 0
 }
 
+/// What a message of a node's answer to a batch is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// The answer for one row.
+    Row,
+    /// The end of the answer.
+    End,
+    /// The end of the answer, and the node refused the batch: the rows it
+    /// has not answered fail with the result code of this message.
+    Refused,
+}
+
+/// What a message is, from its last-message flag and from whether its
+/// result code is OK. A last message names no row, whatever its code.
+pub const fn message(last: bool, ok: bool) -> Message {
+    match (last, ok) {
+        (false, _) => Message::Row,
+        (true, true) => Message::End,
+        (true, false) => Message::Refused,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32,5 +54,13 @@ mod tests {
     fn a_batch_with_no_group_sent_nothing() {
         assert!(nothing_sent(0));
         assert!(!nothing_sent(1) && !nothing_sent(usize::MAX));
+    }
+
+    #[test]
+    fn the_kinds_of_message() {
+        assert_eq!(message(false, true), Message::Row);
+        assert_eq!(message(false, false), Message::Row);
+        assert_eq!(message(true, true), Message::End);
+        assert_eq!(message(true, false), Message::Refused);
     }
 }

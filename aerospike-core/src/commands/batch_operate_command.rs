@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 
+use crate::batch::row_rules::{self, Message};
 use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
@@ -43,8 +44,9 @@ enum RowParse {
     /// A row with its record, or a per-row outcome the server explains in the
     /// record header itself (`KEY_NOT_FOUND`, `FILTERED_OUT`, a UDF failure).
     Record(BatchRecordIndex),
-    /// A row the server rejected. It lands on that row's `BatchRecord`;
-    /// `last` means it also closed the response stream.
+    /// A row the server rejected. It lands on that row's `BatchRecord`.
+    /// `last`: it is the last message of the answer and names no row, the
+    /// server rejected the batch.
     Error {
         index: u32,
         rc: ResultCode,
@@ -805,13 +807,19 @@ impl BatchOperateCommand {
                     last,
                     detail,
                 } => {
+                    // The node refused the whole batch: no row is named, and
+                    // the rows it had not answered fail with this code
+                    // (Java and Go throw here too).
+                    if last {
+                        return Err(Error::server_error(rc, node_label, detail));
+                    }
                     let batch_op = batch_ops
                         .get_mut(index as usize)
                         .ok_or_else(|| Error::bad_response("batch row index out of range"))?;
                     // In-doubt mirrors Java's `Command.batchInDoubt`: a row
                     // error in this response is definitive for this attempt,
                     // so a write is only in doubt when an earlier attempt was
-                    // also sent. A `last` row additionally ends the stream.
+                    // also sent.
                     let mut row_error = Error::server_error(rc, node_label, detail);
                     if error_rules::row_in_doubt(batch_op.0.has_write(), commands_sent) {
                         row_error.force_in_doubt();
@@ -824,9 +832,6 @@ impl BatchOperateCommand {
                         if !hook.fire(batch_op.1, batch_op.0.batch_record()).await {
                             return Err(Error::stream_terminated(None));
                         }
-                    }
-                    if last {
-                        return Ok(false);
                     }
                 }
             }
@@ -850,18 +855,24 @@ impl BatchOperateCommand {
         // its explanation (subcode/message, as a field). Parsing it is what
         // lets the detail reach the BatchRecord — returning here, as this used
         // to, discarded it and left those bytes for the next header read.
+        let message = row_rules::message(last_record, result_code == ResultCode::Ok);
+        // The end marker carries no body, so nothing to parse past the header.
+        if message == Message::End {
+            return Ok(RowParse::End);
+        }
+        // A last message with a result code is the node refusing the batch,
+        // whatever the code.
         let row_error = match result_code {
             ResultCode::Ok
             | ResultCode::UdfBadResponse // UDF errors will have a body that needs to be parsed
             | ResultCode::KeyNotFoundError
-            | ResultCode::FilteredOut => None,
+            | ResultCode::FilteredOut
+                if message == Message::Row =>
+            {
+                None
+            }
             rc => Some(rc),
         };
-
-        // The end marker carries no body, so nothing to parse past the header.
-        if last_record && row_error.is_none() {
-            return Ok(RowParse::End);
-        }
 
         let found_key = matches!(result_code, ResultCode::Ok | ResultCode::UdfBadResponse);
 
@@ -889,7 +900,7 @@ impl BatchOperateCommand {
             return Ok(RowParse::Error {
                 index: row_index,
                 rc,
-                last: last_record,
+                last: message == Message::Refused,
                 detail: error_detail,
             });
         }

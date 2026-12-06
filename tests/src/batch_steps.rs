@@ -24,11 +24,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use aerospike::{as_key, BatchOperation, BatchPolicy, BatchReadPolicy, Bins, Key, ResultCode};
+use aerospike::{
+    as_bin, as_key, operations, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
+    Bins, Key, ResultCode,
+};
 
 use super::retry_steps::{batch_budget, client, Act, Fake, Reply};
 
+const PARAMETER_ERROR: u8 = 4;
 const KEY_NOT_FOUND: u8 = 2;
+const DEVICE_OVERLOAD: u8 = 18;
+const BATCH_DISABLED: u8 = 150;
 
 /// Keys of `test`, as many as asked for.
 fn keys(count: usize) -> Vec<Key> {
@@ -37,6 +43,15 @@ fn keys(count: usize) -> Vec<Key> {
 
 fn reads(keys: &[Key]) -> Vec<BatchOperation> {
     keys.iter().map(|key| BatchOperation::read(&BatchReadPolicy::default(), key.clone(), Bins::All)).collect()
+}
+
+fn writes(keys: &[Key]) -> Vec<BatchOperation> {
+    keys.iter()
+        .map(|key| {
+            let ops = vec![operations::put(&as_bin!("a", 1))];
+            BatchOperation::write(&BatchWritePolicy::default(), key.clone(), ops)
+        })
+        .collect()
 }
 
 /// A hook that keeps the rows it was given: the place of each row and
@@ -117,6 +132,68 @@ async fn a_batch_that_no_node_can_take_keeps_its_rows() {
     client.batch(&batch_budget(0, 0, 0, 0), &mut ops).await.expect("two keys have a node");
     assert_eq!(ops[1].result_code(), Some(ResultCode::InvalidNamespace));
     assert!(ops[2].record().is_some() && ops[3].record().is_some());
+}
+
+// ---------------------------------------------------------------------------
+// The end of an answer
+// ---------------------------------------------------------------------------
+
+/// A node that refuses a whole batch says so in the last message of its
+/// answer. The call fails with that result code, and so does every row the
+/// node had not answered; a row answered before keeps its result.
+#[aerospike_macro::test]
+async fn a_batch_that_a_node_refused_fails_with_the_code_of_the_node() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    // Whatever the code: a last message is not the answer for a row, also
+    // with a code that a row may have.
+    for (code, expected) in [
+        (BATCH_DISABLED, ResultCode::BatchDisabled),
+        (PARAMETER_ERROR, ResultCode::ParameterError),
+        (KEY_NOT_FOUND, ResultCode::KeyNotFoundError),
+    ] {
+        let mut ops = writes(&keys(3));
+        node.forget();
+        node.batch(&[Reply::End(code)]);
+        let err = client.batch(&batch_budget(2, 0, 0, 0), &mut ops).await.expect_err("the node refused");
+        assert!(err.matches(&[expected]), "{err:?}");
+        assert!(!err.in_doubt(), "the node said that it did not run the batch");
+        assert_eq!(node.tries(), 1, "{expected:?} is not tried again");
+        for (row, op) in ops.iter().enumerate() {
+            assert_eq!(op.result_code(), Some(expected), "row {row}: {:?}", op.error());
+            assert!(!op.in_doubt(), "row {row}");
+        }
+
+        let mut ops = writes(&keys(3));
+        node.batch(&[Reply::Found(1), Reply::End(code)]);
+        let (result, given) = foreach(&client, &batch_budget(2, 0, 0, 0), &mut ops).await;
+        assert!(result.expect_err("the node refused").matches(&[expected]));
+        assert_eq!(given, [(0, true), (1, false), (2, true)]);
+        assert!(ops[1].record().is_some() && ops[1].error().is_none(), "{:?}", ops[1].error());
+        assert_eq!(ops[0].result_code(), Some(expected));
+        assert_eq!(ops[2].result_code(), Some(expected));
+    }
+}
+
+/// A node that is overloaded says so the same way, and the batch is tried
+/// again like any command.
+#[aerospike_macro::test]
+async fn a_batch_that_an_overloaded_node_refused_is_tried_again() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops = reads(&keys(2));
+    node.batch(&[Reply::End(DEVICE_OVERLOAD)]).batch(&[Reply::Found(0), Reply::Found(1), Reply::End(0)]);
+    client.batch(&batch_budget(2, 0, 0, 0), &mut ops).await.expect("the second try is answered");
+    assert_eq!(node.tries(), 2);
+    assert!(ops.iter().all(|op| op.record().is_some()));
+
+    let mut ops = reads(&keys(2));
+    node.batch(&[Reply::End(DEVICE_OVERLOAD)]);
+    let err = client.batch(&batch_budget(0, 0, 0, 0), &mut ops).await.expect_err("no try is left");
+    assert!(err.matches(&[ResultCode::DeviceOverload]), "{err:?}");
+    for op in &ops {
+        assert!(op.error().is_some_and(|e| e.matches(&[ResultCode::DeviceOverload])), "{:?}", op.error());
+    }
 }
 
 // ---------------------------------------------------------------------------
