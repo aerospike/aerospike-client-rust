@@ -198,3 +198,31 @@ async fn a_client_that_is_dropped_stops_tending() {
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(node.asked("").len(), after_the_drop, "the tend of a dropped client goes on");
 }
+
+/// A call whose future is dropped where no runtime runs (kept after its
+/// runtime was left, dropped by a plain thread) does not panic: its
+/// connection is closed.
+#[test]
+fn a_call_dropped_outside_a_runtime_does_not_panic() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (node, client) = runtime.block_on(async {
+        let node = Fake::start("A1", Act::Stall).await;
+        let client = client(&[&node]).await;
+        (node, client)
+    });
+    // A connection that is not answered in time is given a second for its
+    // late answer: the client reads that in a task of its own.
+    let mut policy = budget(0, 5000, 5000, 0);
+    policy.base_policy.timeout_delay = 1000;
+    let key = key(1);
+    let bins = [as_bin!("a", 1)];
+    let mut call = Box::pin(client.put(&policy, &key, &bins));
+    runtime.block_on(async {
+        dropped_after(300, &mut call).await;
+    });
+    assert_eq!(node.kinds(), ["write"]);
+    drop(call);
+    runtime.block_on(async {
+        assert_eq!(client.metrics().connections_in_use, 0, "the connection is not closed");
+    });
+}

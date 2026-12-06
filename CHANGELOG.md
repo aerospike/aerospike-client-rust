@@ -464,6 +464,9 @@
     dropped at the wrong moment did the same. The tend task and the watcher of the configuration
     file no longer keep the cluster alive: they end, and the connections are closed, within one
     tend interval of the last `Client` (and the last query that reads from it) going away.
+  * [CLIENT-6188] With `timeout_delay` set, dropping the future of a call where no Tokio runtime
+    runs (a future kept after `block_on` returned, or dropped by a plain thread) panicked: the
+    connection was handed to a task that could not be started. The connection is closed there.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

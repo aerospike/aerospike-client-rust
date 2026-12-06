@@ -940,6 +940,15 @@ impl Drop for RecoveringGuard {
     }
 }
 
+/// Whether a task can be started from here. Tokio starts one only inside a
+/// runtime, and panics elsewhere; async-std has one executor for the process.
+fn runtime_runs() -> bool {
+    #[cfg(feature = "rt-tokio")]
+    return aerospike_rt::runtime::Handle::try_current().is_ok();
+    #[cfg(feature = "rt-async-std")]
+    return true;
+}
+
 #[derive(Debug)]
 pub struct PooledConnection {
     pub queue: Queue,
@@ -967,7 +976,11 @@ impl Drop for PooledConnection {
                         metrics.incr_connections_closed(CloseReason::Error);
                     }
                 }
-                _ if conn.should_attempt_recovery() => {
+                // A call can be dropped where no runtime runs (its future
+                // kept after the runtime was left, dropped by a plain
+                // thread). There is nothing to read the late answer on
+                // then: the connection is closed.
+                _ if conn.should_attempt_recovery() && runtime_runs() => {
                     // need to spawn a new green thread to avoid blocking the current one
                     let guard = RecoveringGuard::new(&self.queue);
                     aerospike_rt::spawn(ConnectionPool::recover_connection(slot, conn, guard));
