@@ -309,6 +309,11 @@ pub struct Buffer {
     compress_threshold: usize,
     /// Whether the current command contains a vector.
     has_vector: bool,
+    /// The deadline of the transaction of the request being built, by the
+    /// id of the transaction: read once, so the pass that adds up the size
+    /// of the request and the pass that writes it agree on whether the
+    /// deadline field is there.
+    txn_deadline: Option<(i64, i32)>,
 }
 
 impl Drop for Buffer {
@@ -337,6 +342,7 @@ impl Buffer {
             compress_offset: 0,
             compress_threshold: DEFAULT_COMPRESS_THRESHOLD,
             has_vector: false,
+            txn_deadline: None,
         }
     }
 
@@ -411,6 +417,21 @@ impl Buffer {
     const fn begin(&mut self) {
         self.data_offset = self.compress_offset + MSG_TOTAL_HEADER_SIZE as usize;
         self.has_vector = false;
+        self.txn_deadline = None;
+    }
+
+    /// The deadline of `txn` as this request sends it: the first reading
+    /// since the request was begun. 0 means the transaction has no monitor
+    /// record and the request carries no deadline.
+    fn deadline_of(&mut self, txn: &Txn) -> i32 {
+        match self.txn_deadline {
+            Some((id, deadline)) if id == txn.id() => deadline,
+            _ => {
+                let deadline = txn.get_deadline();
+                self.txn_deadline = Some((txn.id(), deadline));
+                deadline
+            }
+        }
     }
 
     pub(crate) const fn contains_vector(&self) -> bool {
@@ -1042,7 +1063,7 @@ impl Buffer {
         }
 
         if let Some(txn) = txn {
-            if attr.has_write && txn.monitor_exists() {
+            if attr.has_write && self.deadline_of(txn) != 0 {
                 field_count += 1; // MRT_DEADLINE
             }
         }
@@ -1065,8 +1086,9 @@ impl Buffer {
                 self.write_field_version(ver);
             }
 
-            if attr.has_write && txn.monitor_exists() {
-                self.write_field_le32(txn.get_deadline(), FieldType::MrtDeadline);
+            let deadline = self.deadline_of(txn);
+            if attr.has_write && deadline != 0 {
+                self.write_field_le32(deadline, FieldType::MrtDeadline);
             }
         }
 
@@ -1728,9 +1750,27 @@ impl Buffer {
 
         // ---------- estimation: partition tracking + max records ----------
         let parts_full_size = node_partitions.map_or(0, |np| np.parts_full.len() * 2);
-        let parts_partial_size = node_partitions.map_or(0, |np| np.parts_partial.len() * 20);
+        // Where each partial partition resumes, read once: the sizes below
+        // and the fields written further down are of the same positions.
+        let partial_positions = match node_partitions {
+            Some(np) => np
+                .parts_partial
+                .iter()
+                .map(|&index| {
+                    let (digest, bval) = np.status(index).resume_position();
+                    digest.map(|digest| (digest, bval.unwrap_or(0))).ok_or_else(|| {
+                        Error::client_error(format!(
+                            "partition {} has no record to resume a query after",
+                            np.partition_id(index)
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let parts_partial_size = partial_positions.len() * 20;
         let parts_partial_bval_size = match (filter, node_partitions) {
-            (Some(_), Some(np)) => np.parts_partial.len() * 8,
+            (Some(_), Some(_)) => partial_positions.len() * 8,
             _ => 0,
         };
         let max_records = node_partitions.map_or(0, |np| np.record_max);
@@ -1923,18 +1963,14 @@ impl Buffer {
             // queued, or from the consumed cursor on the first round.
             if parts_partial_size > 0 {
                 self.write_field_header(parts_partial_size, FieldType::DigestArray);
-                for &index in &np.parts_partial {
-                    let (digest, _) = np.status(index).resume_position();
-                    if let Some(digest) = digest {
-                        self.write_bytes(&digest);
-                    }
+                for (digest, _) in &partial_positions {
+                    self.write_bytes(digest);
                 }
             }
             if parts_partial_bval_size > 0 {
                 self.write_field_header(parts_partial_bval_size, FieldType::BValArray);
-                for &index in &np.parts_partial {
-                    let (_, bval) = np.status(index).resume_position();
-                    self.write_u64_little_endian(bval.unwrap_or(0));
+                for &(_, bval) in &partial_positions {
+                    self.write_u64_little_endian(bval);
                 }
             }
             if max_records > 0 {
@@ -2880,7 +2916,7 @@ impl Buffer {
                 field_count += 1;
             }
 
-            if has_write && txn.monitor_exists() {
+            if has_write && self.deadline_of(txn) != 0 {
                 // MRT_DEADLINE field: 4 bytes + field header
                 self.data_offset += 4 + FIELD_HEADER_SIZE as usize;
                 field_count += 1;
@@ -2904,7 +2940,7 @@ impl Buffer {
                 self.data_offset += 7 + FIELD_HEADER_SIZE as usize;
             }
 
-            if has_write && txn.monitor_exists() {
+            if has_write && self.deadline_of(txn) != 0 {
                 self.data_offset += 4 + FIELD_HEADER_SIZE as usize;
             }
         }
@@ -2924,8 +2960,9 @@ impl Buffer {
                 self.write_field_version(ver);
             }
 
-            if send_deadline && txn.monitor_exists() {
-                self.write_field_le32(txn.get_deadline(), FieldType::MrtDeadline);
+            let deadline = self.deadline_of(txn);
+            if send_deadline && deadline != 0 {
+                self.write_field_le32(deadline, FieldType::MrtDeadline);
             }
         }
     }

@@ -853,6 +853,72 @@ mod txn {
             }
         }
     }
+
+    /// A write of a transaction carries the deadline of the transaction
+    /// once it has a monitor record: one field more, counted in the size of
+    /// the request and in its number of fields. The deadline is set by the
+    /// answer to another command of the transaction, on another task, so
+    /// it can change while a request is built. The request is of one
+    /// reading of it. (The pass that adds up the size and the pass that
+    /// writes each read it; a change between the two gave a request with a
+    /// field its header did not count, or written past the bytes sized for
+    /// it.)
+    #[test]
+    fn a_request_is_of_one_reading_of_the_deadline_of_its_transaction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::batch::BatchOperation;
+        use crate::operations::OperationType;
+        use crate::policy::BatchPolicy;
+        use crate::BatchWritePolicy;
+
+        // `checked` panics on a request that does not add up; the guard
+        // stops the other thread then too.
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let key = Key::new("test", "set", Value::from(7)).unwrap();
+        let txn = Arc::new(Txn::new());
+        let mut policy = WritePolicy::default();
+        policy.base_policy.txn = Some(Arc::clone(&txn));
+        let mut batch = BatchPolicy::write_default();
+        batch.base_policy.txn = Some(Arc::clone(&txn));
+        let bins = [Bin::new("a", Value::from(1))];
+        let rows: Vec<_> = (0..8)
+            .map(|at| {
+                let ops = vec![scalar::put(&bins[0])];
+                (BatchOperation::write(&BatchWritePolicy::default(), key.clone(), ops), at)
+            })
+            .collect();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let (txn, stop) = (Arc::clone(&txn), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut on = false;
+                while !stop.load(Ordering::Relaxed) {
+                    on = !on;
+                    txn.set_deadline(i32::from(on) * 7);
+                }
+            })
+        };
+        let guard = Stop(Arc::clone(&stop));
+        for round in 0..40_000_u64 {
+            let put = checked("put in a transaction", round, false, |b| {
+                b.set_write(&policy, OperationType::Write, &key, &bins)
+            });
+            let many = checked("batch in a transaction", round, false, |b| {
+                b.set_batch_operate(&batch, &rows)
+            });
+            assert!(put.is_some() && many.is_some());
+        }
+        drop(guard);
+        setter.join().unwrap();
+    }
 }
 
 /// Requests of every kind built from generated arguments.
@@ -1581,6 +1647,37 @@ mod queries {
             assert_eq!(len(FieldType::DigestArray), partial * 20, "seed {seed}");
             let values = if filtered { partial * 8 } else { 0 };
             assert_eq!(len(FieldType::BValArray), values, "seed {seed}");
+        }
+    }
+
+    /// A partition under way is sent as the digest to resume after. One
+    /// that is listed as under way and has no such digest cannot be asked
+    /// for: the request is refused. (The size of the digests was counted
+    /// from the list and the digests written from the partitions, so the
+    /// request said 20 bytes for a digest that was not there.)
+    #[test]
+    fn a_partition_under_way_with_no_digest_is_refused() {
+        use crate::query::{NodePartitions, PartitionTracker};
+
+        let node = Arc::new(crate::cluster::node::test_node_with_version(crate::Version::new(
+            8, 2, 1, 0,
+        )));
+        let policy = QueryPolicy::default();
+        let parts = PartitionTracker::init_partitions(0, 3, None);
+        let mut np = NodePartitions::new(Arc::clone(&node), 3, Arc::clone(&parts), 0);
+        np.status(0).set_digest(Some([1; 20]));
+        np.add_partition(0, true);
+        np.add_partition(1, true);
+        np.add_partition(2, false);
+        for filtered in [false, true] {
+            let mut statement = Statement::new("test", "set", Bins::All);
+            if filtered {
+                statement.set_filter(Filter::range("a", 1_i64, 9_i64));
+            }
+            let request = checked("query", 0, false, |b| {
+                b.set_query(QueryDirection::Foreground(&policy), &statement, 1, &node, Some(&np), None)
+            });
+            assert!(request.is_none(), "filtered {filtered}");
         }
     }
 

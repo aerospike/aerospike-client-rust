@@ -544,6 +544,12 @@
     until the transaction expired on the server. The call made again now finishes the roll and
     closes the monitor, then returns the same status. A call on a transaction that was finished
     still sends nothing.
+  * [CLIENT-6209] A request is built from one reading of the deadline of its transaction and of
+    the position each partition of a query resumes from. The pass that adds up the size of a request
+    and the pass that writes it each read them, so a deadline set by another command of the
+    transaction between the two gave a panic in the encoder or a request whose header did not count
+    a field, and a partition listed to resume with no position gave a request that did not add up;
+    such a partition is refused now. No call of the client was found that reaches either.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

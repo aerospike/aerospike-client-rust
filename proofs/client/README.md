@@ -188,12 +188,16 @@ header written at the wrong place, the edge of a msgpack width moved by one. The
 the properties that Kani states (the field header, the first word, the two edges of an integer,
 the three headers) were also run against their harnesses, and each harness fails on its own.
 
-Two things a request depends on are read twice, once in each pass, and nothing holds them still in
-between: whether a transaction has a monitor record (`Txn::monitor_exists`, a deadline field of 9
-bytes), and where a partition of a query resumes (`PartitionStatus::resume_position`, a digest of
-20 bytes). Neither changes in between in the flows the client runs: a write registers with the
-monitor before it is encoded, and a partition belongs to one command at a time. Both belong to the
-modules still to do, transactions and query.
+Two things a request depends on can change while it is built, and each is read once for both
+passes: whether a transaction has a monitor record (the deadline field of 9 bytes, set by the answer
+to another command of the transaction), and where a partition of a query resumes (a digest of 20
+bytes). They were read in each pass. A deadline set between the two gave a write past the bytes
+sized for the request, a panic, or a field the header did not count
+(`a_request_is_of_one_reading_of_the_deadline_of_its_transaction` changes it from another thread).
+A partition listed as under way with no digest gave a request that said 20 bytes for a digest that
+was not there; it is refused now (`a_partition_under_way_with_no_digest_is_refused`). No flow of the
+client was found that reaches either: a write registers with the monitor before it is encoded, and a
+partition belongs to one command at a time.
 
 The builders of operations that panic say so in their documentation (`lists::append_items` on an
 empty list, and three more): they are not counted here.
