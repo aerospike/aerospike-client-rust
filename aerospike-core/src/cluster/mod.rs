@@ -2727,8 +2727,17 @@ impl Cluster {
         for node in &added {
             self.add_aliases(node.clone());
         }
-        if self.metrics_enabled() {
-            for node in &added {
+        // A node is given the metrics policy of the moment it is made, and
+        // the policy can change before the node is in the list, where a
+        // change finds it. It takes the policy of now, under the lock a
+        // change holds.
+        let _metrics = lock(&self.metrics);
+        let enabled = self.metrics_enabled();
+        let policy = self.metrics_policy();
+        for node in &added {
+            node.metrics().reshape(&policy);
+            node.metrics().set_enabled(enabled);
+            if enabled {
                 node.metrics().incr_node_added();
             }
         }
@@ -3578,6 +3587,35 @@ mod metrics_tests {
     fn reads(cluster: &Cluster, node: &Node) -> u64 {
         let copy = cluster.metrics_copy();
         copy[&node.host().to_string()].command_histogram(CommandType::Get).map_or(0, SyncHistogram::count)
+    }
+
+    /// A node that was being made while the metrics were enabled: it was
+    /// given the policy of before, and joins the list after. It records as
+    /// the others do.
+    #[test]
+    fn a_node_that_joins_after_the_metrics_were_enabled_records() {
+        let cluster = Cluster::new_unconnected(ClientPolicy::default());
+        let _turn = cluster.begin_turn();
+        let early = node("A", 1);
+        cluster.add_nodes_and_aliases(&[early.clone()]);
+        // Made under the policy of that time, as `create_node` makes it.
+        let late = node("B", 2);
+        assert!(!late.metrics().is_enabled());
+
+        cluster.enable_metrics(policy_in(LatencyUnit::Microseconds));
+        cluster.add_nodes_and_aliases(&[late.clone()]);
+        assert!(early.metrics().is_enabled());
+        assert!(late.metrics().is_enabled(), "the node that joined is not counted");
+        assert!(late.metrics().is_operational());
+        assert_eq!(late.metrics().latency_unit(), LatencyUnit::Microseconds);
+
+        // And one that was made while they were on and joins after they
+        // were turned off does not.
+        let later = node("C", 3);
+        later.metrics().set_enabled(true);
+        cluster.disable_metrics();
+        cluster.add_nodes_and_aliases(&[later.clone()]);
+        assert!(!later.metrics().is_enabled(), "a node records while the metrics are off");
     }
 
     /// The unit of the times changes while another thread reads the metrics:

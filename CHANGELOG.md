@@ -491,6 +491,10 @@
     old unit in the histograms of the new one: 5 milliseconds reported as 5 microseconds, for the
     life of the client. With a policy of other buckets the same race lost the times. A change of
     policy and a read of the metrics now exclude each other.
+  * [CLIENT-6195] A node that was being validated while `Client::enable_metrics` ran joined the
+    cluster with metrics off and with the policy of before, and nothing of it was counted until
+    the next `enable_metrics`; one that joined across a `disable_metrics` went on recording. A
+    node now takes the metrics policy of the moment it joins.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
