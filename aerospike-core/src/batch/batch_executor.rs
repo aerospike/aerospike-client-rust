@@ -417,7 +417,8 @@ impl BatchExecutor {
         &self,
         jobs: Vec<BatchOperateCommand>,
         concurrency: Concurrency,
-        txn: Option<&Arc<crate::txn::Txn>>,
+        // Only the spawned tasks of Tokio are counted in the transaction.
+        #[cfg_attr(not(feature = "rt-tokio"), allow(unused_variables))] txn: Option<&Arc<crate::txn::Txn>>,
     ) -> Result<Vec<BatchOperateCommand>> {
         let handles = jobs
             .into_iter()

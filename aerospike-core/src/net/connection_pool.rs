@@ -955,6 +955,7 @@ impl Drop for RecoveringGuard {
 
 /// Whether a task can be started from here. Tokio starts one only inside a
 /// runtime, and panics elsewhere; async-std has one executor for the process.
+#[cfg_attr(not(feature = "rt-tokio"), allow(clippy::missing_const_for_fn))]
 fn runtime_runs() -> bool {
     #[cfg(feature = "rt-tokio")]
     return aerospike_rt::runtime::Handle::try_current().is_ok();
