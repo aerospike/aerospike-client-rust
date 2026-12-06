@@ -2065,6 +2065,12 @@ impl Cluster {
     /// Enables metrics collection, (re)shaping every node's histograms to the
     /// given policy.
     pub fn enable_metrics(&self, policy: MetricsPolicy) {
+        // The lock of the retained metrics is held from the store of the
+        // policy to the last node: a reader of the metrics drains the nodes
+        // under the same lock, so it sees them all of the old policy or all
+        // of the new one, and a node that joins takes its policy under it.
+        let mut metrics = lock(&self.metrics);
+
         // A unit change invalidates every latency sample already accumulated,
         // here as well as in the nodes' live histograms.
         let unit_changed = self.metrics_policy().latency_unit != policy.latency_unit;
@@ -2072,17 +2078,14 @@ impl Cluster {
         self.metrics_enabled.store(true, Ordering::Relaxed);
 
         // Reshape retained per-host snapshots.
-        {
-            let mut metrics = lock(&self.metrics);
-            for snapshot in metrics.values_mut() {
-                let mut reshaped = NodeMetricsSnapshot::new(policy.clone());
-                reshaped.aggregate(snapshot);
-                if unit_changed {
-                    // Counters and byte sizes carry over; times do not.
-                    reshaped.reset_time_histograms();
-                }
-                *snapshot = reshaped;
+        for snapshot in metrics.values_mut() {
+            let mut reshaped = NodeMetricsSnapshot::new(policy.clone());
+            reshaped.aggregate(snapshot);
+            if unit_changed {
+                // Counters and byte sizes carry over; times do not.
+                reshaped.reset_time_histograms();
             }
+            *snapshot = reshaped;
         }
 
         for node in &self.nodes() {
@@ -2093,6 +2096,8 @@ impl Cluster {
 
     /// Disables metrics collection.
     pub fn disable_metrics(&self) {
+        // As `enable_metrics`: one change at a time.
+        let _metrics = lock(&self.metrics);
         self.metrics_enabled.store(false, Ordering::Relaxed);
         for node in &self.nodes() {
             node.metrics().set_enabled(false);
@@ -3549,5 +3554,61 @@ mod tend_tests {
         );
         cluster.partition_map.store(Arc::new(map));
         assert_eq!(cluster.unowned_partitions(), node::PARTITIONS + 1);
+    }
+}
+
+/// The metrics of a cluster while its policy changes, on a cluster that
+/// never connects: the nodes are test nodes.
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+    use crate::metrics::{CommandType, LatencyUnit, SyncHistogram};
+    use std::time::Duration;
+
+    fn node(name: &str, port: u16) -> Arc<Node> {
+        Arc::new(Node::test_node_on(name, &Host::new("10.0.0.1", port)))
+    }
+
+    /// The default shape, in this unit.
+    fn policy_in(unit: LatencyUnit) -> MetricsPolicy {
+        MetricsPolicy { latency_unit: unit, ..MetricsPolicy::millis().with_operational(true) }
+    }
+
+    /// The samples of the read histogram that the cluster reports for a host.
+    fn reads(cluster: &Cluster, node: &Node) -> u64 {
+        let copy = cluster.metrics_copy();
+        copy[&node.host().to_string()].command_histogram(CommandType::Get).map_or(0, SyncHistogram::count)
+    }
+
+    /// The unit of the times changes while another thread reads the metrics:
+    /// after the change, no time taken in the unit of before is reported.
+    #[test]
+    fn a_change_of_unit_leaves_no_time_in_the_unit_of_before() {
+        let cluster = Cluster::new_unconnected(ClientPolicy::default());
+        let a = node("A", 1);
+        drop((cluster.begin_turn(), cluster.add_nodes_and_aliases(&[a.clone()])));
+        let units = [LatencyUnit::Milliseconds, LatencyUnit::Microseconds];
+        cluster.enable_metrics(policy_in(units[0]));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(cluster.metrics_copy());
+                }
+            });
+            let mut mixed = None;
+            for round in 1..=20_000 {
+                // A read of 5 ms, in the unit of now.
+                a.metrics().record_command(CommandType::Get, Duration::from_millis(5));
+                cluster.enable_metrics(policy_in(units[round % 2]));
+                let left = reads(&cluster, &a);
+                if left != 0 {
+                    mixed = Some((round, left));
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(mixed, None, "(round, times of the unit of before that are reported)");
+        });
     }
 }

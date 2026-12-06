@@ -486,6 +486,11 @@
     answer that kept coming in pieces held its connection, and the place of that connection in
     the pool, for as long as it came. The whole late answer now has `timeout_delay`, as the
     policy says; after that the connection is closed.
+  * [CLIENT-6194] `Client::enable_metrics` with a policy of another `latency_unit`, called while
+    the metrics were read (`Client::metrics`, or the tend, every cycle), could leave times of the
+    old unit in the histograms of the new one: 5 milliseconds reported as 5 microseconds, for the
+    life of the client. With a policy of other buckets the same race lost the times. A change of
+    policy and a read of the metrics now exclude each other.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
