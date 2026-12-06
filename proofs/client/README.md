@@ -476,7 +476,8 @@ is needed.
 | Whatever a node answers, in three tries of three rows: a row that has its outcome is not sent again, no outcome is replaced, an answer is taken only for a row the try carried, and every row ends with one outcome | `every_row_gets_one_outcome_and_is_not_sent_after_it` |
 | A last message is never the answer for a row, and it refuses the batch exactly when its code is not OK | `a_last_message_names_no_row`, test `the_kinds_of_message` |
 | The first try carries every row; a later one carries them all only when it goes to the same node and none was answered | `a_try_carries_every_row_only_when_none_is_settled`, test `the_rows_of_a_try` |
-| Every row comes back at its place with its key and the outcome its node gave, no answered row is sent again, the hook is given every row once with the outcome the row keeps, and the call fails exactly when a node failed for good: two nodes with two rows each, every pair of twelve things a node can do with them (answer, close after 0, 1 or 2 rows, refuse a row, refuse the batch for good or for now, before or after a row, leave a row out, answer a row twice, answer a row it was not sent), two replica policies, the nodes in turn and at once, with a hook and without | test `batch_steps::every_row_comes_back_with_one_outcome_whatever_the_nodes_do` (1152 batches) |
+| Every row comes back at its place with its key and the outcome its node gave, no answered row is sent again, the hook is given every row once with the outcome the row keeps, and the call fails exactly when a node failed for good: two nodes with two rows each, every pair of twelve things a node can do with them (answer, close after 0, 1 or 2 rows, refuse a row, refuse the batch for good or for now, before or after a row, leave a row out, answer a row twice, answer a row it was not sent), two replica policies, the nodes in turn and at once, with a hook and without, with the answers as they are and compressed | test `batch_steps::every_row_comes_back_with_one_outcome_whatever_the_nodes_do` (2304 batches) |
+| Under a policy that compresses, the node is sent a compressed request that holds every row, and its compressed answer is read row by row, also when it stops before its end | test `batch_steps::a_compressed_batch_and_its_compressed_answer_are_read` |
 | A batch no key of which has a node fails and gives its rows back, each with the reason; with one key that has a node it is sent and does not fail for the others | test `batch_steps::a_batch_that_no_node_can_take_keeps_its_rows`, `a_batch_with_no_group_sent_nothing` |
 | A batch whose request cannot be built is not sent: the call and every row carry the reason, no write of it is in doubt, and the connection taken for it goes back to the pool | test `batch_steps::a_batch_whose_request_cannot_be_built_is_not_sent` |
 | A batch that a node refused fails with the node's code, and so do the rows not yet answered, whatever the code; one refused by an overloaded node is tried again | tests `batch_steps::a_batch_that_a_node_refused_fails_with_the_code_of_the_node`, `a_batch_that_an_overloaded_node_refused_is_tried_again` |
@@ -714,9 +715,8 @@ Checked by tests that were there before this work, against fake nodes or a scrip
 - The rows of a batch against every cluster. The rules are proved for every input, and a model
   of one command for every answer of three rows in three tries; that the batch command follows
   the model is tested on two fake nodes with two rows each. More rows, more nodes, a partition
-  map that changes between two tries, compressed answers and the batch commands of a
-  transaction (verify and roll) are not enumerated; the integration suite runs them against a
-  server.
+  map that changes between two tries and the batch commands of a transaction (verify and
+  roll) are not enumerated; the integration suite runs them against a server.
 - A batch whose future is dropped. The rows travel through the client while the call runs, so
   the caller's operations are left without them; the documentation says so. With the nodes
   asked at once, the requests already sent go on in their tasks and their writes are applied.

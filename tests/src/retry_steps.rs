@@ -303,6 +303,10 @@ struct Script {
     pieces: VecDeque<Vec<Piece>>,
     /// The same for the next info commands.
     info_pieces: VecDeque<Vec<Piece>>,
+    /// Whether the scripted answers to batches are sent compressed.
+    compressed: bool,
+    /// The requests that came compressed.
+    came_compressed: usize,
 }
 
 /// Sends an answer piece by piece. `false` when the client is gone.
@@ -366,6 +370,33 @@ pub(super) fn framed(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A message as a server compresses it: the head of a compressed message,
+/// the size of the message it holds, and that message deflated.
+fn compressed(message: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(message).unwrap();
+    let deflated = encoder.finish().unwrap();
+    let mut out = vec![2, 4];
+    out.extend_from_slice(&((deflated.len() + 8) as u64).to_be_bytes()[2..8]);
+    out.extend_from_slice(&(message.len() as u64).to_be_bytes());
+    out.extend_from_slice(&deflated);
+    out
+}
+
+/// The message a compressed request holds: its head and what follows it.
+fn inflated(payload: &[u8]) -> ([u8; 8], Vec<u8>) {
+    use std::io::Read;
+    let size = u64::from_be_bytes(payload[..8].try_into().unwrap()) as usize;
+    let mut message = Vec::new();
+    flate2::read::ZlibDecoder::new(&payload[8..]).read_to_end(&mut message).expect("a request inflates");
+    assert_eq!(message.len(), size, "a compressed request says its size");
+    let mut len8 = [0u8; 8];
+    len8[2..8].copy_from_slice(&message[2..8]);
+    assert_eq!(u64::from_be_bytes(len8) as usize, size - 8, "the head of a compressed request says its size");
+    (message[..8].try_into().unwrap(), message[8..].to_vec())
+}
+
 impl Fake {
     /// A node that lists no peer, owns every partition of `test` as its
     /// master, and answers every command with `then`.
@@ -412,6 +443,11 @@ impl Fake {
                         let mut payload = vec![0u8; u64::from_be_bytes(len8) as usize];
                         if sock.read_exact(&mut payload).await.is_err() {
                             return;
+                        }
+                        // A compressed request is read as the one it holds.
+                        if proto[1] == 4 {
+                            (proto, payload) = inflated(&payload);
+                            script.lock().unwrap().came_compressed += 1;
                         }
                         let info_pieces = if proto[1] == 1 {
                             script.lock().unwrap().info_pieces.pop_front()
@@ -485,10 +521,10 @@ impl Fake {
                                 continue;
                             }
                             if kind_of(&payload) == "batch" {
-                                let rows = {
+                                let (rows, compress) = {
                                     let mut script = script.lock().unwrap();
                                     script.batch_rows.push(batch_rows_of(&payload));
-                                    script.batches.pop_front()
+                                    (script.batches.pop_front(), script.compressed)
                                 };
                                 if let Some(rows) = rows {
                                     let mut body = Vec::new();
@@ -504,7 +540,8 @@ impl Fake {
                                             }
                                         }
                                     }
-                                    if !body.is_empty() && sock.write_all(&framed(&body)).await.is_err() {
+                                    let message = if compress { compressed(&framed(&body)) } else { framed(&body) };
+                                    if !body.is_empty() && sock.write_all(&message).await.is_err() {
                                         return;
                                     }
                                     match end {
@@ -672,6 +709,18 @@ impl Fake {
     pub(super) fn batch(&self, rows: &[Reply]) -> &Self {
         self.script.lock().unwrap().batches.push_back(rows.to_vec());
         self
+    }
+
+    /// Whether the scripted answers to batches are sent compressed, from
+    /// now on.
+    pub(super) fn compress(&self, on: bool) -> &Self {
+        self.script.lock().unwrap().compressed = on;
+        self
+    }
+
+    /// The number of requests that came compressed.
+    pub(super) fn came_compressed(&self) -> usize {
+        self.script.lock().unwrap().came_compressed
     }
 
     /// Answers the next info command with these pieces.

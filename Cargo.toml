@@ -147,6 +147,9 @@ futures = { version = "0.3.34" }
 async-trait = "0.1"
 # The discovery integration tests encode partition bitmaps for their fake nodes.
 base64 = "0.23"
+# The fake nodes of the stepped tests read compressed requests and compress
+# their answers; same crate as aerospike-core.
+flate2 = "1"
 # The conformance runner reads the fixture files; same crate as aerospike-core.
 serde_norway = "0.9"
 tokio = { version = "1.53.2", features = ["full"] }

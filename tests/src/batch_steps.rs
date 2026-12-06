@@ -180,6 +180,51 @@ async fn a_batch_whose_request_cannot_be_built_is_not_sent() {
     assert_eq!((gauges.total, gauges.in_pool), (1, 1), "the connection is not back in the pool");
 }
 
+/// A batch under a policy that compresses: the node is sent a compressed
+/// request that holds every row, and its compressed answer is read row by
+/// row, also when the answer stops before its end.
+#[aerospike_macro::test]
+async fn a_compressed_batch_and_its_compressed_answer_are_read() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    node.compress(true);
+    let mut policy = batch_budget(0, 0, 0, 0);
+    policy.base_policy.use_compression = true;
+    let keys = keys(4);
+    let rows = || -> Vec<BatchOperation> {
+        keys.iter()
+            .enumerate()
+            .map(|(row, key)| {
+                // Long enough to be worth compressing, and not the same in
+                // two rows.
+                let text = format!("{row}{}", "a long value ".repeat(40));
+                let ops = vec![operations::put(&as_bin!("a", text))];
+                BatchOperation::write(&BatchWritePolicy::default(), key.clone(), ops)
+            })
+            .collect()
+    };
+
+    let mut ops = rows();
+    node.batch(&[Reply::Found(0), Reply::Code(1, KEY_EXISTS), Reply::Found(2), Reply::Found(3), Reply::End(0)]);
+    client.batch(&policy, &mut ops).await.expect("the answer is read");
+    assert_eq!((node.batch_rows(), node.came_compressed()), (vec![4], 1), "(rows, compressed requests)");
+    for (row, op) in ops.iter().enumerate() {
+        if row == 1 {
+            assert_eq!(op.result_code(), Some(ResultCode::KeyExistsError), "row {row}");
+        } else {
+            assert!(op.record().is_some() && op.error().is_none(), "row {row}: {:?}", op.error());
+        }
+    }
+
+    // A compressed answer that holds two rows and no end.
+    let mut ops = rows();
+    node.forget_batches();
+    node.batch(&[Reply::Found(0), Reply::Found(1), Reply::Cut]);
+    client.batch(&policy, &mut ops).await.expect_err("the answer has no end");
+    assert!(ops[0].record().is_some() && ops[1].record().is_some(), "the rows that were answered");
+    assert!(ops[2].in_doubt() && ops[3].in_doubt(), "the rows that were sent and not answered");
+}
+
 // ---------------------------------------------------------------------------
 // The end of an answer
 // ---------------------------------------------------------------------------
@@ -595,13 +640,20 @@ async fn every_row_comes_back_with_one_outcome_whatever_the_nodes_do() {
     let mut keys = keys_of_half(false, 2);
     keys.extend(keys_of_half(true, 2));
 
-    for replica in [Replica::Master, Replica::Sequence] {
+    // Each case twice: with the answers as they are, and with the answers
+    // of the first try compressed.
+    for (compress, replica) in [false, true].into_iter().flat_map(|c| [(c, Replica::Master), (c, Replica::Sequence)]) {
+        even.compress(compress);
+        odd.compress(compress);
         for concurrency in [Concurrency::Sequential, Concurrency::Parallel] {
             for with_hook in [false, true] {
                 for on_even in TROUBLES {
                     for on_odd in TROUBLES {
-                        let case = format!("{replica:?} {concurrency:?} hook {with_hook}: {on_even:?} and {on_odd:?}");
+                        let case = format!(
+                            "{replica:?} {concurrency:?} hook {with_hook} compressed {compress}: {on_even:?} and {on_odd:?}"
+                        );
                         let mut policy = batch_budget(2, 5000, 0, 0);
+                        policy.base_policy.use_compression = compress;
                         policy.base_policy.replica = replica;
                         policy.concurrency = concurrency;
                         even.forget_batches();
