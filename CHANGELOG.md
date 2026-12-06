@@ -535,6 +535,9 @@
     old sampler and the threshold of the new one, a fraction that neither policy asked for: from 1
     in 10 to 500 in 1000, such a command was always recorded. A command is now sampled by one
     sampler or the other.
+  * [CLIENT-6207] The documentation of `LatencyUnit::Milliseconds` now says that a time is
+    recorded in whole milliseconds, rounded down: the sum and the average of commands that take less
+    than 1 ms read 0. No behaviour changes.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

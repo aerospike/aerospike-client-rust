@@ -84,6 +84,11 @@ pub enum LatencyUnit {
     Microseconds,
     /// Milliseconds. The default. With 7 columns and shift 1 the buckets are
     /// `<=1ms >1ms >2ms >4ms >8ms >16ms >32ms`.
+    ///
+    /// A time is recorded in whole milliseconds, rounded down: a command
+    /// that took less than 1 ms adds 0 to the sum, and the minimum, the sum
+    /// and the average of a cluster that answers within a millisecond read
+    /// 0. Use [`Microseconds`](Self::Microseconds) to see such times.
     #[cfg_attr(
         any(feature = "serialization", feature = "dynamic-config"),
         serde(rename = "ms")
