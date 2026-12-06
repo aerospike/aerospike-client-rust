@@ -550,6 +550,11 @@
     transaction between the two gave a panic in the encoder or a request whose header did not count
     a field, and a partition listed to resume with no position gave a request that did not add up;
     such a partition is refused now. No call of the client was found that reaches either.
+  * [CLIENT-6210] A query or a scan whose `Recordset` is dropped before its end is closed, and so
+    is an aggregation whose `ResultSet` is dropped. The tasks of the query held the record set,
+    which holds both ends of its queue, so a stream dropped without `close` left them waiting for
+    room in the queue for the life of the process, each with a connection to its node.
+    `Recordset::close` and `ResultSet::close` are unchanged.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

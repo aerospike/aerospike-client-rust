@@ -19,7 +19,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 
 use crate::errors::{Error, Result};
-use crate::query::{PartitionFilter, Recordset, TrackerShared};
+use crate::query::recordset::RecordQueue;
+use crate::query::{PartitionFilter, TrackerShared};
 use crate::Record;
 
 /// The user closure of [`Client::query_foreach`](crate::Client::query_foreach).
@@ -42,7 +43,7 @@ pub type QueryCallback = Box<dyn Fn(Result<Record>) -> BoxFuture<'static, bool> 
 pub enum QuerySink {
     /// Buffered delivery: records flow through the recordset's channel and
     /// the resume cursor is committed at the consumer edge.
-    Channel(Arc<Recordset>),
+    Channel(Arc<RecordQueue>),
     /// Inline delivery: the callback runs on the node task and the resume
     /// cursor commits the moment its future resolves — delivery and commit
     /// are atomic, so this mode is exactly-once by construction.

@@ -26,7 +26,7 @@ use crate::commands::ParticleType;
 use crate::errors::{Error, ErrorKind, Result};
 use crate::net::{BufferedConn, Connection};
 use crate::query::{
-    NodePartitions, OrderBy, QuerySink, RankValue, Recordset, StreamEntry, TopKAccumulator,
+    NodePartitions, OrderBy, QuerySink, RankValue, RecordQueue, StreamEntry, TopKAccumulator,
     RECORD_BATCH,
 };
 use crate::value::{bytes_to_particle, FloatValue};
@@ -403,7 +403,7 @@ impl StreamCommand {
     /// exit of `parse_stream`, failures included: a stamped record must reach
     /// the queue, or the retry would skip it.)
     async fn flush_batch(
-        recordset: &Recordset,
+        recordset: &RecordQueue,
         node_partitions: &mut NodePartitions,
         batch: &mut Vec<StreamEntry>,
     ) -> Result<()> {

@@ -72,8 +72,22 @@ pub struct RecordStream(
 /// leave a gap that a resume re-fetches. Exactly-once delivery is the
 /// callback API's contract
 /// ([`Client::query_foreach`](crate::Client::query_foreach)).
+///
+/// Dropping the last handle to a record set closes the query, as
+/// [`close`](Self::close) does: the tasks that read the nodes stop and
+/// give their connections up.
 #[derive(Debug)]
 pub struct Recordset {
+    /// What the tasks of the query hold. They do not hold the record set
+    /// itself, so that its last handle going away is something they see.
+    queue: Arc<RecordQueue>,
+}
+
+/// The queue between the tasks that read the nodes and the consumer, and
+/// the state of the query both sides share. The tasks hold this; the
+/// caller holds the [`Recordset`] around it.
+#[derive(Debug)]
+pub struct RecordQueue {
     instances: AtomicUsize,
     rx: Receiver<Vec<StreamEntry>>,
     tx: Sender<Vec<StreamEntry>>,
@@ -98,6 +112,64 @@ impl Drop for Recordset {
 }
 
 impl Recordset {
+    /// See [`RecordQueue::new`].
+    pub(crate) fn new(
+        rec_queue_size: usize,
+        max_records: u64,
+        nodes: usize,
+        tracker: Arc<TrackerShared>,
+    ) -> Self {
+        Self {
+            queue: Arc::new(RecordQueue::new(rec_queue_size, max_records, nodes, tracker)),
+        }
+    }
+
+    /// The side of the record set the tasks of the query hold.
+    pub(crate) const fn queue(&self) -> &Arc<RecordQueue> {
+        &self.queue
+    }
+
+    /// Close the query.
+    pub fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Check whether the query is still active.
+    pub fn is_active(&self) -> bool {
+        self.queue.is_active()
+    }
+
+    /// If the recordset is inactive, it will return the `PartitionFilter` cursor to use in a future scan/query.
+    /// It will still return nil while the scan/query is still running.
+    ///
+    /// The cursor is shared with the executor rather than handed over when the
+    /// query ends, so a consumer that cancels mid-scan — closing the recordset
+    /// while node streams are still winding down — reads it straight away.
+    /// It reflects the records the consumer has actually taken from the
+    /// stream, not those merely fetched: a resume from it re-fetches anything
+    /// that was buffered but never consumed, so cancelling early never loses
+    /// records — at-least-once, with duplicates possible only for records a
+    /// concurrent consumer delivered ahead of a sibling's unclosed gap.
+    pub fn partition_filter(&self) -> Option<PartitionFilter> {
+        self.queue.partition_filter()
+    }
+
+    #[cfg(feature = "sync")]
+    /// Returns a result from the queue if it exists. Otherwise, returns None.
+    /// Available via the blocking `aerospike-sync` client.
+    pub fn next_record(&self) -> Option<Result<Record>> {
+        self.queue.next_record()
+    }
+
+    /// Converts a reference to a [`Recordset`] into a [`RecordStream`] that can be used
+    /// to iterate over records.
+    pub fn into_stream(self: Arc<Self>) -> RecordStream {
+        let rx = Box::pin(self.queue.rx.clone());
+        RecordStream(self, rx, std::collections::VecDeque::new())
+    }
+}
+
+impl RecordQueue {
     /// `rec_queue_size` bounds, in *records*, the buffer between the per-node
     /// reader tasks and the consumer; the channel itself holds batches of up
     /// to [`RECORD_BATCH`], so the slot count is that budget divided by the
@@ -121,7 +193,7 @@ impl Recordset {
         // budget divided by the batch size — the same number of records
         // buffered as before, in 64x fewer (and larger) slots.
         let (tx, rx) = async_channel::bounded((capacity / RECORD_BATCH).max(1));
-        Recordset {
+        Self {
             instances: AtomicUsize::new(nodes),
             rx,
             tx,
@@ -133,8 +205,8 @@ impl Recordset {
         }
     }
 
-    /// Close the query.
-    pub fn close(&self) {
+    /// Closes the query.
+    pub(crate) fn close(&self) {
         self.active.store(false, Ordering::Relaxed);
         // Close the channel so consumers observe the end of the stream:
         // buffered records can still be drained, then receives report
@@ -143,8 +215,7 @@ impl Recordset {
         self.rx.close();
     }
 
-    /// Check whether the query is still active.
-    pub fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
 
@@ -204,18 +275,8 @@ impl Recordset {
         }
     }
 
-    /// If the recordset is inactive, it will return the `PartitionFilter` cursor to use in a future scan/query.
-    /// It will still return nil while the scan/query is still running.
-    ///
-    /// The cursor is shared with the executor rather than handed over when the
-    /// query ends, so a consumer that cancels mid-scan — closing the recordset
-    /// while node streams are still winding down — reads it straight away.
-    /// It reflects the records the consumer has actually taken from the
-    /// stream, not those merely fetched: a resume from it re-fetches anything
-    /// that was buffered but never consumed, so cancelling early never loses
-    /// records — at-least-once, with duplicates possible only for records a
-    /// concurrent consumer delivered ahead of a sibling's unclosed gap.
-    pub fn partition_filter(&self) -> Option<PartitionFilter> {
+    /// The cursor of the query once it is no longer active.
+    pub(crate) fn partition_filter(&self) -> Option<PartitionFilter> {
         if !self.is_active() {
             return Some(self.tracker.partition_filter());
         }
@@ -223,9 +284,7 @@ impl Recordset {
     }
 
     #[cfg(feature = "sync")]
-    /// Returns a result from the queue if it exists. Otherwise, returns None.
-    /// Available via the blocking `aerospike-sync` client.
-    pub fn next_record(&self) -> Option<Result<Record>> {
+    pub(crate) fn next_record(&self) -> Option<Result<Record>> {
         let entry = {
             let mut buf = self.sync_buf.lock();
             if let Some(entry) = buf.pop_front() {
@@ -237,13 +296,6 @@ impl Recordset {
             }
         };
         Some(self.deliver(entry))
-    }
-
-    /// Converts a reference to a [`Recordset`] into a [`RecordStream`] that can be used
-    /// to iterate over records.
-    pub fn into_stream(self: Arc<Self>) -> RecordStream {
-        let rx = Box::pin(self.rx.clone());
-        RecordStream(self, rx, std::collections::VecDeque::new())
     }
 }
 
@@ -258,11 +310,11 @@ impl Iterator for &Recordset {
     fn next(&mut self) -> Option<Result<Record>> {
         loop {
             // Never hold the buffer lock across the blocking receive.
-            if let Some(entry) = self.sync_buf.lock().pop_front() {
-                return Some(self.deliver(entry));
+            if let Some(entry) = self.queue.sync_buf.lock().pop_front() {
+                return Some(self.queue.deliver(entry));
             }
-            let batch = self.rx.recv_blocking().ok()?;
-            self.sync_buf.lock().extend(batch);
+            let batch = self.queue.rx.recv_blocking().ok()?;
+            self.queue.sync_buf.lock().extend(batch);
         }
     }
 }
@@ -281,7 +333,7 @@ impl futures::Stream for RecordStream {
         let this = self.get_mut();
         loop {
             if let Some(entry) = this.2.pop_front() {
-                return std::task::Poll::Ready(Some(this.0.deliver(entry)));
+                return std::task::Poll::Ready(Some(this.0.queue.deliver(entry)));
             }
             match this.1.as_mut().poll_next(cx) {
                 std::task::Poll::Ready(Some(batch)) => this.2.extend(batch),
@@ -349,7 +401,7 @@ mod tests {
 
     /// One record as a batch of one — the shape the cold paths use.
     fn push(rs: &Recordset, record: Record) -> impl std::future::Future<Output = Result<()>> + '_ {
-        rs.push_batch(vec![StreamEntry {
+        rs.queue.push_batch(vec![StreamEntry {
             result: Ok(record),
             bval: None,
             stamp: None,
@@ -402,7 +454,7 @@ mod tests {
                 stamp: shared.stamp_delivery(k.partition_id(), k.digest, None),
             })
             .collect();
-        block_on(rs.push_batch(entries)).unwrap();
+        block_on(rs.queue.push_batch(entries)).unwrap();
 
         // Pushed but unconsumed: no cursor movement.
         for k in &keys {
@@ -456,7 +508,7 @@ mod tests {
                 stamp: shared.stamp_delivery(k.partition_id(), k.digest, None),
             })
             .collect();
-        block_on(rs.push_batch(entries)).unwrap();
+        block_on(rs.queue.push_batch(entries)).unwrap();
 
         // The stream is one handle on the recordset and `rs` stays another,
         // as when an application keeps the recordset beside its stream.
@@ -508,7 +560,7 @@ mod tests {
 
         // A sibling consumer takes the LAST record first: the cursor must
         // not move — records 1 and 2 are still unconsumed somewhere.
-        rs.deliver(e3).unwrap();
+        rs.queue.deliver(e3).unwrap();
         assert_eq!(
             cursor_of(&shared, &key),
             (None, None),
@@ -516,12 +568,12 @@ mod tests {
         );
 
         // The first record closes nothing but its own slot.
-        rs.deliver(e1).unwrap();
+        rs.queue.deliver(e1).unwrap();
         assert_eq!(cursor_of(&shared, &key).1, Some(1));
 
         // Consuming the middle record closes the gap; the parked third
         // commits with it, leaving the cursor at the true prefix end.
-        rs.deliver(e2).unwrap();
+        rs.queue.deliver(e2).unwrap();
         assert_eq!(cursor_of(&shared, &key), (Some(key.digest), Some(3)));
     }
 
@@ -549,7 +601,7 @@ mod tests {
             .lock()
             .begin_delivery_round();
 
-        rs.deliver(stale).unwrap();
+        rs.queue.deliver(stale).unwrap();
         assert_eq!(
             cursor_of(&shared, &key).0,
             None,
@@ -608,7 +660,7 @@ mod tests {
         // that round replaces it; consuming the stale entries moves nothing.
         shared.partitions()[pid].get_or_init(pid).lock().begin_delivery_round();
         for entry in queued {
-            rs.deliver(entry).unwrap();
+            rs.queue.deliver(entry).unwrap();
         }
         assert_eq!(cursor_of(&shared, &key), (None, None));
         assert_eq!(
@@ -633,7 +685,7 @@ mod tests {
             bval: Some(42),
             stamp: shared.stamp_delivery(key.partition_id(), key.digest, None),
         };
-        block_on(rs.push_batch(vec![entry])).unwrap();
+        block_on(rs.queue.push_batch(vec![entry])).unwrap();
         assert_eq!(cursor_of(&shared, &key), (None, None));
 
         let mut stream = rs.into_stream();

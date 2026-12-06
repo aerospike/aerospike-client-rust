@@ -647,3 +647,51 @@ async fn a_late_answer_that_comes_whole_gives_the_connection_back() {
     assert_eq!(error.server_result_code(), Some(ResultCode::KeyNotFoundError), "{error:?}");
     assert_eq!(node.accepted(), accepted, "the command went on a new connection");
 }
+
+// ---------------------------------------------------------------------------
+// A query whose stream is dropped
+// ---------------------------------------------------------------------------
+
+/// A caller takes one record of a query and drops the stream, with far
+/// more records to come than the queue holds. The query ends: it lets go
+/// of the record set, and with it of the tasks that read the nodes and of
+/// their connections. (The task of the query held the record set, and the
+/// record set holds both ends of its queue, so a stream dropped without
+/// `close` left the queue open with nobody reading it: the tasks waited
+/// for room in it for the life of the process.)
+#[aerospike_macro::test]
+async fn a_query_whose_stream_is_dropped_ends() {
+    use aerospike::{PartitionFilter, QueryPolicy, Statement};
+    use futures::StreamExt;
+
+    let node = Fake::start("A1", Act::Code(0)).await;
+    for partition in 0..64 {
+        node.hold(partition, 200);
+    }
+    let client = client(&[&node]).await;
+    let mut policy = QueryPolicy::default();
+    policy.base_policy.max_retries = 0;
+    policy.record_queue_size = 64;
+    let recordset = client
+        .query(&policy, PartitionFilter::all(), Statement::new("test", "s", Bins::All))
+        .await
+        .expect("the query starts");
+    let held = Arc::downgrade(&recordset);
+    let mut stream = recordset.into_stream();
+    stream.next().await.expect("a record").expect("a record");
+    drop(stream);
+
+    let node_of_client = client.nodes()[0].clone();
+    let idle = || {
+        let gauges = node_of_client.pool_gauges();
+        gauges.total == gauges.in_pool
+    };
+    for _ in 0..40 {
+        if held.strong_count() == 0 && idle() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(held.strong_count(), 0, "the query still runs, with nobody to read it");
+    assert!(idle(), "the query still holds a connection: {:?}", node_of_client.pool_gauges());
+}

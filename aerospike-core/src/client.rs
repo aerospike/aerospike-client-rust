@@ -1886,7 +1886,7 @@ impl Client {
             tracker.shared(),
         ));
 
-        let sink = QuerySink::Channel(recordset.clone());
+        let sink = QuerySink::Channel(recordset.queue().clone());
         let close_on_exit = CloseSinkOnExit(sink.clone());
         let cluster = self.cluster.clone();
         // A Top-K statement is ranked on every node and merged in the client
@@ -2064,7 +2064,7 @@ impl Client {
             tracker.shared(),
         ));
 
-        let sink = QuerySink::Channel(recordset.clone());
+        let sink = QuerySink::Channel(recordset.queue().clone());
         let close_on_exit = CloseSinkOnExit(sink.clone());
         let cluster = self.cluster.clone();
         let top_k = Self::top_k_accumulator(&statement);
@@ -2197,7 +2197,7 @@ impl Client {
         // Pump 1: feed the per-record partial results from the server
         // nodes into the Lua input stream. Dropping `input_tx` closes the
         // input stream, which `stream_iterator` reads as end-of-stream.
-        let feed_rs = result_set.clone();
+        let feed_rs = result_set.queue().clone();
         aerospike_rt::spawn(async move {
             let mut records = recordset.into_stream();
             while let Some(item) = records.next().await {
@@ -2219,7 +2219,7 @@ impl Client {
 
         // Pump 2: forward the Lua output values to the ResultSet, then
         // surface any pipeline error and close the set.
-        let out_rs = result_set.clone();
+        let out_rs = result_set.queue().clone();
         aerospike_rt::spawn(async move {
             while let Ok(value) = output_rx.recv().await {
                 if out_rs.push(Ok(value)).await.is_err() {
@@ -4394,7 +4394,7 @@ mod top_k_execution_tests {
         ] {
             accumulator.accept(record, lut);
         }
-        let sink = QuerySink::Channel(rs.clone());
+        let sink = QuerySink::Channel(rs.queue().clone());
         block_on(Client::push_top_k_results(accumulator.take_results(), &sink));
 
         assert_eq!(scores(close_and_drain(&rs)), vec![9, 5]);
@@ -4407,7 +4407,7 @@ mod top_k_execution_tests {
         let mut accumulator = TopKAccumulator::new(stmt.order_by, 10);
         accumulator.accept(record(1, 9), 100); // stale but better ranked
         accumulator.accept(record(1, 1), 200); // later update
-        let sink = QuerySink::Channel(rs.clone());
+        let sink = QuerySink::Channel(rs.queue().clone());
         block_on(Client::push_top_k_results(accumulator.take_results(), &sink));
 
         assert_eq!(scores(close_and_drain(&rs)), vec![1]);
@@ -4416,7 +4416,7 @@ mod top_k_execution_tests {
     #[test]
     fn empty_results_push_nothing() {
         let rs = empty_recordset();
-        let sink = QuerySink::Channel(rs.clone());
+        let sink = QuerySink::Channel(rs.queue().clone());
         block_on(Client::push_top_k_results(Vec::new(), &sink));
         assert!(close_and_drain(&rs).is_empty());
     }

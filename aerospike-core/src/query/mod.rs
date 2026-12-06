@@ -32,7 +32,7 @@ pub use self::plan::{
 };
 pub use self::recordset::RecordStream;
 pub use self::recordset::Recordset;
-pub(crate) use self::recordset::{StreamEntry, RECORD_BATCH};
+pub(crate) use self::recordset::{RecordQueue, StreamEntry, RECORD_BATCH};
 #[cfg(feature = "lua")]
 pub use self::result_set::{ResultSet, ResultStream};
 pub use self::sink::QueryHandle;
