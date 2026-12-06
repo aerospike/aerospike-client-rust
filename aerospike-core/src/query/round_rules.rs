@@ -127,9 +127,9 @@ impl Round {
 /// it passes, in order, and a record taken ahead of a gap waits in `parked`
 /// until the gap closes. A number at or below `consumed` is ignored.
 pub fn consume<T>(
-    consumed: &mut u32,
-    parked: &mut Vec<(u32, T)>,
-    seq: u32,
+    consumed: &mut u64,
+    parked: &mut Vec<(u64, T)>,
+    seq: u64,
     item: T,
     mut commit: impl FnMut(T),
 ) {
@@ -201,7 +201,7 @@ mod tests {
     /// it passes each record once, in order.
     #[test]
     fn the_cursor_follows_the_records_taken_without_a_gap() {
-        fn orders(left: &mut Vec<u32>, order: &mut Vec<u32>, all: &mut Vec<Vec<u32>>) {
+        fn orders(left: &mut Vec<u64>, order: &mut Vec<u64>, all: &mut Vec<Vec<u64>>) {
             if left.is_empty() {
                 all.push(order.clone());
             }
@@ -222,7 +222,7 @@ mod tests {
             for seq in order {
                 consume(&mut consumed, &mut parked, seq, seq, |s| passed.push(s));
                 taken[seq as usize] = true;
-                let prefix = (1..=6).take_while(|s| taken[*s as usize]).count() as u32;
+                let prefix = (1..=6).take_while(|s| taken[*s as usize]).count() as u64;
                 assert_eq!(consumed, prefix);
                 assert_eq!(passed, (1..=prefix).collect::<Vec<_>>());
             }

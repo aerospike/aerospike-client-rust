@@ -43,7 +43,7 @@ pub struct StreamEntry {
     pub(crate) bval: Option<u64>,
     /// `(epoch, seq)` from [`TrackerShared::stamp_delivery`]; `None` on the
     /// cold paths (errors, timeouts), which never move the cursor.
-    pub(crate) stamp: Option<(u32, u32)>,
+    pub(crate) stamp: Option<(u32, u64)>,
 }
 
 /// A stream over incoming records for a [`Recordset`] that can be iterated over either synchronously or asynchronously.

@@ -141,7 +141,7 @@ impl TrackerShared {
         partition_id: usize,
         digest: [u8; 20],
         bval: Option<u64>,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<(u32, u64)> {
         let offset = partition_id.checked_sub(self.partition_begin)?;
         let ps = self.partitions.get(offset)?.get_or_init(partition_id);
         let mut ps = ps.lock();
@@ -174,7 +174,7 @@ impl TrackerShared {
         partition_id: usize,
         digest: [u8; 20],
         bval: Option<u64>,
-        stamp: Option<(u32, u32)>,
+        stamp: Option<(u32, u64)>,
     ) {
         let Some((epoch, seq)) = stamp else {
             return;
@@ -864,6 +864,29 @@ impl PartitionTracker {
 mod tests {
     use super::*;
     use crate::QueryPolicy;
+
+    /// The records of a partition are numbered through a run. Past the
+    /// 4,294,967,295th the numbers go on, and the cursor with them.
+    #[test]
+    fn the_records_of_a_partition_are_numbered_past_32_bits() {
+        let tracker = PartitionTracker::new(&QueryPolicy::default(), PartitionFilter::all(), &[])
+            .expect("tracker");
+        let shared = tracker.shared();
+        let digest = |n: u8| [n; 20];
+
+        shared.stamp_delivery(7, digest(0), None).expect("in range");
+        {
+            let mut ps = shared.partitions[7].get().expect("stamped").lock();
+            ps.delivered = 0xFFFF_FFFF;
+            ps.consumed = 0xFFFF_FFFF;
+        }
+        let first = shared.stamp_delivery(7, digest(1), None);
+        let second = shared.stamp_delivery(7, digest(2), None);
+        assert_ne!(first, second);
+        shared.commit_cursor(7, digest(1), None, first);
+        shared.commit_cursor(7, digest(2), None, second);
+        assert_eq!(shared.partitions[7].get().expect("stamped").lock().digest, Some(digest(2)));
+    }
 
     /// A random replica is refused before any partition is assigned, as the
     /// Java and C trackers do; every other replica builds a tracker.

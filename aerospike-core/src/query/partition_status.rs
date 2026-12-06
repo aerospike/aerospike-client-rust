@@ -82,14 +82,14 @@ pub struct PartitionStatus {
     pub(crate) epoch: u32,
     /// Records of this partition handed to the record channel this round,
     /// in digest order — the stamp source.
-    pub(crate) delivered: u32,
+    pub(crate) delivered: u64,
     /// Longest contiguous prefix of `delivered` the consumers have taken
     /// out. Only this prefix's tail digest is a safe resume point.
-    pub(crate) consumed: u32,
+    pub(crate) consumed: u64,
     /// Consumed-out-of-order stamps waiting for the gap below them to close:
     /// `(seq, digest, bval)`, sorted by `seq`. Empty whenever a single
     /// consumer drains the stream in order.
-    pub(crate) pending: Vec<(u32, Position)>,
+    pub(crate) pending: Vec<(u64, Position)>,
     /// The last record of this partition stamped for the record channel,
     /// with its bval: where a later round of the *same* run resumes.
     /// Everything up to it is queued or consumed, so resuming after it
