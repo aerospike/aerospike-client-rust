@@ -71,6 +71,8 @@ mod txn_steps;
 #[cfg(feature = "rt-tokio")]
 mod query_steps;
 #[cfg(feature = "rt-tokio")]
+mod top_k_steps;
+#[cfg(feature = "rt-tokio")]
 mod batch_steps;
 #[cfg(feature = "rt-tokio")]
 mod drop_steps;

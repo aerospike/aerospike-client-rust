@@ -589,6 +589,23 @@ disagrees with itself evicts the wrong row and raises no error.
 | With two keys the second decides only between ranks the first holds equal, and two records never rank the same: the digest decides last | `two_records_never_rank_the_same` |
 | Every sequence of up to four rows over three records, three scores and two last-update times, both directions, limits 1 to 3 (about 640 000 runs): the answer has as many rows as the limit allows, no record twice, the rows in order, each one a row that arrived; the heap names the worst row held after every arrival. With no record sent twice the answer is the best rows. With a limit that holds every record it is the latest copy of each, the better ranked of two copies of one time | test `every_short_run_of_rows_ends_in_a_well_formed_answer` |
 
+What the client does with the nodes of a Top-K is tested on fake nodes that answer ranked
+rows (`tests/src/top_k_steps.rs`), with no server:
+
+| Property | Test |
+| --- | --- |
+| Each node is asked once, with the order keys and the limit of the statement; the caller gets the best rows of all the nodes, best first, the smaller digest first of two of one score | `a_top_k_is_the_best_rows_of_all_the_nodes_best_first` |
+| No more rows than the limit, and every row when the limit holds them all | `a_top_k_gives_no_more_rows_than_its_limit_and_no_fewer_than_there_are` |
+| A record two nodes send comes once: the copy of the later update, the better ranked of two of one time, whichever node sent which | `a_record_two_nodes_send_comes_once_as_its_later_copy` |
+| An answer cut after none, one or two rows: one error, no row, and no node asked again | `a_top_k_whose_answer_is_cut_gives_no_row_and_is_not_asked_again` |
+| A result code at the end of a node's answer (the timeout of a server and the codes a command tries again among them): one error, no row, no other round | `a_top_k_ends_with_any_code_of_a_node` |
+| A partition a node does not serve is asked of the next node, and only that partition, with the same order and limit; the rows of the first round are kept | `a_partition_a_node_does_not_serve_is_ranked_from_the_next` |
+| A partition no node serves ends the rounds: the error, and no row of the partitions that were ranked | `a_top_k_out_of_rounds_gives_no_row` |
+
+Four mutants of the client each fail one of them: a stopped Top-K that still gives its rows,
+a lost answer that is not marked as one, the update time of a row not read, another limit
+sent.
+
 The harnesses carry a loop bound (`kani::unwind`): the comparison of two byte strings is a
 loop the solver cannot see the end of, although no harness but the one of bytes reaches it.
 Five mutants of the comparison each fail a harness (the zeros told apart, NaN equal to every

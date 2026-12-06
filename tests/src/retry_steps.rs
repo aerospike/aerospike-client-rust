@@ -87,6 +87,9 @@ pub(super) enum Row {
     /// A record of this partition. The number tells the records of a
     /// partition apart and gives their order.
     Record(u16, u8),
+    /// A record of a Top-K answer: of this partition and number, with this
+    /// integer in its bin `score` and this last-update time.
+    Ranked(u16, u8, i64, u64),
     /// The partition is done, with this result code: 0, or 11 when the node
     /// cannot serve it.
     Done(u16, u8),
@@ -186,6 +189,40 @@ fn record_row(partition: u16, n: u8) -> Vec<u8> {
     row.extend_from_slice(b"test");
     row.extend_from_slice(&[0, 0, 0, 2, 1, b's']);
     row
+}
+
+/// A record row of a Top-K answer: the key, the last-update time as a fourth
+/// field, and the bin `score`.
+fn ranked_row(partition: u16, n: u8, score: i64, last_update_time: u64) -> Vec<u8> {
+    let mut row = record_row(partition, n);
+    (row[19], row[21]) = (4, 1);
+    row.extend_from_slice(&[0, 0, 0, 9, 14]);
+    row.extend_from_slice(&last_update_time.to_be_bytes());
+    // The size of what follows it, the operation, the type (an integer), a
+    // version, the length of the name.
+    row.extend_from_slice(&[0, 0, 0, 17, 1, 1, 0, 5]);
+    row.extend_from_slice(b"score");
+    row.extend_from_slice(&score.to_be_bytes());
+    row
+}
+
+/// The order keys (field 46, as sent) and the limit (field 47) a query
+/// carries.
+fn top_k_of(payload: &[u8]) -> (Option<Vec<u8>>, Option<u32>) {
+    let (mut order, mut limit) = (None, None);
+    let fields = u16::from_be_bytes([payload[18], payload[19]]);
+    let mut at = 22;
+    for _ in 0..fields {
+        let len = u32::from_be_bytes(payload[at..at + 4].try_into().unwrap()) as usize;
+        let (kind, data) = (payload[at + 4], &payload[at + 5..at + 4 + len]);
+        match kind {
+            46 => order = Some(data.to_vec()),
+            47 => limit = Some(u32::from_be_bytes(data.try_into().unwrap())),
+            _ => {}
+        }
+        at += 4 + len;
+    }
+    (order, limit)
 }
 
 /// A partition-done row: the partition travels as the generation.
@@ -293,6 +330,8 @@ struct Script {
     held: HashMap<u16, u8>,
     /// What the queries and scans asked for, in order.
     queries: Vec<Asked>,
+    /// The order keys and the limit each of them carried.
+    top_ks: Vec<(Option<Vec<u8>>, Option<u32>)>,
     /// The answers to the next batches, in order. One with no answer
     /// scripted is answered as a command is.
     batches: VecDeque<Vec<Reply>>,
@@ -494,6 +533,7 @@ impl Fake {
                                     let mut script = script.lock().unwrap();
                                     let asked = asked_of(&payload);
                                     script.queries.push(asked.clone());
+                                    script.top_ks.push(top_k_of(&payload));
                                     match script.streams.pop_front() {
                                         Some(Stream::Rows(rows)) => rows,
                                         Some(Stream::Held { cut, unavailable }) => {
@@ -507,6 +547,9 @@ impl Fake {
                                 for row in rows {
                                     match row {
                                         Row::Record(partition, n) => body.extend_from_slice(&record_row(partition, n)),
+                                        Row::Ranked(partition, n, score, lut) => {
+                                            body.extend_from_slice(&ranked_row(partition, n, score, lut));
+                                        }
                                         Row::Done(partition, code) => body.extend_from_slice(&done_row(partition, code)),
                                         Row::End(code) => body.extend_from_slice(&header(code, 1, 0)),
                                         Row::Cut => {
@@ -669,6 +712,12 @@ impl Fake {
         self.script.lock().unwrap().queries.clone()
     }
 
+    /// The order keys, as sent, and the limit of each query and scan
+    /// received, in order.
+    pub(super) fn top_ks(&self) -> Vec<(Option<Vec<u8>>, Option<u32>)> {
+        self.script.lock().unwrap().top_ks.clone()
+    }
+
     pub(super) fn then(&self, act: Act) -> &Self {
         self.script.lock().unwrap().then = Some(act);
         self
@@ -703,6 +752,7 @@ impl Fake {
         let mut script = self.script.lock().unwrap();
         script.streams.clear();
         script.queries.clear();
+        script.top_ks.clear();
     }
 
     /// The answer to the next batch that has none yet.
