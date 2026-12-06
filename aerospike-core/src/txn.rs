@@ -232,6 +232,10 @@ pub struct Txn {
     write_in_doubt: AtomicBool,
     /// A command that makes the monitor record was sent and not answered.
     monitor_in_doubt: AtomicBool,
+    /// The roll of a commit or of an abort was answered for every write, and
+    /// the monitor is closed or needs no close. Until then the same call,
+    /// made again, goes on with the roll.
+    end_finished: AtomicBool,
     in_doubt: AtomicBool,
 }
 
@@ -280,6 +284,7 @@ impl Txn {
             deadline: AtomicI32::new(0),
             write_in_doubt: AtomicBool::new(false),
             monitor_in_doubt: AtomicBool::new(false),
+            end_finished: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
         }
     }
@@ -299,6 +304,7 @@ impl Txn {
             deadline: AtomicI32::new(0),
             write_in_doubt: AtomicBool::new(false),
             monitor_in_doubt: AtomicBool::new(false),
+            end_finished: AtomicBool::new(false),
             in_doubt: AtomicBool::new(false),
         }
     }
@@ -497,6 +503,16 @@ impl Txn {
     pub(crate) fn close_monitor(&self) -> bool {
         (self.monitor_exists() || self.monitor_in_doubt.load(Ordering::Relaxed))
             && !self.write_in_doubt.load(Ordering::Relaxed)
+    }
+
+    /// Whether the commit or the abort that ended the transaction did all
+    /// of its work: every write rolled, the monitor closed.
+    pub(crate) fn end_finished(&self) -> bool {
+        self.end_finished.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_end_finished(&self) {
+        self.end_finished.store(true, Ordering::Relaxed);
     }
 
     /// A command that adds keys to the monitor record was sent and not

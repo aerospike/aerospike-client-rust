@@ -105,6 +105,7 @@ impl TxnRoll {
                 }
             }
 
+            self.txn.set_end_finished();
             return Err(self.make_commit_error(
                 CommitErrorType::VerifyFail,
                 self.txn.in_doubt(),
@@ -169,7 +170,27 @@ impl TxnRoll {
 
         self.txn.set_state(TxnState::Committed);
         self.txn.set_in_doubt(false);
+        self.roll_forward_and_close(roll_policy, &wp, already_committed).await
+    }
 
+    /// Goes on with a commit that passed its mark and did not finish: its
+    /// roll failed, or its future was dropped. The transaction is committed;
+    /// the writes the roll did not reach stay locked on the server until it
+    /// is done or the transaction expires.
+    pub async fn finish_commit(&mut self, roll_policy: &TxnRollPolicy) -> Result<CommitStatus> {
+        let roll_policy = &roll_policy.batch_policy;
+        let wp = write_policy_from_base(roll_policy);
+        self.roll_forward_and_close(roll_policy, &wp, true).await
+    }
+
+    /// The steps of a commit after its mark: roll every write forward, then
+    /// close the monitor.
+    async fn roll_forward_and_close(
+        &mut self,
+        roll_policy: &BatchPolicy,
+        wp: &WritePolicy,
+        already_committed: bool,
+    ) -> Result<CommitStatus> {
         // Roll-forward failure used to return Ok(RollForwardAbandoned) and
         // drop the error. Convenience wrappers then treated that Ok as a
         // successful commit while the writes were still provisional. Raise
@@ -178,7 +199,8 @@ impl TxnRoll {
         //
         // The state stays Committed here — the commit point (the roll-forward
         // mark) is behind us and the server will finish the roll — so `abort`
-        // is already refused as "already committed".
+        // is already refused as "already committed". Another `commit` goes
+        // on with the roll.
         if let Err(err) = self.roll(roll_policy, INFO4_MRT_ROLL_FORWARD).await {
             // The roll is in doubt when a row of it is: when a roll was sent
             // and not answered. The error made for the whole roll does not
@@ -196,11 +218,12 @@ impl TxnRoll {
 
         if self.txn.close_monitor() {
             if let Some(txn_key) = get_txn_monitor_key(&self.txn) {
-                if let Err(_err) = self.close(&wp, &txn_key).await {
+                if let Err(_err) = self.close(wp, &txn_key).await {
                     return Ok(CommitStatus::CloseAbandoned);
                 }
             }
         }
+        self.txn.set_end_finished();
 
         if already_committed {
             return Ok(CommitStatus::AlreadyCommitted);
@@ -208,7 +231,8 @@ impl TxnRoll {
         Ok(CommitStatus::Ok)
     }
 
-    /// Abort the transaction: roll back all writes, close monitor.
+    /// Abort the transaction: roll back all writes, close monitor. Also what
+    /// goes on with an abort that did not finish.
     pub async fn abort(&mut self, roll_policy: &TxnRollPolicy) -> Result<AbortStatus> {
         let roll_policy = &roll_policy.batch_policy;
         self.txn.set_state(TxnState::Aborted);
@@ -225,6 +249,7 @@ impl TxnRoll {
                 }
             }
         }
+        self.txn.set_end_finished();
 
         Ok(AbortStatus::Ok)
     }

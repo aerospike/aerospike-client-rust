@@ -4042,8 +4042,14 @@ impl Client {
     /// Dropping the future of `commit` while its mark may have reached the
     /// server leaves the transaction in that same state, to be committed
     /// again. Dropped later, while the writes are rolled forward, the
-    /// transaction is committed and the server finishes the roll when the
-    /// transaction expires.
+    /// transaction is committed and its roll is not finished.
+    ///
+    /// A commit whose roll was dropped, or failed with
+    /// `CommitErrorType::RollForwardAbandoned`, is finished by calling
+    /// `commit` again: the call rolls the writes forward, closes the monitor
+    /// and returns `AlreadyCommitted`. Until then the writes the roll did
+    /// not reach stay locked; left alone, the server finishes the roll when
+    /// the transaction expires.
     ///
     /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn commit(&self, txn: &Arc<Txn>) -> Result<CommitStatus> {
@@ -4079,6 +4085,9 @@ impl Client {
             // That is also the only recovery path after an in-doubt commit
             // failure: the verify already passed, so the commit is retried.
             CommitPlan::Mark => tr.commit(roll_policy).await,
+            // The mark is behind: a commit whose roll failed or was dropped
+            // goes on with it.
+            CommitPlan::AlreadyCommitted if !txn.end_finished() => tr.finish_commit(roll_policy).await,
             CommitPlan::AlreadyCommitted => Ok(CommitStatus::AlreadyCommitted),
             CommitPlan::RefuseAborted => Err(Error::server_error_with_message(
                 ResultCode::MrtAborted,
@@ -4099,6 +4108,12 @@ impl Client {
     /// server may still be rolling the transaction forward, and a rollback
     /// could discard writes it is committing. Retry [`commit`](Self::commit)
     /// instead.
+    ///
+    /// An abort whose future was dropped, or that returned
+    /// `AbortStatus::RollBackAbandoned` or `CloseAbandoned`, is finished by
+    /// calling `abort` again: the call rolls the writes back, closes the
+    /// monitor and returns `AlreadyAborted`. Left alone, the server rolls
+    /// the writes back when the transaction expires.
     ///
     /// # Arguments
     /// * `txn` - The transaction to abort (wrapped in `Arc`).
@@ -4134,6 +4149,13 @@ impl Client {
                 ResultCode::MrtCommitted,
                 "Transaction already committed",
             )),
+            // An abort whose roll failed or was dropped goes on with it.
+            AbortPlan::AlreadyAborted if !txn.end_finished() => {
+                Ok(match tr.abort(roll_policy).await? {
+                    AbortStatus::Ok => AbortStatus::AlreadyAborted,
+                    left => left,
+                })
+            }
             AbortPlan::AlreadyAborted => Ok(AbortStatus::AlreadyAborted),
         }
     }

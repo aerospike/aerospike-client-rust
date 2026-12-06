@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, AdminPolicy, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
-    Bins, Client, ClientResultCode, Concurrency, Key, ReadPolicy, ResultCode, Txn,
+    as_bin, as_key, AbortStatus, AdminPolicy, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
+    Bins, Client, ClientResultCode, CommitStatus, Concurrency, Key, ReadPolicy, ResultCode, Txn,
     TxnRollPolicy, TxnState, TxnVerifyPolicy, WritePolicy,
 };
 
@@ -92,6 +92,72 @@ async fn a_write_dropped_before_its_answer_is_settled_with_its_transaction() {
             client.abort_with_policy(&roll, &txn).await.expect("the steps are answered");
             assert_eq!(node.kinds(), ["roll-back"]);
         }
+    }
+}
+
+/// A commit or an abort that is dropped in the middle of its roll, or whose
+/// roll fails, has not finished: the records it did not reach stay locked
+/// until the transaction expires on the server. The same call made again
+/// finishes the roll and closes the monitor; made once more, it has nothing
+/// left to do.
+#[aerospike_macro::test]
+async fn an_end_that_did_not_finish_its_roll_is_finished_by_the_next() {
+    for (committed, dropped) in [(true, true), (true, false), (false, true), (false, false)] {
+        let case = format!("committed {committed}, dropped {dropped}");
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = client(&[&node]).await;
+        let (txn, write) = begin();
+        node.next(&[Act::Deadline, Act::Code(0)]);
+        client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect("the write is answered");
+        node.forget();
+
+        let (verify, roll) = once();
+        let roll_step = if dropped { Act::Stall } else { Act::Close };
+        if committed {
+            node.next(&[Act::Code(0), roll_step]);
+            if dropped {
+                dropped_after(300, client.commit_with_policies(&verify, &roll, &txn)).await;
+            } else {
+                client.commit_with_policies(&verify, &roll, &txn).await.expect_err("the roll failed");
+            }
+            assert_eq!(node.kinds(), ["mark", "roll-forward"], "{case}");
+            assert_eq!(txn.state(), TxnState::Committed, "{case}");
+        } else {
+            node.next(&[roll_step]);
+            if dropped {
+                dropped_after(300, client.abort_with_policy(&roll, &txn)).await;
+            } else {
+                let status = client.abort_with_policy(&roll, &txn).await.expect("an abort reports by its status");
+                assert_eq!(status, AbortStatus::RollBackAbandoned, "{case}");
+            }
+            assert_eq!(node.kinds(), ["roll-back"], "{case}");
+            assert_eq!(txn.state(), TxnState::Aborted, "{case}");
+        }
+
+        // A roll that failed with its request sent left a write in doubt,
+        // and the monitor of such a transaction is never closed by the
+        // client. A dropped roll told the transaction nothing.
+        let closes: &[&str] = if dropped { &["close"] } else { &[] };
+        node.forget();
+        if committed {
+            let status = client.commit_with_policies(&verify, &roll, &txn).await.expect("the roll is answered");
+            assert_eq!(status, CommitStatus::AlreadyCommitted, "{case}");
+            assert_eq!(node.kinds(), [&["roll-forward"], closes].concat(), "{case}");
+        } else {
+            let status = client.abort_with_policy(&roll, &txn).await.expect("the roll is answered");
+            assert_eq!(status, AbortStatus::AlreadyAborted, "{case}");
+            assert_eq!(node.kinds(), [&["roll-back"], closes].concat(), "{case}");
+        }
+
+        node.forget();
+        if committed {
+            let status = client.commit_with_policies(&verify, &roll, &txn).await.expect("nothing to do");
+            assert_eq!(status, CommitStatus::AlreadyCommitted, "{case}");
+        } else {
+            let status = client.abort_with_policy(&roll, &txn).await.expect("nothing to do");
+            assert_eq!(status, AbortStatus::AlreadyAborted, "{case}");
+        }
+        assert!(node.kinds().is_empty(), "{case}: {:?}", node.kinds());
     }
 }
 

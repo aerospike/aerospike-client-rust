@@ -538,6 +538,12 @@
   * [CLIENT-6207] The documentation of `LatencyUnit::Milliseconds` now says that a time is
     recorded in whole milliseconds, rounded down: the sum and the average of commands that take less
     than 1 ms read 0. No behaviour changes.
+  * [CLIENT-6208] A `commit` or an `abort` whose future was dropped in the middle of its roll, or
+    whose roll failed, could not be finished: the same call made again returned `AlreadyCommitted`
+    or `AlreadyAborted` and sent nothing, and the writes the roll had not reached stayed locked
+    until the transaction expired on the server. The call made again now finishes the roll and
+    closes the monitor, then returns the same status. A call on a transaction that was finished
+    still sends nothing.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

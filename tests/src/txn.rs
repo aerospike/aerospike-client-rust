@@ -74,6 +74,76 @@ async fn txn_abort_empty() {
 // Write and commit
 // =============================================================================
 
+/// A commit or an abort whose future is dropped somewhere in its roll is
+/// finished by the same call made again, and the server takes a roll of
+/// records that the dropped call had rolled already. The calls are dropped
+/// after a time that grows from one transaction to the next, so that some
+/// are cut before the roll, some in it and some after it.
+#[aerospike_macro::test]
+async fn txn_end_dropped_in_its_roll_is_finished_by_the_next() {
+    let client = common::client().await;
+    skip_if_no_mrt!(&client);
+    if !namespace_sc!(&client) {
+        eprintln!("Skipping: the namespace is not strong-consistency");
+        return;
+    }
+
+    let ns = common::namespace();
+    let set = &common::rand_str(10);
+    // How many calls were cut at all, and how many of them past the point
+    // where the transaction was committed or aborted.
+    let (mut cut_calls, mut cut_in_the_end) = (0, 0);
+    for round in 0..120i64 {
+        let committed = round % 2 == 0;
+        let keys: Vec<_> = (0..5i64).map(|k| as_key!(ns, set, round * 10 + k)).collect();
+        for key in &keys {
+            client.put(&WritePolicy::default(), key, &[as_bin!("bin", 1)]).await.unwrap();
+        }
+        let txn = Arc::new(Txn::new());
+        let mut wp = WritePolicy::default();
+        wp.base_policy.txn = Some(txn.clone());
+        for key in &keys {
+            client.put(&wp, key, &[as_bin!("bin", 2)]).await.unwrap();
+        }
+
+        let cut = std::time::Duration::from_micros(10 * (round as u64 / 2 + 1));
+        let expected = if committed {
+            let was_cut = tokio::time::timeout(cut, client.commit(&txn)).await.is_err();
+            cut_calls += u32::from(was_cut);
+            cut_in_the_end += u32::from(was_cut && txn.state() == TxnState::Committed);
+            // Cut before the mark was answered, the commit is made again;
+            // cut after it, the commit is finished.
+            let status = client.commit(&txn).await.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert!(
+                matches!(status, CommitStatus::Ok | CommitStatus::AlreadyCommitted),
+                "round {round}: {status:?}"
+            );
+            2
+        } else {
+            let was_cut = tokio::time::timeout(cut, client.abort(&txn)).await.is_err();
+            cut_calls += u32::from(was_cut);
+            cut_in_the_end += u32::from(was_cut);
+            let status = client.abort(&txn).await.unwrap_or_else(|e| panic!("round {round}: {e}"));
+            assert!(
+                matches!(status, AbortStatus::Ok | AbortStatus::AlreadyAborted),
+                "round {round}: {status:?}"
+            );
+            1
+        };
+
+        // Every record has the value of the end, and none is left locked.
+        for key in &keys {
+            let record = client.get(&ReadPolicy::default(), key, Bins::All).await.unwrap();
+            assert_eq!(record.bins.get("bin"), Some(&Value::from(expected)), "round {round}");
+            client
+                .put(&WritePolicy::default(), key, &[as_bin!("bin", 3)])
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: the record is still locked: {e}"));
+        }
+    }
+    eprintln!("{cut_calls} of 120 calls were cut, {cut_in_the_end} of them in their roll or their close");
+}
+
 #[aerospike_macro::test]
 async fn txn_write_and_commit() {
     let client = common::client().await;
