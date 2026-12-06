@@ -620,6 +620,26 @@ than the number of records, the answer can then depend on the order the nodes an
 Java client keeps the same two tables and has the same answer; it is listed under what is
 not proved.
 
+### Vectors of `float16` (`aerospike-core/src/vector.rs`)
+
+A vector of `float16` elements can be built from `f32` elements and read back as `f32`
+(`Vector::float16_from_f32`, `float16_as_f32`). Rust has no `f16` to lean on, so the two
+conversions are bit arithmetic written in the client, with a branch each for the zeros, the
+subnormals, the normals, the infinities and the NaNs. The proofs take every input: all 65 536
+`float16` and all `f32`.
+
+| Property | Harness |
+| --- | --- |
+| A `float16` reads as the `f32` of its value, bit for bit, the value built from its definition (a significand times a power of two); an infinity reads as the infinity of its sign and a NaN as a NaN | `a_float16_reads_as_its_value` |
+| An `f32` becomes the nearest `float16`, of two that are as near the one with an even last bit, with its sign, a zero included. 65520 or more becomes the infinity and nothing smaller does; no number becomes a NaN | `an_f32_becomes_the_nearest_float16` |
+| A `float16` read and written again is the same bits; a NaN stays a NaN of its sign | `a_float16_read_and_written_again_is_the_same` |
+
+Nearest is stated without a subtraction: the magnitude lies between the two points half way
+to the neighbours of the result, and on one of them only when the result is even. Both points
+are exact in `f32`. Six mutants each fail a harness: a tie rounded up among the normals, a
+tie rounded down among the subnormals, the smallest values cut to zero one step early, the
+infinity one exponent late, and a subnormal and a normal read one bit off.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
