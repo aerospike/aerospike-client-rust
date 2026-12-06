@@ -18,6 +18,12 @@
 //! rule can be read in one place and checked for every input. See
 //! `proofs/client/README.md` at the workspace root.
 
+/// Whether a row has its outcome: a record or an error. A row that has one
+/// is not sent again, and its outcome is not replaced.
+pub const fn settled(has_record: bool, has_error: bool) -> bool {
+    has_record || has_error
+}
+
 /// Whether a batch sent nothing because no key has a node: `groups` is the
 /// number of nodes that have a key of the batch. The batch fails then.
 pub const fn nothing_sent(groups: usize) -> bool {
@@ -49,6 +55,12 @@ pub const fn message(last: bool, ok: bool) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_is_settled_by_a_record_or_an_error() {
+        assert!(!settled(false, false));
+        assert!(settled(true, false) && settled(false, true) && settled(true, true));
+    }
 
     #[test]
     fn a_batch_with_no_group_sent_nothing() {

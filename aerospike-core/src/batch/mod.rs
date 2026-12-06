@@ -813,6 +813,11 @@ impl BatchOperation {
         self.record_mut().set_error(error);
     }
 
+    /// Whether the row has its outcome, see [`BatchRecord::has_outcome`].
+    pub(crate) const fn has_outcome(&self) -> bool {
+        self.batch_record().has_outcome()
+    }
+
     /// Stamp this row with a command-level failure if the server never
     /// answered it, see [`BatchRecord::stamp_unanswered`].
     pub(crate) fn stamp_unanswered(&mut self, cause: &Error, txn: Option<&Arc<crate::txn::Txn>>) {

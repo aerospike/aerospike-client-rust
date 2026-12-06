@@ -423,6 +423,10 @@
     a record and without an error. The call now fails with the node's result code, and so do the
     rows the node had not answered, as in the Java and Go clients. A batch refused with a code a
     command is retried after (`DEVICE_OVERLOAD`, the server's timeout) is tried again.
+  * [CLIENT-6178] A row that a node left out of an answer that ended well had no record and no
+    error, like nothing a caller could tell from a success by its `error()`. It now has an error
+    with `ClientResultCode::NoResponse`. After `Client::batch` returns, every row has a record or
+    an error.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

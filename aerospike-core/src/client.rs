@@ -848,6 +848,11 @@ impl Client {
     /// `BATCH_QUEUES_FULL`, a request it cannot read) fails the call with
     /// its result code, and so do the rows it had not answered.
     ///
+    /// After the call every row has a record or an error, whether the call
+    /// failed or not. A row that a node left out of an answer that ended
+    /// well has an error with
+    /// [`ClientResultCode::NoResponse`](crate::ClientResultCode::NoResponse).
+    ///
     /// # Performance
     ///
     /// If key routing assigns only a single key to a specific cluster node, the client automatically

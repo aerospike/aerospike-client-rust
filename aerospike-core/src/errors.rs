@@ -477,6 +477,18 @@ impl Error {
         )
     }
 
+    /// A node ended its answer to a batch with no row for this key.
+    #[must_use]
+    pub(crate) fn no_response(node: Option<&String>) -> Error {
+        let mut e = Error::new(
+            ErrorKind::Client,
+            ClientResultCode::NoResponse.into(),
+            Some("The node gave no answer for this row of the batch".to_string()),
+        );
+        e.0.node = node.cloned();
+        e
+    }
+
     /// Untyped client-side error.
     #[must_use]
     pub fn client_error(msg: impl Into<String>) -> Error {

@@ -422,6 +422,25 @@ impl BatchOperateCommand {
                     self.node.metrics().incr_transaction_retry();
                 }
             } else {
+                // Every answer ended well. A row the answers left out is
+                // not a success: it says that the node gave no answer for
+                // it. It writes in doubt when an earlier request carried it
+                // too, like a row answered with a result code.
+                let node = (budget.tries() == 1 || same_node_retry).then_some(&node_addr);
+                let commands_sent = self.commands_sent;
+                for (op, _) in &mut self.batch_ops {
+                    if op.has_outcome() {
+                        continue;
+                    }
+                    let mut row_error = Error::no_response(node);
+                    if error_rules::row_in_doubt(op.has_write(), commands_sent) {
+                        row_error.force_in_doubt();
+                        if let Some(txn) = &self.policy.base_policy.txn {
+                            txn.on_write_in_doubt(op.key());
+                        }
+                    }
+                    op.set_error(row_error);
+                }
                 // command has completed successfully. Record per-command-type
                 // latency and the final per-record result codes, then exit.
                 if sampled.unwrap_or(false) {

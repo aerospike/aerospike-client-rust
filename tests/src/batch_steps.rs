@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use aerospike::{
     as_bin, as_key, operations, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
-    Bins, Key, ResultCode,
+    Bins, ClientResultCode, Key, ResultCode,
 };
 
 use super::retry_steps::{batch_budget, client, Act, Fake, Reply};
@@ -194,6 +194,43 @@ async fn a_batch_that_an_overloaded_node_refused_is_tried_again() {
     for op in &ops {
         assert!(op.error().is_some_and(|e| e.matches(&[ResultCode::DeviceOverload])), "{:?}", op.error());
     }
+}
+
+/// An answer that ends well and has no row for a row of the batch: that row
+/// is not a success. It says that the node gave no answer for it.
+#[aerospike_macro::test]
+async fn a_row_that_a_node_left_out_of_its_answer_says_so() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    let mut ops = writes(&keys(3));
+    node.batch(&[Reply::Found(1), Reply::End(0)]);
+    client.batch(&batch_budget(0, 0, 0, 0), &mut ops).await.expect("the answer ended well");
+    assert!(ops[1].record().is_some() && ops[1].error().is_none());
+    for row in [0, 2] {
+        let err = ops[row].error().unwrap_or_else(|| panic!("row {row} has no answer and no error"));
+        assert_eq!(err.client_result_code(), Some(ClientResultCode::NoResponse), "{err:?}");
+        assert_eq!(ops[row].result_code(), None);
+        assert!(err.node().is_some_and(|node| node.starts_with("A1")), "{err:?}");
+        assert!(!ops[row].in_doubt(), "the answer was whole: the node did not run row {row}");
+    }
+
+    // A request before this one carried the rows too, and had no answer:
+    // that one may have applied them.
+    let mut ops = writes(&keys(3));
+    node.batch(&[Reply::Cut]).batch(&[Reply::Found(1), Reply::End(0)]);
+    client.batch(&batch_budget(1, 0, 0, 0), &mut ops).await.expect("the answer ended well");
+    assert!(ops[1].record().is_some() && !ops[1].in_doubt());
+    for row in [0, 2] {
+        let err = ops[row].error().unwrap_or_else(|| panic!("row {row} has no answer and no error"));
+        assert_eq!(err.client_result_code(), Some(ClientResultCode::NoResponse), "{err:?}");
+        assert!(ops[row].in_doubt(), "row {row} was sent twice");
+    }
+
+    let mut ops = reads(&keys(3));
+    node.batch(&[Reply::Found(1), Reply::End(0)]);
+    let (result, given) = foreach(&client, &batch_budget(0, 0, 0, 0), &mut ops).await;
+    result.expect("the answer ended well");
+    assert_eq!(given, [(0, true), (1, false), (2, true)]);
 }
 
 // ---------------------------------------------------------------------------
