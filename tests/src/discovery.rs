@@ -1669,9 +1669,11 @@ async fn a_command_to_a_node_refusing_connections_fails_without_waiting_out_its_
 
     // B answers again: once a refresh succeeds, a command waits for a
     // connection and reaches it. The fake node never answers a write.
-    assert!(b.also_listen("127.0.0.1").await);
     let node = client.get_node("BB9B").unwrap();
-    wait_for("B to be refreshed", || node.failures() == 0).await;
+    let refreshes = node.refresh_count();
+    assert!(b.also_listen("127.0.0.1").await);
+    // A refresh of after B listens again: one of before the cut says nothing.
+    wait_for("B to be refreshed", || node.refresh_count() > refreshes && node.failures() == 0).await;
     wp.base_policy.socket_timeout = 300;
     wp.base_policy.total_timeout = 300;
     let err = client

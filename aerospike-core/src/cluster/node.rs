@@ -53,6 +53,48 @@ pub const REBALANCE_GENERATION: &str = "rebalance-generation";
 /// or skipped tend pass cannot let it expire in the pool.
 const KEEPALIVE_MARGIN: Duration = Duration::from_secs(1);
 
+/// What the opens of a node's connections last showed: the failure of an
+/// open, kept until the node answers. An open that began before the node
+/// last answered says nothing of the node now, so its failure is dropped.
+#[derive(Debug, Default)]
+struct OpenVerdict {
+    /// How often the node has answered, and the failure of an open that
+    /// began after the last of those times.
+    state: std::sync::Mutex<(u64, Option<Error>)>,
+}
+
+impl OpenVerdict {
+    fn state(&self) -> std::sync::MutexGuard<'_, (u64, Option<Error>)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An open begins: what it gives back to [`failed`](Self::failed).
+    fn begin(&self) -> u64 {
+        self.state().0
+    }
+
+    /// The node answered: an open of a connection or a refresh succeeded.
+    fn answered(&self) {
+        let mut state = self.state();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+    }
+
+    /// An open that began at `began` failed.
+    fn failed(&self, began: u64, err: Error) {
+        let mut state = self.state();
+        if state.0 == began {
+            state.1 = Some(err);
+        }
+    }
+
+    fn failure(&self) -> Option<Error> {
+        self.state().1.clone()
+    }
+}
+
 /// The node instance holding connections and node settings.
 /// Exposed for usage in the sync client interface.
 #[derive(Debug)]
@@ -117,7 +159,7 @@ pub struct Node {
     /// Why the last background connection open failed, until an open or a
     /// refresh succeeds. While it is set, a command that finds the pool
     /// empty fails with it instead of waiting for a connection.
-    conn_fill_error: Arc<std::sync::Mutex<Option<Error>>>,
+    conn_fill_error: Arc<OpenVerdict>,
     /// Cached hostname that resolves to this node's IP. Populated by
     /// `Cluster::peer_exists` on the first successful DNS-aware match, so
     /// subsequent tends can short-circuit the lookup.
@@ -237,7 +279,7 @@ impl Node {
             move_tries: AtomicUsize::new(0),
             error_rate_count: AtomicUsize::new(0),
             node_max_error_rate: AtomicUsize::new(client_policy.max_error_rate),
-            conn_fill_error: Arc::new(std::sync::Mutex::new(None)),
+            conn_fill_error: Arc::new(OpenVerdict::default()),
             partition_generation: AtomicIsize::new(-1),
             peers_generation: AtomicIsize::new(-1),
             peers_count: AtomicUsize::new(0),
@@ -500,7 +542,7 @@ impl Node {
         self.reset_failures();
         // The node answers again: the next command waits for a fresh
         // connection instead of failing on an open that failed earlier.
-        self.set_conn_fill_error(None);
+        self.conn_fill_error.answered();
         self.responded.store(true, Ordering::Relaxed);
         self.refresh_count.fetch_add(1, Ordering::Relaxed);
 
@@ -876,17 +918,7 @@ impl Node {
     }
 
     fn conn_fill_error(&self) -> Option<Error> {
-        self.conn_fill_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set_conn_fill_error(&self, err: Option<Error>) {
-        *self
-            .conn_fill_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = err;
+        self.conn_fill_error.failure()
     }
 
     /// Spawns a detached task that opens one connection and parks it in the
@@ -908,25 +940,23 @@ impl Node {
         };
 
         let fill_error = self.conn_fill_error.clone();
+        let began = fill_error.begin();
         aerospike_rt::spawn(async move {
             // Held until the open is over, however it ends.
             let _place = place;
             // The slot was reserved above; it goes back to its queue unless
             // a connection is parked on it. `make_conn` records the
             // attempt/success/failure connection metrics itself.
-            let outcome = match slot.queue().make_conn().await {
+            match slot.queue().make_conn().await {
                 Ok(conn) => {
                     slot.park(conn);
-                    None
+                    fill_error.answered();
                 }
                 Err(err) => {
                     drop(slot);
-                    Some(err)
+                    fill_error.failed(began, err);
                 }
-            };
-            *fill_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
+            }
         });
     }
 
@@ -1579,9 +1609,10 @@ mod node_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_pool_miss_after_a_failed_open_reports_that_failure_until_an_open_succeeds() {
         let node = test_node();
-        node.set_conn_fill_error(Some(crate::errors::Error::connection(
-            "Could not open network connection".to_string(),
-        )));
+        node.conn_fill_error.failed(
+            node.conn_fill_error.begin(),
+            crate::errors::Error::connection("Could not open network connection".to_string()),
+        );
 
         let err = node.get_connection(0).unwrap_err();
         assert!(
@@ -1609,6 +1640,34 @@ mod node_tests {
             err.is_pool_empty(),
             "expected ConnectionPoolEmpty, got {err:?}"
         );
+    }
+
+    /// An open that began while the node was down and fails after the node
+    /// has answered again is no word on the node: the next command waits
+    /// for a connection.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_open_that_fails_after_the_node_answered_again_fails_no_command() {
+        let refused = || crate::errors::Error::connection("Could not open network connection".to_string());
+        let node = test_node();
+        let verdict = &node.conn_fill_error;
+
+        let slow = verdict.begin();
+        verdict.failed(verdict.begin(), refused());
+        assert!(node.conn_fill_error().is_some());
+        // The tend's refresh succeeds, then the slow open gives up.
+        verdict.answered();
+        verdict.failed(slow, refused());
+        assert!(node.conn_fill_error().is_none(), "a failure of before the node answered");
+        assert!(node.get_connection(0).unwrap_err().is_pool_empty());
+
+        // An open of after that time counts, also beside one that succeeds later.
+        let (first, second) = (verdict.begin(), verdict.begin());
+        verdict.failed(first, refused());
+        assert!(node.conn_fill_error().is_some());
+        verdict.answered();
+        verdict.failed(second, refused());
+        assert!(node.conn_fill_error().is_none(), "an open succeeded since this one began");
     }
 
     /// A pool miss spawns a background fill; a subsequent `get_connection`

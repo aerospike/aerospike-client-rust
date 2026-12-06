@@ -495,6 +495,11 @@
     cluster with metrics off and with the policy of before, and nothing of it was counted until
     the next `enable_metrics`; one that joined across a `disable_metrics` went on recording. A
     node now takes the metrics policy of the moment it joins.
+  * [CLIENT-6197] A background open of a connection that began while a node was down and failed
+    after the node had answered again left its failure with the node. The next command that found
+    the pool empty then failed at once with "Could not open network connection", although the node
+    was up; with `max_retries` of 0 the call was lost. Such a failure is now dropped: only an open
+    that began after the node last answered speaks for the node.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
