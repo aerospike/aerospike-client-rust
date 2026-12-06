@@ -573,6 +573,36 @@ merge into an empty histogram, a sampler with a range of 0, a bucket past the la
 test run was stopped by its time limit). A nineteenth, `disable_metrics` without the lock,
 survived them and fails the test of the two changes at once in its first round.
 
+### Top-K merge (`aerospike-core/src/query/top_k_merge.rs`)
+
+Every node answers a Top-K query with its own best rows, and the client keeps the best `k` of
+them all: a map of the rows held, by digest, and a heap that names the row to evict next. Both
+the heap and the final sort trust one comparison (`key_cmp` for a key, `rank_cmp` for the keys
+of a statement, `best_cmp` with the digest last) to be a total order. A comparison that
+disagrees with itself evicts the wrong row and raises no error.
+
+| Property | Harness or test |
+| --- | --- |
+| The values of a key are in one order in both directions, NIL among them: a value ranks with itself, two values rank one way, and ranks follow one another. Integers, doubles (NaN, the infinities and the two zeros among them) and bytes up to two long | `the_integers_of_a_key_are_in_one_order`, `the_doubles_of_a_key_are_in_one_order`, `the_bytes_of_a_key_are_in_one_order` |
+| NIL ranks after every value in both directions, and the direction turns the order of two values around and nothing else | `nil_is_last_and_the_direction_turns_the_values_around` |
+| A double ranks as its number: the smaller first, the two zeros together, NaN after every number | `a_double_ranks_as_its_number` |
+| With two keys the second decides only between ranks the first holds equal, and two records never rank the same: the digest decides last | `two_records_never_rank_the_same` |
+| Every sequence of up to four rows over three records, three scores and two last-update times, both directions, limits 1 to 3 (about 640 000 runs): the answer has as many rows as the limit allows, no record twice, the rows in order, each one a row that arrived; the heap names the worst row held after every arrival. With no record sent twice the answer is the best rows. With a limit that holds every record it is the latest copy of each, the better ranked of two copies of one time | test `every_short_run_of_rows_ends_in_a_well_formed_answer` |
+
+The harnesses carry a loop bound (`kani::unwind`): the comparison of two byte strings is a
+loop the solver cannot see the end of, although no harness but the one of bytes reaches it.
+Five mutants of the comparison each fail a harness (the zeros told apart, NaN equal to every
+number, NIL first when descending, the digest left out of the last comparison). Four mutants
+of the accumulator each fail the walk: the heap left as it was when a copy replaces another
+(no test caught this one before), the first copy kept of two of one time, the earlier copy
+kept, and the best row evicted.
+
+One thing the walk does not claim. A row that was evicted is forgotten, so an older copy of
+its record that arrives later is taken as a new record. With duplicates and a limit smaller
+than the number of records, the answer can then depend on the order the nodes answer in. The
+Java client keeps the same two tables and has the same answer; it is listed under what is
+not proved.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -744,6 +774,13 @@ Checked by tests that were there before this work, against fake nodes or a scrip
   somebody else: a request on the wire, the mark of a commit, the answers of a batch, a read in
   the middle of an answer. A call dropped while it waits for a connection or sleeps between two
   tries owes nothing but what the guards of the pool and of the transaction already give back.
+- That a Top-K answer is the same whatever the order the nodes answer in, when a record is
+  sent twice (a partition that moves is read on two nodes) and the limit is smaller than the
+  number of records. A row that was evicted is forgotten; an older copy of its record that
+  arrives later is taken as a new record. With a limit of 1: the copy of A ranked 5 at time 1,
+  then B ranked 3, then the copy of A ranked 1 at time 0, ends with the old copy of A; the old
+  copy first ends with B. The Java client does the same. To remember every digest seen would
+  cost the memory the limit is there to save.
 
 ## Adding a proof
 

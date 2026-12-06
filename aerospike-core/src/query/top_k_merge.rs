@@ -334,6 +334,142 @@ impl Ord for HeapKey {
     }
 }
 
+/// The order the accumulator ranks by. The heap that picks the next record
+/// to evict and the final sort both need it to be a total order: a
+/// comparison that disagrees with itself evicts the wrong record, with no
+/// error. The values of one key are of the type the statement declares for
+/// it, or NIL (`RankValue::from_value`), which is what the proofs draw.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_direction() -> Order {
+        if kani::any() {
+            Order::Asc
+        } else {
+            Order::Desc
+        }
+    }
+
+    /// A value of a key of this type: NIL, or a value of the type. Bytes are
+    /// drawn up to two bytes long.
+    fn any_rank(order_type: OrderByType) -> RankValue {
+        if kani::any() {
+            return RankValue::Nil;
+        }
+        match order_type {
+            OrderByType::Integer => RankValue::Integer(kani::any()),
+            OrderByType::Double => RankValue::Double(kani::any()),
+            OrderByType::Bytes => {
+                let bytes: [u8; 2] = kani::any();
+                let len: usize = kani::any();
+                kani::assume(len <= 2);
+                RankValue::Bytes(bytes[..len].to_vec())
+            }
+        }
+    }
+
+    fn total(order_type: OrderByType) {
+        let direction = any_direction();
+        let (a, b, c) = (any_rank(order_type), any_rank(order_type), any_rank(order_type));
+        let cmp = |x: &RankValue, y: &RankValue| key_cmp(x, y, direction);
+        // A value ranks with itself, and two values rank one way.
+        assert_eq!(cmp(&a, &a), Ordering::Equal);
+        assert_eq!(cmp(&a, &b), cmp(&b, &a).reverse());
+        // Ranks follow one another.
+        if cmp(&a, &b) != Ordering::Greater && cmp(&b, &c) != Ordering::Greater {
+            assert!(cmp(&a, &c) != Ordering::Greater);
+            if cmp(&a, &b) == Ordering::Less || cmp(&b, &c) == Ordering::Less {
+                assert_eq!(cmp(&a, &c), Ordering::Less);
+            }
+        }
+    }
+
+    /// The integers of a key are in one order, in both directions, NIL
+    /// among them.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_integers_of_a_key_are_in_one_order() {
+        total(OrderByType::Integer);
+    }
+
+    /// The same for doubles: NaN, the infinities and the two zeros among
+    /// them.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_doubles_of_a_key_are_in_one_order() {
+        total(OrderByType::Double);
+    }
+
+    /// The same for bytes.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn the_bytes_of_a_key_are_in_one_order() {
+        total(OrderByType::Bytes);
+    }
+
+    /// NIL ranks after every value in both directions, and the direction
+    /// turns the order of two values around and nothing else.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn nil_is_last_and_the_direction_turns_the_values_around() {
+        let order_type = if kani::any() { OrderByType::Integer } else { OrderByType::Double };
+        let (a, b) = (any_rank(order_type), any_rank(order_type));
+        kani::assume(a != RankValue::Nil);
+        assert_eq!(key_cmp(&RankValue::Nil, &a, Order::Asc), Ordering::Greater);
+        assert_eq!(key_cmp(&RankValue::Nil, &a, Order::Desc), Ordering::Greater);
+        assert_eq!(key_cmp(&a, &RankValue::Nil, Order::Asc), Ordering::Less);
+        assert_eq!(key_cmp(&a, &RankValue::Nil, Order::Desc), Ordering::Less);
+        if b != RankValue::Nil {
+            assert_eq!(key_cmp(&a, &b, Order::Asc), key_cmp(&a, &b, Order::Desc).reverse());
+        }
+    }
+
+    /// A double ranks as its number: smaller first when ascending, the two
+    /// zeros together, NaN after every number.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn a_double_ranks_as_its_number() {
+        let (x, y): (f64, f64) = (kani::any(), kani::any());
+        let cmp = key_cmp(&RankValue::Double(x), &RankValue::Double(y), Order::Asc);
+        if x < y {
+            assert_eq!(cmp, Ordering::Less);
+        }
+        if x == y {
+            assert_eq!(cmp, Ordering::Equal);
+        }
+        if y.is_nan() && !x.is_nan() {
+            assert_eq!(cmp, Ordering::Less);
+        }
+    }
+
+    /// With two keys the second decides only between ranks the first holds
+    /// equal, and two records never rank the same: the digest decides last.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn two_records_never_rank_the_same() {
+        let keys = [
+            OrderBy { bin_name: String::new(), order_type: OrderByType::Integer, direction: any_direction() },
+            OrderBy { bin_name: String::new(), order_type: OrderByType::Double, direction: any_direction() },
+        ];
+        let a = [any_rank(OrderByType::Integer), any_rank(OrderByType::Double)];
+        let b = [any_rank(OrderByType::Integer), any_rank(OrderByType::Double)];
+        let first = key_cmp(&a[0], &b[0], keys[0].direction);
+        let ranks = rank_cmp(&a, &b, &keys);
+        if first == Ordering::Equal {
+            assert_eq!(ranks, key_cmp(&a[1], &b[1], keys[1].direction));
+        } else {
+            assert_eq!(ranks, first);
+        }
+        assert_eq!(ranks, rank_cmp(&b, &a, &keys).reverse());
+
+        let (da, db): ([u8; 20], [u8; 20]) = (kani::any(), kani::any());
+        let best = best_cmp((&a, &da), (&b, &db), &keys);
+        assert_eq!(best, best_cmp((&b, &db), (&a, &da), &keys).reverse());
+        assert_eq!(best == Ordering::Equal, ranks == Ordering::Equal && da == db);
+    }
+}
+
 /// Synthesizes a map key for a record without a digest.
 #[cfg(test)]
 fn fallback_key(record: &Record) -> [u8; 20] {
@@ -645,6 +781,122 @@ mod tests {
             assert_eq!(merged.len(), n.min(k));
             for pair in merged.windows(2) {
                 assert!(pair[0].bins["score"] >= pair[1].bins["score"]);
+            }
+        }
+    }
+
+    /// One arrival of the walk below: the digest, the score and the
+    /// last-update time of a row.
+    type Arrival = (u8, i64, u64);
+
+    /// What the accumulator holds after these arrivals, best first, with the
+    /// heap checked against the map after every one of them: the heap picks
+    /// the record to evict, so a heap that has fallen behind the map evicts
+    /// the wrong one.
+    fn walk(direction: Order, limit: usize, arrivals: &[Arrival]) -> Vec<(u8, i64)> {
+        let keys = by_score(direction);
+        let mut accumulator = TopKAccumulator::new(keys.clone(), limit);
+        for &(digest, value, lut) in arrivals {
+            accumulator.accept(score(digest, value), lut);
+            assert_eq!(accumulator.worst_first.len(), accumulator.by_digest.len(), "{arrivals:?}");
+            let worst = accumulator
+                .by_digest
+                .iter()
+                .max_by(|a, b| best_cmp((&a.1.rank.0, a.0), (&b.1.rank.0, b.0), &keys))
+                .map(|(digest, _)| *digest);
+            assert_eq!(accumulator.worst_first.peek().map(|key| key.digest), worst, "{arrivals:?}");
+        }
+        accumulator
+            .take_results()
+            .iter()
+            .map(|record| match record.bins["score"] {
+                Value::Int(value) => (digest_of(record), value),
+                ref other => panic!("a score is an integer: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The rows in the order of the statement: the score in its direction,
+    /// then the digest.
+    fn in_order(direction: Order, rows: &mut [(u8, i64)]) {
+        rows.sort_by(|a, b| {
+            let by_score = match direction {
+                Order::Asc => a.1.cmp(&b.1),
+                Order::Desc => b.1.cmp(&a.1),
+            };
+            by_score.then(a.0.cmp(&b.0))
+        });
+    }
+
+    /// Every sequence of up to four rows over three records, three scores and
+    /// two last-update times, in both directions, for every limit up to three.
+    ///
+    /// Whatever arrives, the answer has as many rows as the limit allows, no
+    /// record twice, the rows in order, and every row is one that arrived.
+    /// Two cases have one right answer, and the accumulator gives it:
+    /// with no record sent twice, the best rows; and with a limit that holds
+    /// every record, the latest copy of each (the better ranked of two copies
+    /// of the same time).
+    #[test]
+    fn every_short_run_of_rows_ends_in_a_well_formed_answer() {
+        let rows: Vec<Arrival> = (1..=3u8)
+            .flat_map(|digest| (0..3i64).flat_map(move |value| (0..2u64).map(move |lut| (digest, value, lut))))
+            .collect();
+        let mut runs: Vec<Vec<Arrival>> = vec![Vec::new()];
+        let mut last = runs.clone();
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|run| rows.iter().map(move |row| [run.as_slice(), &[*row]].concat()))
+                .collect();
+            runs.extend(last.iter().cloned());
+        }
+
+        for direction in [Order::Asc, Order::Desc] {
+            for limit in 1..=3usize {
+                for run in &runs {
+                    let answer = walk(direction, limit, run);
+
+                    let mut records: Vec<u8> = run.iter().map(|row| row.0).collect();
+                    records.sort_unstable();
+                    records.dedup();
+                    assert_eq!(answer.len(), limit.min(records.len()), "{direction:?} {limit} {run:?}");
+                    let mut answered: Vec<u8> = answer.iter().map(|row| row.0).collect();
+                    answered.sort_unstable();
+                    answered.dedup();
+                    assert_eq!(answered.len(), answer.len(), "a record twice: {direction:?} {limit} {run:?}");
+                    let mut sorted = answer.clone();
+                    in_order(direction, &mut sorted);
+                    assert_eq!(answer, sorted, "out of order: {direction:?} {limit} {run:?}");
+                    for row in &answer {
+                        assert!(
+                            run.iter().any(|arrived| (arrived.0, arrived.1) == *row),
+                            "a row that never arrived: {direction:?} {limit} {run:?}"
+                        );
+                    }
+
+                    if records.len() == run.len() {
+                        let mut best: Vec<(u8, i64)> = run.iter().map(|row| (row.0, row.1)).collect();
+                        in_order(direction, &mut best);
+                        best.truncate(limit);
+                        assert_eq!(answer, best, "not the best rows: {direction:?} {limit} {run:?}");
+                    }
+                    if records.len() <= limit {
+                        let mut latest: Vec<(u8, i64)> = records
+                            .iter()
+                            .map(|digest| {
+                                let copies = run.iter().filter(|row| row.0 == *digest);
+                                let newest = copies.clone().map(|row| row.2).max().unwrap();
+                                let mut of_that_time: Vec<(u8, i64)> =
+                                    copies.filter(|row| row.2 == newest).map(|row| (row.0, row.1)).collect();
+                                in_order(direction, &mut of_that_time);
+                                of_that_time[0]
+                            })
+                            .collect();
+                        in_order(direction, &mut latest);
+                        assert_eq!(answer, latest, "not the latest copies: {direction:?} {limit} {run:?}");
+                    }
+                }
             }
         }
     }
