@@ -491,6 +491,50 @@ the same node while the map does not change, and no fake changes it between two 
 other turns the rule of the next replica of a strong-consistency namespace around where the
 batch command asks it: the rule has its unit test, and the fakes have no such namespace.
 
+### Dropped calls and connection recovery (`commands/single_command.rs`, `txn_roll.rs`, `batch/batch_executor.rs`, `cluster/mod.rs`, `net/recovery_rules.rs`, `net/connection.rs`)
+
+A caller that puts a timeout of its own around a call, or that selects between a call and
+something else, drops the future of the call. Nothing after the last `await` the future
+reached runs, so whatever the call owes somebody else is owed by a guard that is dropped with
+it: the doubt of a write of a transaction, the doubt of a commit whose mark is on its way, the
+tasks of a batch, the connection. Whether a dropped call leaves doubt is `dropped_in_doubt` in
+`error_rules.rs`: a request on the wire counts as one more request with no answer.
+
+With `timeout_delay` set, the connection of a call that gave up in the middle of an answer is
+not closed: a task reads the rest of the late answer and puts the connection back in the pool.
+That is right only when the task ends exactly at the end of the answer. Where the task may go
+on from, and how far it may read for the head of a row, are functions of plain values in
+`recovery_rules.rs`. The tests named `drop_steps::` are in `tests/src/drop_steps.rs`, on the
+fake nodes of `retry_steps`: a fake sends an answer in the pieces a test gives it, with waits
+in between. No server is needed.
+
+| Property | Harness or test |
+| --- | --- |
+| A dropped call is in doubt as the same call would be, had it timed out where it was dropped; a write dropped with its request on the wire is in doubt, a read never is, and the drop takes no doubt away | `a_dropped_call_is_in_doubt_as_one_that_timed_out_there`, `a_write_dropped_on_the_wire_is_in_doubt`, test `a_dropped_call_is_in_doubt_when_a_write_may_have_been_made` |
+| A write of a transaction that is dropped before its answer is rolled forward by the commit and back by the abort | test `drop_steps::a_write_dropped_before_its_answer_is_settled_with_its_transaction` |
+| A commit dropped while its mark is on the way leaves the transaction in doubt: the abort is refused, another commit goes on | test `drop_steps::a_commit_dropped_at_its_mark_can_only_be_committed_again` |
+| A batch of a transaction that is dropped before its answers has its writes settled with the transaction; asked of its nodes at once, its tasks stop with it and no connection is left in use; one that was answered leaves no doubt | tests `drop_steps::a_batch_dropped_before_its_answers_is_settled_with_its_transaction`, `a_batch_asked_at_once_stops_when_it_is_dropped`, `a_batch_that_was_answered_leaves_no_doubt` |
+| A client that is dropped stops tending; one closed from two places at once is closed once, and a command after that fails at once and asks no node | tests `drop_steps::a_client_that_is_dropped_stops_tending`, `a_client_closed_twice_at_once_is_closed_once` |
+| A query whose client is dropped is read to its end (live) | test `query::query_is_read_to_its_end_after_its_client_is_dropped` |
+| A call dropped where no runtime runs does not panic | test `drop_steps::a_call_dropped_outside_a_runtime_does_not_panic` |
+| A recovery goes on only when it needs no byte the reader took with it: from the first byte of the head of a message, and in a body from its first byte or from behind the head of its first row | `a_recovery_goes_on_only_with_all_the_bytes_it_reads`, test `a_head_read_in_part_is_not_completed` |
+| The head of the first row is read to its end or to the end of its message, not one byte further | `the_head_of_a_row_ends_with_its_message`, test `the_head_of_a_row_is_not_read_past_its_message` |
+| A read dropped at any byte of the head of its answer: the next command on the client gets its own answer | test `drop_steps::a_read_dropped_in_the_head_of_its_answer_does_not_leave_its_connection` |
+| A batch that gave up at any byte of the head of a message, by its socket timeout or by its deadline: the next command gets its own answer | test `drop_steps::a_batch_cut_in_the_head_of_a_message_does_not_leave_its_connection` |
+| An info command dropped in its answer on a connection an earlier command gave a delay: the next command gets its own answer | test `drop_steps::an_info_command_that_is_dropped_does_not_leave_its_connection` |
+| A late answer is waited for no longer than the delay, and one that comes whole within it gives the connection back, with no new connection for the next command | tests `drop_steps::a_late_answer_is_waited_for_no_longer_than_the_delay`, `a_late_answer_that_comes_whole_gives_the_connection_back` |
+| The blocking client is called from a plain thread, a worker and a blocking task of a multi-thread runtime, a current-thread runtime and the hook of a batch (live) | tests `works_from_inside_a_tokio_runtime_too`, `works_from_a_blocking_task_of_either_runtime`, `works_from_the_hook_of_a_batch` in `aerospike-sync/tests/sync_client.rs` |
+
+The proofs and the tests were checked against 25 mutants: each fault that was fixed, put
+back, and each rule of `dropped_in_doubt`, `can_resume` and `head_left` broken. The 9 mutants
+of what Kani states each fail their harness. Three survive. Two take away one of the two
+checks that keep the recovery from going on after a head read in part (`can_resume`, and the
+check of the head of a message as the reader checks it): either check alone stops the cut
+answer of the test, and with both away the next command is given a record of the batch. The
+third takes away the count of a task of a dropped batch as a running command of its
+transaction. It holds a commit back only until the runtime has dropped the stopped task, a
+moment no fake can time.
+
 ### Cluster tend (`aerospike-core/src/cluster/tend_rules.rs`)
 
 The tend gathers facts over the network and acts on a decision. The decisions are functions of
@@ -655,6 +699,14 @@ Checked by tests that were there before this work, against fake nodes or a scrip
 - Anything that needs a socket or a runtime: opening, login, recovery, the keep-alive probe.
 - The mutex and the clock. Under Kani they are replaced by `net/sync.rs`: a single-thread cell and
   an arbitrary clock value. Locking is checked by loom, not Kani.
+- That the recovery of a connection ends exactly at the end of the late answer, for every
+  answer. Kani proves the two rules it asks; the reading itself is a loop over a socket. The
+  fake-node tests cut an answer at every byte of the head of a single answer and of a batch
+  message, and a live server's late batch answer was read to its end and its connection kept.
+- Every place a future can be dropped. The tests drop a call at the waits that owe something to
+  somebody else: a request on the wire, the mark of a commit, the answers of a batch, a read in
+  the middle of an answer. A call dropped while it waits for a connection or sleeps between two
+  tries owes nothing but what the guards of the pool and of the transaction already give back.
 
 ## Adding a proof
 

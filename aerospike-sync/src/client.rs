@@ -74,6 +74,8 @@ where
         // Inside a multi-thread runtime: blocking this worker thread is
         // permitted once marked with `block_in_place`; the future itself
         // still runs on SYNC_RT.
+        // Tokio refuses this inside a `LocalSet` and panics: there is no
+        // way to ask it first. The crate docs say so.
         Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| SYNC_RT.block_on(f))
         }

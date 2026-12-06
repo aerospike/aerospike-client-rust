@@ -184,6 +184,34 @@ async fn a_batch_asked_at_once_stops_when_it_is_dropped() {
     settled_after_its_drop(Concurrency::Parallel).await;
 }
 
+/// A batch of writes in a transaction that ran to its end leaves no doubt
+/// behind when it is over: what is told to the transaction for a batch that
+/// is dropped is not told for one that was answered.
+#[aerospike_macro::test]
+async fn a_batch_that_was_answered_leaves_no_doubt() {
+    // With a deadline of its own and without one.
+    for (concurrency, total) in [Concurrency::Sequential, Concurrency::Parallel].into_iter().flat_map(|c| [(c, 5000), (c, 0)]) {
+        let (even, odd) = halves().await;
+        let client = client(&[&even, &odd]).await;
+        let txn = Arc::new(Txn::new());
+        let mut policy = batch_budget(0, total, 5000, 0);
+        policy.concurrency = concurrency;
+        policy.base_policy.txn = Some(txn.clone());
+        for node in [&even, &odd] {
+            node.then(Act::Found).then(Act::Found);
+        }
+        let write = BatchWritePolicy::default();
+        let bin = as_bin!("a", 1);
+        let mut ops: Vec<BatchOperation> = (1..=8)
+            .map(|id| BatchOperation::write(&write, key(id), vec![operations::put(&bin)]))
+            .collect();
+        client.batch(&policy, &mut ops).await.expect("the nodes answer");
+        assert!(ops.iter().all(|op| op.error().is_none()), "{concurrency:?}");
+        drop(ops);
+        assert!(!txn.write_in_doubt(), "{concurrency:?}, {total}: a write that was answered is in doubt");
+    }
+}
+
 /// A client that is dropped without `close` leaves nothing running: its
 /// tend stops asking the nodes.
 #[aerospike_macro::test]
@@ -201,6 +229,35 @@ async fn a_client_that_is_dropped_stops_tending() {
     let after_the_drop = node.asked("").len();
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(node.asked("").len(), after_the_drop, "the tend of a dropped client goes on");
+}
+
+/// Two holders of a client that close it at the same time: both calls
+/// return, the tend stops, and a command made after that fails at once
+/// with no request to any node.
+#[aerospike_macro::test]
+async fn a_client_closed_twice_at_once_is_closed_once() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = Arc::new(Client::new(&client_policy(), &vec![node.host()]).await.expect("the node answers"));
+    let other = client.clone();
+    let (first, second) = tokio::join!(client.close(), other.close());
+    first.expect("the first close");
+    second.expect("the second close");
+    // A close whose future is dropped at once leaves nothing behind either.
+    dropped_after(0, async {
+        client.close().await.expect("closed already");
+        std::future::pending::<()>().await;
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_the_close = node.asked("").len();
+    let write = budget(0, 2000, 2000, 0);
+    let started = std::time::Instant::now();
+    client.put(&write, &key(1), &[as_bin!("a", 1)]).await.expect_err("the client is closed");
+    assert!(started.elapsed() < Duration::from_millis(500), "the command waited for a closed client");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(node.asked("").len(), after_the_close, "a closed client asks a node");
+    assert!(node.kinds().is_empty(), "a closed client sent a command");
 }
 
 /// A call whose future is dropped where no runtime runs (kept after its
@@ -230,6 +287,10 @@ fn a_call_dropped_outside_a_runtime_does_not_panic() {
         assert_eq!(client.metrics().connections_in_use, 0, "the connection is not closed");
     });
 }
+
+// ---------------------------------------------------------------------------
+// The late answer of a call that timed out
+// ---------------------------------------------------------------------------
 
 /// A batch that timed out with the head of a message cut: the bytes the
 /// client has of that head are not enough to find the end of the answer, so
@@ -406,4 +467,42 @@ async fn a_late_answer_is_waited_for_no_longer_than_the_delay() {
     tokio::time::sleep(Duration::from_millis(1300)).await;
     let gauges = nodes[0].pool_gauges();
     assert_eq!((gauges.recovering, gauges.total), (0, 0), "the late answer is still waited for");
+}
+
+/// A batch that gave up before its answer came, and whose answer then comes
+/// whole within the delay: the connection is read to the end of that answer
+/// and is used again, with no new connection for the next command.
+#[aerospike_macro::test]
+async fn a_late_answer_that_comes_whole_gives_the_connection_back() {
+    let node = Fake::start("A1", Act::Code(2)).await;
+    let client = client(&[&node]).await;
+    // Two rows in one message, a row in the next, and the end mark in its own.
+    let mut rows = header(0, 0, 0);
+    rows.extend_from_slice(&header(0, 0, 1));
+    node.pieces(&[
+        Piece::Wait(400),
+        Piece::Bytes(framed(&rows)),
+        Piece::Wait(100),
+        Piece::Bytes(framed(&header(2, 0, 2))),
+        Piece::Bytes(framed(&header(0, 1, 0))),
+    ]);
+
+    let mut policy = batch_budget(0, 200, 200, 0);
+    policy.base_policy.timeout_delay = 2000;
+    let read = BatchReadPolicy::default();
+    let mut ops: Vec<BatchOperation> =
+        (1..=3).map(|id| BatchOperation::read(&read, key(id), Bins::All)).collect();
+    client.batch(&policy, &mut ops).await.expect_err("the answer is late");
+    let nodes = client.nodes();
+    assert_eq!(nodes[0].pool_gauges().recovering, 1, "the late answer is not waited for");
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let gauges = nodes[0].pool_gauges();
+    assert_eq!((gauges.recovering, gauges.total, gauges.in_pool), (0, 1, 1), "the connection is lost");
+    let accepted = node.accepted();
+    let mut read = ReadPolicy::default();
+    read.base_policy.max_retries = 0;
+    let error = client.get(&read, &key(4), Bins::All).await.expect_err("the node has no such record");
+    assert_eq!(error.server_result_code(), Some(ResultCode::KeyNotFoundError), "{error:?}");
+    assert_eq!(node.accepted(), accepted, "the command went on a new connection");
 }

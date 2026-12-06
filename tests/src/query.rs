@@ -283,6 +283,40 @@ async fn query_single_consumer_no_setname() {
     client.close().await.unwrap();
 }
 
+/// A query whose client is dropped before its records are read: the records
+/// are the caller's still. The cluster is not closed under the query while
+/// the query holds it, for as many tend cycles as the reading takes.
+#[aerospike_macro::test]
+async fn query_is_read_to_its_end_after_its_client_is_dropped() {
+    common::ensure_clean_namespace();
+    let mut policy = common::client_policy().clone();
+    policy.tend_interval = 250;
+    let client = Client::new(&policy, &common::hosts()).await.unwrap();
+    let namespace = common::namespace();
+    let set_name = common::rand_str(10);
+    let blob = "x".repeat(4000);
+    let total = 3000;
+    for id in 0..total {
+        let key = as_key!(namespace, &set_name, id);
+        client.put(&WritePolicy::default(), &key, &[as_bin!("blob", blob.as_str())]).await.unwrap();
+    }
+
+    let mut qpolicy = QueryPolicy::default();
+    qpolicy.record_queue_size = 8;
+    let statement = Statement::new(namespace, &set_name, Bins::All);
+    let rs = client.query(&qpolicy, PartitionFilter::all(), statement).await.unwrap();
+    drop(client);
+    aerospike_rt::sleep(Duration::from_millis(1000)).await;
+
+    let mut count = 0;
+    let mut rs = rs.into_stream();
+    while let Some(res) = rs.next().await {
+        res.expect("the query is cut by the drop of its client");
+        count += 1;
+    }
+    assert_eq!(count, total);
+}
+
 #[aerospike_macro::test]
 async fn query_single_consumer() {
     let client = common::client().await;

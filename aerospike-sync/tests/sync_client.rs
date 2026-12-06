@@ -409,6 +409,57 @@ fn works_from_inside_a_tokio_runtime_too() {
     });
 }
 
+/// One write and one read of it, from wherever the caller stands.
+#[cfg(feature = "rt-tokio")]
+fn write_and_read(prefix: &str) {
+    let client = client();
+    let ns = namespace();
+    let set = unique_set(prefix);
+    let key = as_key!(&ns, &set, 1);
+    client.put(&WritePolicy::default(), &key, &[as_bin!("x", 1)]).unwrap();
+    let record = client.get(&ReadPolicy::default(), &key, Bins::All).unwrap();
+    assert_eq!(record.bins.get("x"), Some(&as_val!(1)));
+}
+
+/// The thread of a blocking task has the handle of its runtime and is not
+/// one of its workers.
+#[cfg(feature = "rt-tokio")]
+#[test]
+fn works_from_a_blocking_task_of_either_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    rt.block_on(async {
+        tokio::task::spawn_blocking(|| write_and_read("sync_in_blocking")).await.unwrap();
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        write_and_read("sync_in_current");
+        tokio::task::spawn_blocking(|| write_and_read("sync_in_blocking")).await.unwrap();
+    });
+}
+
+/// The hook of a batch runs on the runtime of the client: a call made from
+/// it is made from inside that runtime.
+#[cfg(feature = "rt-tokio")]
+#[test]
+fn works_from_the_hook_of_a_batch() {
+    let client = client();
+    let ns = namespace();
+    let set = unique_set("sync_in_hook");
+    let read = BatchReadPolicy::default();
+    let mut ops: Vec<BatchOperation> =
+        (0..4).map(|id| BatchOperation::read(&read, as_key!(&ns, &set, id), Bins::All)).collect();
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    client
+        .batch_foreach(&BatchPolicy::default(), &mut ops, move |_, _| {
+            write_and_read("sync_in_hook");
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        })
+        .unwrap();
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
 #[cfg(feature = "rt-async-std")]
 #[test]
 fn works_from_inside_an_async_std_task_too() {
