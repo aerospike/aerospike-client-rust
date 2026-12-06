@@ -516,6 +516,8 @@
     that gave more than 4,294,967,295 records in one run overflowed the number: a panic in a debug
     build, and in a release build a cursor that stopped moving, so that a query resumed from it
     delivered records again. The number has 64 bits now.
+  * [CLIENT-6202] `Txn::with_timeout` cut a timeout of more than `u32::MAX` seconds to its low 32
+    bits: `u32::MAX` + 6 seconds became 5 seconds. Such a timeout is now sent as `u32::MAX` seconds.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

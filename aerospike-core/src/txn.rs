@@ -235,6 +235,17 @@ pub struct Txn {
     in_doubt: AtomicBool,
 }
 
+/// The whole seconds of a timeout, as the transaction keeps them: at most
+/// what the field of the request holds.
+const fn whole_seconds(timeout: Duration) -> u32 {
+    let seconds = timeout.as_secs();
+    if seconds > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        seconds as u32
+    }
+}
+
 impl std::fmt::Debug for Txn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Txn")
@@ -438,9 +449,11 @@ impl Txn {
     /// `Arc<Txn>` once commands run under it, so the timeout is chosen here,
     /// at construction: `Arc::new(Txn::new().with_timeout(t))`. Zero (the
     /// default) means the server's `transaction-duration` applies.
+    /// The timeout is sent in whole seconds, and one of more than
+    /// `u32::MAX` seconds is sent as `u32::MAX`.
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.as_secs() as u32;
+        self.timeout = whole_seconds(timeout);
         self
     }
 
@@ -453,7 +466,7 @@ impl Txn {
     /// with [`with_timeout`](Self::with_timeout).
     #[doc(hidden)]
     pub const fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = timeout.as_secs() as u32;
+        self.timeout = whole_seconds(timeout);
     }
 
     /// Get raw timeout value in seconds (for protocol encoding).
@@ -536,6 +549,20 @@ pub(crate) fn get_txn_monitor_key(txn: &Txn) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A timeout of more seconds than the field holds is the longest one,
+    /// not what is left of it after the cut.
+    #[test]
+    fn a_timeout_too_long_for_its_field_is_the_longest_one() {
+        let too_long = Duration::from_secs(u64::from(u32::MAX) + 6);
+        assert_eq!(Txn::new().with_timeout(too_long).timeout_secs(), u32::MAX);
+        let mut txn = Txn::new();
+        txn.set_timeout(too_long);
+        assert_eq!(txn.timeout_secs(), u32::MAX);
+        txn.set_timeout(Duration::from_secs(u64::from(u32::MAX)));
+        assert_eq!(txn.timeout_secs(), u32::MAX);
+        assert_eq!(Txn::new().with_timeout(Duration::from_secs(30)).timeout_secs(), 30);
+    }
 
     #[test]
     fn commit_failed_rejects_further_commands() {
