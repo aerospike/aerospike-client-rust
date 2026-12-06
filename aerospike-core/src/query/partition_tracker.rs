@@ -341,11 +341,12 @@ impl PartitionTracker {
             )));
         }
 
-        if (partition_filter.begin + partition_filter.count) > node::PARTITIONS {
+        // `begin` is below the number of partitions here, so the
+        // subtraction cannot wrap; adding the two could, for a huge count.
+        if partition_filter.count > node::PARTITIONS - partition_filter.begin {
             return Err(Error::invalid_argument(format!(
                 "Invalid partition range ({},{})",
-                partition_filter.begin,
-                partition_filter.begin + partition_filter.count
+                partition_filter.begin, partition_filter.count
             )));
         }
 

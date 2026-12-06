@@ -246,6 +246,21 @@ async fn a_query_whose_node_task_died_ends_and_is_not_done() {
 }
 
 // ---------------------------------------------------------------------------
+// The range
+// ---------------------------------------------------------------------------
+
+/// A range that does not fit the partitions is refused, however large.
+#[aerospike_macro::test]
+async fn a_range_past_the_last_partition_is_refused() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    let client = client(&[&node]).await;
+    for (begin, count) in [(4096, 1), (0, 4097), (4095, 2), (0, 0), (1, usize::MAX), (4095, usize::MAX - 4094)] {
+        let refused = client.query(&rounds(0), PartitionFilter::by_range(begin, count), scan()).await;
+        assert!(refused.is_err(), "({begin}, {count}) was taken");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // A query that writes in the background
 // ---------------------------------------------------------------------------
 

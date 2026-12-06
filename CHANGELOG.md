@@ -388,6 +388,10 @@
     with "Max retries exceeded" or a timeout, and `QueryHandle::wait` returned that error, when
     the policy allowed no other round (`max_retries` of 0) or the total timeout had passed. A
     query its caller stopped now ends without an error.
+  * [CLIENT-6170] `PartitionFilter::by_range(begin, count)` with a count near `usize::MAX`
+    panicked on an overflow when the query started, in a build with overflow checks, and passed
+    the range check without them. A cursor read with `serde` had the same check. Both are now an
+    invalid-argument error.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
