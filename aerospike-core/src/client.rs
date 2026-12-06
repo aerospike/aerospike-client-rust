@@ -2577,7 +2577,13 @@ impl Client {
                     return;
                 }
                 (Ok(_), false) => return,
-                (Err(e), _) => {
+                // The caller stopped the query: running out of rounds or of
+                // time is not its end, and there is no one to tell.
+                (Err(_), false) => {
+                    tracker.partition_error();
+                    return;
+                }
+                (Err(e), true) => {
                     tracker.partition_error();
                     sink.fatal(e).await;
                     return;

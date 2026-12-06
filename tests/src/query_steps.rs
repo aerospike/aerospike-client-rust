@@ -169,6 +169,31 @@ async fn a_partition_a_node_does_not_serve_is_asked_of_the_next() {
 // A caller that stops
 // ---------------------------------------------------------------------------
 
+/// A callback that says stop is not called again, and the query it stopped
+/// did not fail, whatever its retry limit.
+#[aerospike_macro::test]
+async fn a_callback_that_stops_the_query_is_not_called_again() {
+    for max_retries in [0, 2] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        node.hold(3, 2).hold(7, 3);
+        let client = client(&[&node]).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut handle = client
+            .query_foreach(&rounds(max_retries), PartitionFilter::by_range(0, 16), scan(), move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { false }
+            })
+            .await
+            .expect("the query starts");
+        let ended = handle.wait().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "max_retries {max_retries}");
+        assert!(ended.is_ok(), "max_retries {max_retries}: {ended:?}");
+        let cursor = handle.partition_filter().expect("the query is over");
+        assert!(!cursor.done());
+    }
+}
+
 /// A callback query that a node refused ends with that error.
 #[aerospike_macro::test]
 async fn a_callback_query_a_node_refused_ends_with_the_error() {

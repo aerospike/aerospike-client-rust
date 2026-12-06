@@ -384,6 +384,10 @@
     `PARTITION_UNAVAILABLE` was taken for a complete answer: the records the node had not sent
     were never asked for again, and the cursor said done. It is now the failure of that request,
     and another round asks the next replica.
+  * [CLIENT-6169] A callback that stopped its query by returning `false` was called once more,
+    with "Max retries exceeded" or a timeout, and `QueryHandle::wait` returned that error, when
+    the policy allowed no other round (`max_retries` of 0) or the total timeout had passed. A
+    query its caller stopped now ends without an error.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
