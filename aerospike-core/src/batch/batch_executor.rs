@@ -421,7 +421,13 @@ impl BatchExecutor {
             Concurrency::Parallel => futures::future::join_all(handles.map(aerospike_rt::spawn))
                 .await
                 .into_iter()
-                .map(|value| value.map_err(|e| Error::client_error(e.to_string()))?)
+                .map(|value| match value {
+                    Ok(done) => done,
+                    // The task ran the caller's hook. A panic of the hook is
+                    // the caller's, as it is when the nodes run in sequence.
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => Err(Error::client_error(e.to_string())),
+                })
                 .collect(),
         }
     }

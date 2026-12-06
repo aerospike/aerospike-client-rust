@@ -436,6 +436,10 @@
   * [CLIENT-6180] A batch answer that named the same row twice replaced the first answer of
     that row with the second. It now fails the batch like any answer that cannot be read; the
     row keeps its first answer.
+  * [CLIENT-6181] A hook of `Client::batch_foreach` that panicked while the nodes were asked
+    at once (`Concurrency::Parallel`, the default) made the call return a client error and left
+    `ops` holding rows with no key. The panic now reaches the caller, as it did with
+    `Concurrency::Sequential`.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

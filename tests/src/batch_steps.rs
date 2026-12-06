@@ -26,10 +26,10 @@ use std::sync::{Arc, Mutex};
 
 use aerospike::{
     as_bin, as_key, operations, BatchOperation, BatchPolicy, BatchReadPolicy, BatchWritePolicy,
-    Bins, ClientResultCode, Key, Replica, ResultCode,
+    Bins, ClientResultCode, Concurrency, Key, Replica, ResultCode,
 };
 
-use super::retry_steps::{batch_budget, client, Act, Fake, Reply};
+use super::retry_steps::{batch_budget, client, halves, Act, Fake, Reply};
 
 const PARAMETER_ERROR: u8 = 4;
 const KEY_NOT_FOUND: u8 = 2;
@@ -40,6 +40,18 @@ const BATCH_DISABLED: u8 = 150;
 /// Keys of `test`, as many as asked for.
 fn keys(count: usize) -> Vec<Key> {
     (0..count as i64).map(|i| as_key!("test", "batch", i)).collect()
+}
+
+/// Keys of `test` whose partition has an odd number, or an even one.
+fn keys_of_half(odd: bool, count: usize) -> Vec<Key> {
+    (0i64..)
+        .map(|i| as_key!("test", "batch", i))
+        .filter(|key| {
+            let digest = key.digest();
+            (u16::from_le_bytes([digest[0], digest[1]]) & 4095) % 2 == u16::from(odd)
+        })
+        .take(count)
+        .collect()
 }
 
 fn reads(keys: &[Key]) -> Vec<BatchOperation> {
@@ -300,5 +312,40 @@ async fn a_batch_cut_off_by_its_deadline_does_not_leave_its_connection() {
         node.batch(&[Reply::Found(0), Reply::Found(1), Reply::End(0)]);
         client.batch(&batch_budget(0, 1000, 0, 0), &mut ops).await.expect("the node answers");
         assert!(ops.iter().all(|op| op.record().is_some()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A hook that panics
+// ---------------------------------------------------------------------------
+
+/// A hook that panics takes its caller with it, also when the nodes of the
+/// batch are asked at the same time: the batch does not turn the panic into
+/// an error and hand back rows that are not the caller's.
+#[aerospike_macro::test]
+async fn a_hook_that_panics_panics_its_caller() {
+    let (even, odd) = halves().await;
+    let client = Arc::new(client(&[&even, &odd]).await);
+    even.then(Act::Found);
+    odd.then(Act::Found);
+    for concurrency in [Concurrency::Sequential, Concurrency::Parallel] {
+        let mut policy = batch_budget(0, 0, 0, 0);
+        policy.concurrency = concurrency;
+        let mut keys = keys_of_half(false, 2);
+        keys.extend(keys_of_half(true, 2));
+        let mut ops = reads(&keys);
+        let client = client.clone();
+        let call = tokio::spawn(async move {
+            client
+                .batch_foreach(&policy, &mut ops, |index, _| async move {
+                    assert!(index > 3, "the hook of a test panics");
+                    true
+                })
+                .await
+        });
+        match call.await {
+            Err(join) => assert!(join.is_panic(), "{concurrency:?}"),
+            Ok(result) => panic!("{concurrency:?}: the batch went on after its hook panicked: {result:?}"),
+        }
     }
 }

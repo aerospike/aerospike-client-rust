@@ -61,6 +61,8 @@ pub(super) enum Act {
     Code(u8),
     /// Answers a batch: every row is not found.
     Rows(usize),
+    /// Answers a batch of any number of rows: every row is found.
+    Found,
     /// Closes the connection without an answer.
     Close,
     /// Keeps the connection and never answers.
@@ -473,6 +475,14 @@ impl Fake {
                                 script.next.pop_front().or(script.then).expect("an answer is scripted")
                             };
                             match act {
+                                Act::Found => {
+                                    let mut body = Vec::new();
+                                    for row in 0..batch_rows_of(&payload) {
+                                        body.extend_from_slice(&header(0, 0, row as u32));
+                                    }
+                                    body.extend_from_slice(&header(0, 1, 0));
+                                    framed(&body)
+                                }
                                 Act::Code(code) => framed(&header(code, 0, 0)),
                                 Act::Rows(rows) => {
                                     let mut body = Vec::new();
@@ -724,6 +734,19 @@ pub(super) async fn split(alone: usize) -> (Fake, Fake) {
     most.set("peers-clear-std", &list(&one));
     one.set("peers-clear-std", &list(&most));
     (most, one)
+}
+
+/// Two nodes with one replica of `test`: the first owns the partitions with
+/// an even number, the second the ones with an odd number.
+pub(super) async fn halves() -> (Fake, Fake) {
+    let even = Fake::start("A1", Act::Code(0)).await;
+    let odd = Fake::start("B2", Act::Code(0)).await;
+    even.set("replicas", &format!("test:0,1,{}", bitmap((0..PARTITIONS).filter(|id| id % 2 == 0))));
+    odd.set("replicas", &format!("test:0,1,{}", bitmap((0..PARTITIONS).filter(|id| id % 2 == 1))));
+    let list = |peer: &Fake| format!("5,3000,[[{},,[127.0.0.1:{}]]]", peer.name, peer.addr.port());
+    even.set("peers-clear-std", &list(&odd));
+    odd.set("peers-clear-std", &list(&even));
+    (even, odd)
 }
 
 pub(super) fn key() -> Key {
