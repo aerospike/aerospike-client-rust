@@ -911,8 +911,16 @@ impl ConnectionPool {
     /// lives, and `slot` the connection's slot: both are given back when the
     /// task finishes, and also when it is dropped before it does or panics.
     async fn recover_connection(slot: Slot, mut conn: Connection, guard: RecoveringGuard) {
-        let mut r = crate::net::connection::ConnectionRecovery::new(&mut conn);
-        r.recover().await;
+        // The whole of the late answer is given `timeout_delay`, as the
+        // policy says, not each of its messages: an answer that keeps
+        // coming would hold the place of the connection in the pool for as
+        // long as it comes. Cut off there, the connection is not ready, and
+        // is closed below.
+        let delay = std::time::Duration::from_millis(u64::from(conn.timeout_delay()));
+        {
+            let mut r = crate::net::connection::ConnectionRecovery::new(&mut conn);
+            let _ = aerospike_rt::timeout(delay, r.recover()).await;
+        }
         drop(guard);
         if conn.state == ConnectionState::Ready {
             slot.park(conn);

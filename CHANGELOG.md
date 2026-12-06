@@ -482,6 +482,10 @@
     to be read as the answer to a record command, and it could go back to the pool with a part
     of the info answer unread. The setting is now cleared when a connection is taken from the
     pool.
+  * [CLIENT-6192] `timeout_delay` bounded each read of a late answer, not the whole of it. An
+    answer that kept coming in pieces held its connection, and the place of that connection in
+    the pool, for as long as it came. The whole late answer now has `timeout_delay`, as the
+    policy says; after that the connection is closed.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

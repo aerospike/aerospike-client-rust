@@ -1155,6 +1155,11 @@ impl Connection {
         self.bytes_sent
     }
 
+    /// The time a late answer is waited for, in milliseconds.
+    pub(crate) const fn timeout_delay(&self) -> u32 {
+        self.timeout_delay
+    }
+
     pub(crate) const fn should_attempt_recovery(&self) -> bool {
         self.can_recover_connection && self.timeout_delay > 0
     }

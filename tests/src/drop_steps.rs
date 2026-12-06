@@ -378,3 +378,32 @@ async fn a_read_dropped_in_the_head_of_its_answer_does_not_leave_its_connection(
         );
     }
 }
+
+/// The late answer of a call is waited for during `timeout_delay`, and no
+/// longer: an answer that keeps coming message by message does not hold the
+/// place of its connection in the pool beyond that.
+#[aerospike_macro::test]
+async fn a_late_answer_is_waited_for_no_longer_than_the_delay() {
+    let node = Fake::start("A1", Act::Code(2)).await;
+    let client = client(&[&node]).await;
+    // One message every 250 ms for four seconds, none of them the last.
+    let mut pieces = Vec::new();
+    for _ in 0..16 {
+        pieces.push(Piece::Wait(250));
+        pieces.push(Piece::Bytes(framed(&header(0, 0, 0))));
+    }
+    node.pieces(&pieces);
+
+    let mut policy = batch_budget(0, 200, 200, 0);
+    policy.base_policy.timeout_delay = 1000;
+    let read = BatchReadPolicy::default();
+    let mut ops: Vec<BatchOperation> =
+        (1..=2).map(|id| BatchOperation::read(&read, key(id), Bins::All)).collect();
+    client.batch(&policy, &mut ops).await.expect_err("the answer is late");
+    let nodes = client.nodes();
+    assert_eq!(nodes[0].pool_gauges().recovering, 1, "the late answer is not waited for");
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let gauges = nodes[0].pool_gauges();
+    assert_eq!((gauges.recovering, gauges.total), (0, 0), "the late answer is still waited for");
+}
