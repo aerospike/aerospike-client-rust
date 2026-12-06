@@ -531,6 +531,10 @@
     transaction did not take `sleep_multiplier` from the policy of the write: its retries slept a
     constant time where the caller had asked for a growing one. It takes it now, as the commands of
     `commit` and `abort` already did.
+  * [CLIENT-6206] While the metrics policy changed, a command could be sampled by the range of the
+    old sampler and the threshold of the new one, a fraction that neither policy asked for: from 1
+    in 10 to 500 in 1000, such a command was always recorded. A command is now sampled by one
+    sampler or the other.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

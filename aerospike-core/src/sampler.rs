@@ -28,6 +28,7 @@
 
 #[cfg(test)]
 use crate::xor_shift::XorShift;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A probability sampler.
 ///
@@ -101,11 +102,9 @@ impl Sampler {
     }
 
     /// Whether a command with this draw is recorded by a sampler of
-    /// `threshold` in `range`. The one place the decision is made: a node
-    /// keeps the two numbers apart from the `Sampler` and asks here.
+    /// `threshold` in `range`. The one place the decision is made.
     ///
-    /// A `range` of 0 records nothing. No constructor gives one, but a node
-    /// reads its two numbers one after the other while a policy changes.
+    /// A `range` of 0 records nothing. No constructor gives one.
     #[must_use]
     pub(crate) const fn takes(range: u64, threshold: u64, draw: u64) -> bool {
         range != 0 && draw % range < threshold
@@ -116,6 +115,56 @@ impl Sampler {
     #[cfg(test)]
     pub(crate) const fn should_sample(&self, rand: &mut XorShift) -> bool {
         Self::takes(self.range, self.threshold, rand.next_u64())
+    }
+}
+
+/// The sampler of a node: read by every command, replaced when the metrics
+/// policy changes. A reader gets the two numbers of one sampler, never the
+/// range of one and the threshold of another.
+///
+/// The count is odd while the numbers are being written. A reader that saw
+/// an odd count, or another count after the numbers than before them, reads
+/// again; a change of policy is rare, so it almost never does.
+#[derive(Debug)]
+pub(crate) struct SharedSampler {
+    writes: AtomicU64,
+    range: AtomicU64,
+    threshold: AtomicU64,
+    /// One writer at a time.
+    writer: std::sync::Mutex<()>,
+}
+
+impl SharedSampler {
+    pub(crate) const fn new(sampler: Sampler) -> Self {
+        SharedSampler {
+            writes: AtomicU64::new(0),
+            range: AtomicU64::new(sampler.range),
+            threshold: AtomicU64::new(sampler.threshold),
+            writer: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn set(&self, sampler: Sampler) {
+        let _one = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.range.store(sampler.range, Ordering::SeqCst);
+        self.threshold.store(sampler.threshold, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn get(&self) -> Sampler {
+        loop {
+            let before = self.writes.load(Ordering::SeqCst);
+            let range = self.range.load(Ordering::SeqCst);
+            let threshold = self.threshold.load(Ordering::SeqCst);
+            if before % 2 == 0 && self.writes.load(Ordering::SeqCst) == before {
+                return Sampler { range, threshold };
+            }
+            std::hint::spin_loop();
+        }
     }
 }
 
