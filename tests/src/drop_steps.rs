@@ -26,11 +26,15 @@ use std::time::Duration;
 
 use aerospike::operations;
 use aerospike::{
-    as_bin, as_key, BatchOperation, BatchPolicy, BatchWritePolicy, Client, ClientResultCode,
-    Concurrency, Key, Txn, TxnRollPolicy, TxnState, TxnVerifyPolicy, WritePolicy,
+    as_bin, as_key, BatchOperation, BatchPolicy, BatchWritePolicy, Bins, Client,
+    ClientResultCode, Concurrency, Key, ReadPolicy, ResultCode, Txn, TxnRollPolicy, TxnState,
+    TxnVerifyPolicy, WritePolicy,
 };
 
-use super::retry_steps::{batch_budget, budget, client, client_policy, halves, is, Act, Fake, Reply};
+use super::retry_steps::{
+    batch_budget, budget, client, client_policy, framed, halves, header, is, Act, Fake, Piece,
+    Reply,
+};
 
 /// Runs `call` for this long and drops it. Panics when the call ends first.
 async fn dropped_after<T>(millis: u64, call: impl Future<Output = T>) {
@@ -225,4 +229,48 @@ fn a_call_dropped_outside_a_runtime_does_not_panic() {
     runtime.block_on(async {
         assert_eq!(client.metrics().connections_in_use, 0, "the connection is not closed");
     });
+}
+
+/// A read whose future is dropped in the middle of the head of its answer:
+/// the connection is read on from the byte the read had reached, to the end
+/// of that answer, and the next command gets its own answer.
+#[aerospike_macro::test]
+async fn a_read_dropped_in_the_head_of_its_answer_does_not_leave_its_connection() {
+    // The answer: a record of generation 1 with 41 bytes of bins. Its last
+    // 30 bytes read as the answer to a read, a record of generation 7.
+    let mut record = header(0, 0, 0);
+    record[6..10].copy_from_slice(&7u32.to_be_bytes());
+    let mut body = header(0, 0, 0);
+    body[6..10].copy_from_slice(&1u32.to_be_bytes());
+    body.extend_from_slice(&[0u8; 11]);
+    body.extend_from_slice(&framed(&record));
+    let answer = framed(&body);
+    assert_eq!(answer.len(), 71);
+
+    for cut in 1..30 {
+        let node = Fake::start("A1", Act::Code(2)).await;
+        let client = client(&[&node]).await;
+        node.pieces(&[
+            Piece::Bytes(answer[..cut].to_vec()),
+            Piece::Wait(500),
+            Piece::Bytes(answer[cut..41].to_vec()),
+            Piece::Wait(500),
+            Piece::Bytes(answer[41..].to_vec()),
+        ]);
+        let mut read = ReadPolicy::default();
+        read.base_policy.max_retries = 0;
+        read.base_policy.total_timeout = 5000;
+        read.base_policy.socket_timeout = 5000;
+        read.base_policy.timeout_delay = 2000;
+        dropped_after(200, client.get(&read, &key(1), Bins::All)).await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        read.base_policy.timeout_delay = 0;
+        let error = client.get(&read, &key(3), Bins::All).await.expect_err("the node has no such record");
+        assert_eq!(
+            error.server_result_code(),
+            Some(ResultCode::KeyNotFoundError),
+            "cut after {cut} byte(s): {error:?}"
+        );
+    }
 }

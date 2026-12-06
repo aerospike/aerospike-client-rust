@@ -228,6 +228,11 @@ pub struct Connection {
     /// transition resets it. Not a per-command total — see
     /// [`bytes_received`](Self::bytes_received) for that.
     bytes_read: usize,
+    /// The bytes a read that is still running has taken off the socket.
+    /// They are added to `bytes_read` when the read returns. A read whose
+    /// future is dropped does not return: the count stays here, where the
+    /// recovery of the connection finds it.
+    reading: usize,
 
     /// Bytes actually read from the socket since the current command started
     /// (its `flush`), across all read phases, **including** bytes read before
@@ -488,6 +493,7 @@ impl Connection {
             addr,
             buffer: Buffer::new(policy.buffer_reclaim_threshold),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
             bytes_sent: 0,
             conn: stream,
@@ -599,6 +605,7 @@ impl Connection {
             addr,
             buffer: Buffer::new(policy.buffer_reclaim_threshold),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
             bytes_sent: 0,
             conn: stream,
@@ -637,6 +644,7 @@ impl Connection {
             addr: "127.0.0.1:0".into(),
             buffer: Buffer::new(policy.buffer_reclaim_threshold),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
@@ -715,11 +723,13 @@ impl Connection {
     pub(crate) const fn set_state(&mut self, state: ConnectionState) {
         self.state = state;
         self.bytes_read = 0;
+        self.reading = 0;
     }
 
     pub(crate) const fn reset_state(&mut self) {
         self.state = ConnectionState::Ready;
         self.bytes_read = 0;
+        self.reading = 0;
         // `bytes_received` is deliberately left alone: parsers call this as
         // their last step and the metrics code reads the total *after* the
         // parse returns. The next command's `flush` clears it.
@@ -905,13 +915,13 @@ impl Connection {
         self.buffer.resize_buffer(size + pos)?;
 
         let timeout = self.deadline();
-        let mut got = 0usize;
         let read_result = io_with_timeout!(
             self,
             timeout,
             self.conn
-                .read_counted(&mut self.buffer.data_buffer[pos..], &mut got)
+                .read_counted(&mut self.buffer.data_buffer[pos..], &mut self.reading)
         );
+        let got = std::mem::take(&mut self.reading);
         // Exact on every outcome. `bytes_read` advancing by the partial count
         // is also what lets timeout recovery resume from the right offset
         // (`ConnectionRecovery` reads `total - bytes_read` more).
@@ -965,8 +975,8 @@ impl Connection {
         self.state = ConnectionState::ReadingBody(buf.len());
 
         let timeout = self.deadline();
-        let mut got = 0usize;
-        let res = io_with_timeout!(self, timeout, self.conn.read_counted(buf, &mut got));
+        let res = io_with_timeout!(self, timeout, self.conn.read_counted(buf, &mut self.reading));
+        let got = std::mem::take(&mut self.reading);
         self.bytes_read += got;
         self.bytes_received += got;
 
@@ -1151,8 +1161,12 @@ impl Connection {
     // reads the rest of the message to empty the connection buffer
     // before returning the connection back to the pool.
     async fn drain(&mut self, limit: usize, timeout: Duration) -> Result<()> {
-        let mut got = 0usize;
-        let res = io_with_timeout!(self, timeout, self.conn.discard_counted(limit, &mut got));
+        let res = io_with_timeout!(
+            self,
+            timeout,
+            self.conn.discard_counted(limit, &mut self.reading)
+        );
+        let got = std::mem::take(&mut self.reading);
         self.bytes_read += got;
         self.bytes_received += got;
         match res {
@@ -1307,12 +1321,12 @@ impl<'a> BufferedConn<'a> {
         self.conn.refresh();
 
         let deadline = self.conn.deadline();
-        let mut got = 0usize;
         let read_result = io_with_timeout!(
             self.conn,
             deadline,
-            self.conn.conn.read_counted(&mut self.cache, &mut got)
+            self.conn.conn.read_counted(&mut self.cache, &mut self.conn.reading)
         );
+        let got = std::mem::take(&mut self.conn.reading);
         // Exact on every outcome (see `Netsocket::read_counted`).
         self.limit -= got;
         self.conn.bytes_read += got;
@@ -1351,12 +1365,12 @@ impl<'a> BufferedConn<'a> {
             return Ok(());
         }
 
-        let mut got = 0usize;
         let res = io_with_timeout!(
             self.conn,
             timeout,
-            self.conn.conn.discard_counted(self.limit, &mut got)
+            self.conn.conn.discard_counted(self.limit, &mut self.conn.reading)
         );
+        let got = std::mem::take(&mut self.conn.reading);
         self.limit -= got;
         self.bytes_read += got;
         self.conn.bytes_read += got;
@@ -1510,6 +1524,9 @@ pub struct ConnectionRecovery<'a> {
 
 impl<'a> ConnectionRecovery<'a> {
     pub const fn new(conn: &'a mut Connection) -> Self {
+        // What a read that was dropped had taken off the socket.
+        conn.bytes_read += conn.reading;
+        conn.reading = 0;
         let compressed_msg = conn.compressed_stream_body;
         Self {
             conn,
@@ -2024,6 +2041,7 @@ mod liveness_probe_tests {
             addr: "127.0.0.1:0".into(),
             buffer: Buffer::new(0),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
@@ -2117,6 +2135,7 @@ mod tests_eof_loopback {
             addr: "127.0.0.1:0".into(),
             buffer: Buffer::new(0),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
@@ -2552,6 +2571,7 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             addr: addr.to_string(),
             buffer: Buffer::new(0),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
             bytes_sent: 0,
             conn: Netsocket::Tls(tls),

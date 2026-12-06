@@ -111,6 +111,15 @@ pub(super) enum Reply {
     Stall,
 }
 
+/// A piece of an answer that a fake sends as it is, whatever the command.
+#[derive(Clone, Debug)]
+pub(super) enum Piece {
+    /// These bytes.
+    Bytes(Vec<u8>),
+    /// Nothing for this many milliseconds.
+    Wait(u64),
+}
+
 /// How a fake answers one query or scan.
 #[derive(Clone, Debug)]
 pub(super) enum Stream {
@@ -289,6 +298,26 @@ struct Script {
     batches: VecDeque<Vec<Reply>>,
     /// The number of rows of each batch received, in order.
     batch_rows: Vec<usize>,
+    /// The answers to the next commands of any kind, piece by piece. They
+    /// come before every other answer.
+    pieces: VecDeque<Vec<Piece>>,
+    /// The same for the next info commands.
+    info_pieces: VecDeque<Vec<Piece>>,
+}
+
+/// Sends an answer piece by piece. `false` when the client is gone.
+async fn send_pieces(sock: &mut tokio::net::TcpStream, pieces: Vec<Piece>) -> bool {
+    for piece in pieces {
+        match piece {
+            Piece::Bytes(bytes) => {
+                if sock.write_all(&bytes).await.is_err() {
+                    return false;
+                }
+            }
+            Piece::Wait(millis) => tokio::time::sleep(Duration::from_millis(millis)).await,
+        }
+    }
+    true
 }
 
 /// A server on the loopback that answers the tend from a table and every
@@ -384,6 +413,17 @@ impl Fake {
                         if sock.read_exact(&mut payload).await.is_err() {
                             return;
                         }
+                        let info_pieces = if proto[1] == 1 {
+                            script.lock().unwrap().info_pieces.pop_front()
+                        } else {
+                            None
+                        };
+                        if let Some(pieces) = info_pieces {
+                            if !send_pieces(&mut sock, pieces).await {
+                                return;
+                            }
+                            continue;
+                        }
                         let out = if proto[1] == 1 {
                             let text = String::from_utf8_lossy(&payload).into_owned();
                             let mut body = String::new();
@@ -406,6 +446,13 @@ impl Fake {
                         } else {
                             let timeout = u32::from_be_bytes(payload[14..18].try_into().unwrap());
                             seen.lock().unwrap().push(Seen { at: Instant::now(), timeout, kind: kind_of(&payload) });
+                            let pieces = script.lock().unwrap().pieces.pop_front();
+                            if let Some(pieces) = pieces {
+                                if !send_pieces(&mut sock, pieces).await {
+                                    return;
+                                }
+                                continue;
+                            }
                             if kind_of(&payload) == "query" {
                                 let rows = {
                                     let mut script = script.lock().unwrap();
@@ -624,6 +671,12 @@ impl Fake {
     /// The answer to the next batch that has none yet.
     pub(super) fn batch(&self, rows: &[Reply]) -> &Self {
         self.script.lock().unwrap().batches.push_back(rows.to_vec());
+        self
+    }
+
+    /// Answers the next command, of any kind, with these pieces.
+    pub(super) fn pieces(&self, pieces: &[Piece]) -> &Self {
+        self.script.lock().unwrap().pieces.push_back(pieces.to_vec());
         self
     }
 

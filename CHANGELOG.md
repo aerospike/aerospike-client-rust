@@ -467,6 +467,10 @@
   * [CLIENT-6188] With `timeout_delay` set, dropping the future of a call where no Tokio runtime
     runs (a future kept after `block_on` returned, or dropped by a plain thread) panicked: the
     connection was handed to a task that could not be started. The connection is closed there.
+  * [CLIENT-6189] With `timeout_delay` set, a read whose future was dropped in the middle of
+    its answer lost count of the bytes it had taken. The connection was read on from the wrong
+    place, went back to the pool in the middle of the answer, and the next command on it could
+    return the record of another key. The count is kept now.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
