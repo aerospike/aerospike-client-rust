@@ -134,14 +134,60 @@ impl NodeFailure {
         if reply_lost {
             return Self::TopKStopped;
         }
-        match err.kind() {
-            // Failed before sending, or a plain query/scan reply failed: retry.
-            ErrorKind::Timeout | ErrorKind::Io(_) | ErrorKind::Connection => Self::Retry,
-            ErrorKind::StreamTerminated => Self::Terminated,
-            // A server rejection (212, 22, ...): other nodes' rows would be partial.
-            _ if is_top_k => Self::TopKStopped,
-            _ => Self::Fatal,
+        if matches!(err.kind(), ErrorKind::StreamTerminated) {
+            return Self::Terminated;
         }
+        // The node's own answer decides, wherever it stands under the
+        // wrapper of the command loop. That loop wraps every failure a
+        // single-record command would try again as a timeout, a
+        // `DEVICE_OVERLOAD` or a `KEY_BUSY` among them, and a query does
+        // not go on after those.
+        let another = match Self::server_code(err) {
+            // A Top-K goes on only after the server's timeout: any other
+            // rejection would leave the rows of the other nodes partial.
+            Some(code) if is_top_k => code == ResultCode::Timeout,
+            Some(code) => Self::another_round_after(code),
+            // Failed before sending, or the reply was not read.
+            None => matches!(
+                err.kind(),
+                ErrorKind::Timeout | ErrorKind::Io(_) | ErrorKind::Connection
+            ),
+        };
+        if another {
+            Self::Retry
+        } else if is_top_k {
+            Self::TopKStopped
+        } else {
+            Self::Fatal
+        }
+    }
+
+    /// Whether a query goes on to another round after a node answered its
+    /// request with this result code. The codes are the ones the Java client
+    /// goes on after (`PartitionTracker.shouldRetry`), and the code of a node
+    /// that does not serve a partition. Any other code ends the query: asking
+    /// again would get the same answer, or, for `DEVICE_OVERLOAD` and
+    /// `KEY_BUSY`, add to the load that caused it.
+    const fn another_round_after(code: ResultCode) -> bool {
+        matches!(
+            code,
+            ResultCode::Timeout
+                | ResultCode::IndexNotFound
+                | ResultCode::IndexNotReadable
+                | ResultCode::PartitionUnavailable
+        )
+    }
+
+    /// The result code of the server in `err` or in its causes.
+    fn server_code(err: &Error) -> Option<ResultCode> {
+        let mut next = Some(err);
+        while let Some(error) = next {
+            if let ErrorKind::Server { rc, .. } = error.kind() {
+                return Some(*rc);
+            }
+            next = error.cause();
+        }
+        None
     }
 }
 
@@ -2554,6 +2600,14 @@ impl Client {
                                 NodeFailure::Fatal => {
                                     failed = true;
                                     tracker.partition_error();
+                                    // The caller gets the node's answer,
+                                    // not the timeout the command loop
+                                    // wraps a `KEY_BUSY` in.
+                                    let e = if matches!(e.kind(), ErrorKind::Timeout) {
+                                        e.into_cause().unwrap_or_else(|e| e)
+                                    } else {
+                                        e
+                                    };
                                     err_sink.fatal(e).await;
                                 }
                                 // One error to the app, no rows from other
@@ -4205,6 +4259,67 @@ mod top_k_execution_tests {
             NodeFailure::classify(false, false, &Error::stream_terminated(None)),
             NodeFailure::Terminated
         );
+    }
+
+    /// The node's own code decides, under the wrapper of the command loop
+    /// or without it: the codes the Java client goes on after, and no
+    /// other.
+    #[test]
+    fn a_query_goes_on_after_the_codes_the_java_client_goes_on_after() {
+        for rc in [
+            ResultCode::Timeout,
+            ResultCode::IndexNotFound,
+            ResultCode::IndexNotReadable,
+            ResultCode::PartitionUnavailable,
+        ] {
+            assert_eq!(NodeFailure::classify(false, false, &server(rc)), NodeFailure::Retry);
+            assert_eq!(
+                NodeFailure::classify(false, false, &wrapped(server(rc))),
+                NodeFailure::Retry
+            );
+        }
+        for rc in [
+            ResultCode::DeviceOverload,
+            ResultCode::KeyBusy,
+            ResultCode::ParameterError,
+        ] {
+            assert_eq!(NodeFailure::classify(false, false, &server(rc)), NodeFailure::Fatal);
+            assert_eq!(
+                NodeFailure::classify(false, false, &wrapped(server(rc))),
+                NodeFailure::Fatal
+            );
+            assert_eq!(
+                NodeFailure::classify(true, false, &wrapped(server(rc))),
+                NodeFailure::TopKStopped
+            );
+        }
+        // A Top-K goes on after the server's timeout alone.
+        assert_eq!(
+            NodeFailure::classify(true, false, &wrapped(server(ResultCode::Timeout))),
+            NodeFailure::Retry
+        );
+        assert_eq!(
+            NodeFailure::classify(true, false, &server(ResultCode::IndexNotFound)),
+            NodeFailure::TopKStopped
+        );
+    }
+
+    #[test]
+    fn the_codes_another_round_follows() {
+        for code in 0..=255u8 {
+            let code = ResultCode::from(code);
+            assert_eq!(
+                NodeFailure::another_round_after(code),
+                [
+                    ResultCode::Timeout,
+                    ResultCode::PartitionUnavailable,
+                    ResultCode::IndexNotFound,
+                    ResultCode::IndexNotReadable
+                ]
+                .contains(&code),
+                "{code:?}"
+            );
+        }
     }
 
     #[test]

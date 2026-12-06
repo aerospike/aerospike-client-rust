@@ -32,7 +32,12 @@ use futures::StreamExt;
 use super::retry_steps::{client, split, Act, Asked, Fake, Row, Stream};
 
 const PARAMETER_ERROR: u8 = 4;
+const TIMEOUT: u8 = 9;
 const PARTITION_UNAVAILABLE: u8 = 11;
+const KEY_BUSY: u8 = 14;
+const DEVICE_OVERLOAD: u8 = 18;
+const INDEX_NOTFOUND: u8 = 201;
+const INDEX_NOTREADABLE: u8 = 203;
 
 /// A policy with this many rounds after the first and no sleep between them.
 fn rounds(max_retries: usize) -> QueryPolicy {
@@ -267,6 +272,42 @@ async fn a_query_whose_node_task_died_ends_and_is_not_done() {
     assert_eq!(node.queries().len(), 1, "the node was asked again");
     let cursor = handle.partition_filter().expect("the query is over");
     assert!(!cursor.done(), "one record of five was read and the cursor says done");
+}
+
+/// A node ends its answer with a result code. After the server's timeout,
+/// an index that is not there or not ready yet, and a partition it does not
+/// serve, another round asks again and the query gives every record. Any
+/// other code ends the query with that error: a node that is overloaded is
+/// not asked again.
+#[aerospike_macro::test]
+async fn a_query_goes_on_after_some_codes_and_ends_with_the_others() {
+    for (code, goes_on) in [
+        (TIMEOUT, true),
+        (INDEX_NOTFOUND, true),
+        (INDEX_NOTREADABLE, true),
+        (PARTITION_UNAVAILABLE, true),
+        (KEY_BUSY, false),
+        (DEVICE_OVERLOAD, false),
+        (PARAMETER_ERROR, false),
+    ] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        node.hold(3, 2);
+        node.stream(Stream::Rows(vec![Row::Record(3, 1), Row::End(code)]));
+        let client = client(&[&node]).await;
+        let outcome = run(&client, &rounds(2), PartitionFilter::by_range(0, 16)).await;
+        if goes_on {
+            assert!(outcome.errors.is_empty(), "code {code}: {:?}", outcome.errors);
+            assert_eq!(outcome.records, [(3, 1), (3, 2)], "code {code}");
+            assert!(outcome.cursor.done(), "code {code}");
+            assert_eq!(node.queries().len(), 2, "code {code}");
+        } else {
+            assert_eq!(outcome.errors.len(), 1, "code {code}: {:?}", outcome.errors);
+            assert_eq!(outcome.errors[0].result_code(), i32::from(code), "code {code}");
+            assert_eq!(outcome.records, [(3, 1)], "code {code}");
+            assert!(!outcome.cursor.done(), "code {code}");
+            assert_eq!(node.queries().len(), 1, "code {code}: the node was asked again");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

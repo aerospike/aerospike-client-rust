@@ -406,6 +406,13 @@
     such request came back empty, so the records were right and the work was not. A node that
     returns fewer records than its share is now left out of the pages that follow, as in the
     Java client.
+  * [CLIENT-6174] A query or a scan asked a node again, round after round, when the node had
+    answered `DEVICE_OVERLOAD` or `KEY_BUSY`, and gave up at once on `INDEX_NOTFOUND` and
+    `INDEX_NOTREADABLE`, which an index that is still being built answers. It is now the other
+    way round, as in the Java client: another round follows a timeout, a node that cannot be
+    reached, `INDEX_NOTFOUND`, `INDEX_NOTREADABLE` and a partition the node does not serve; any
+    other answer ends the query with the node's own error, and its cursor is not done. A Top-K
+    query goes on after the server's timeout alone, as before.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code
