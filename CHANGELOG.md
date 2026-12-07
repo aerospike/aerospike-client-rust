@@ -588,8 +588,12 @@
     the client was made with as the old one; it now gives the current one. With external
     authentication a login also sends the password itself, and that one stayed the password the
     client was made with after a change, so every later login was sent the new hash beside the old
-    password; it is now the changed one too. The hash is no longer printed in the `Debug` output of
-    a node.
+    password; it is now the changed one too. Server 8.2 keeps no password of a directory user
+    and refuses the change, so this last case cannot happen there: the change keeps the client in
+    step with the Java client. The codes a server with LDAP answers a login with had no name, and
+    a wrong directory password read "Unknown server error code: 93"; `ResultCode` now has
+    `LdapNotEnabled` (90), `LdapSetup` (91), `LdapTlsSetup` (92), `LdapAuthentication` (93) and
+    `LdapQuery` (94). The hash is no longer printed in the `Debug` output of a node.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

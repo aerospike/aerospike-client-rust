@@ -216,6 +216,22 @@ pub enum ResultCode {
     /// Quota exceeded.
     QuotaExceeded,
 
+    /// An external login was sent to a server that has no LDAP configured.
+    LdapNotEnabled,
+
+    /// The server could not set up its connection to the LDAP server.
+    LdapSetup,
+
+    /// The server could not set up TLS to the LDAP server.
+    LdapTlsSetup,
+
+    /// The LDAP server refused the user or the password of an external
+    /// login.
+    LdapAuthentication,
+
+    /// The server's query to the LDAP server failed.
+    LdapQuery,
+
     /// A user defined function returned an error code.
     UdfBadResponse,
 
@@ -342,6 +358,11 @@ impl ResultCode {
             81 => ResultCode::RoleViolation,
             82 => ResultCode::NotAllowlisted,
             83 => ResultCode::QuotaExceeded,
+            90 => ResultCode::LdapNotEnabled,
+            91 => ResultCode::LdapSetup,
+            92 => ResultCode::LdapTlsSetup,
+            93 => ResultCode::LdapAuthentication,
+            94 => ResultCode::LdapQuery,
             100 => ResultCode::UdfBadResponse,
             150 => ResultCode::BatchDisabled,
             151 => ResultCode::BatchMaxRequestsExceeded,
@@ -444,6 +465,11 @@ impl ResultCode {
             ResultCode::RoleViolation => String::from("Role violation"),
             ResultCode::NotAllowlisted => String::from("Command not allowlisted"),
             ResultCode::QuotaExceeded => String::from("Quota exceeded"),
+            ResultCode::LdapNotEnabled => String::from("LDAP not enabled"),
+            ResultCode::LdapSetup => String::from("LDAP setup error"),
+            ResultCode::LdapTlsSetup => String::from("LDAP TLS setup error"),
+            ResultCode::LdapAuthentication => String::from("LDAP authentication error"),
+            ResultCode::LdapQuery => String::from("LDAP query error"),
             ResultCode::UdfBadResponse => String::from("Udf returned error"),
             ResultCode::BatchDisabled => String::from("Batch functionality has been disabled"),
             ResultCode::BatchMaxRequestsExceeded => {
@@ -536,6 +562,11 @@ impl From<ResultCode> for u8 {
             ResultCode::RoleViolation => 81,
             ResultCode::NotAllowlisted => 82,
             ResultCode::QuotaExceeded => 83,
+            ResultCode::LdapNotEnabled => 90,
+            ResultCode::LdapSetup => 91,
+            ResultCode::LdapTlsSetup => 92,
+            ResultCode::LdapAuthentication => 93,
+            ResultCode::LdapQuery => 94,
             ResultCode::UdfBadResponse => 100,
             ResultCode::BatchDisabled => 150,
             ResultCode::BatchMaxRequestsExceeded => 151,
@@ -817,6 +848,17 @@ mod tests {
             ResultCode::InvalidEncoding.to_string(),
             "Invalid UTF-8 encoding"
         );
+    }
+
+    /// The codes a server with LDAP answers a login with have names, and
+    /// keep their numbers.
+    #[test]
+    fn the_ldap_codes_have_names() {
+        for code in 90u8..=94 {
+            let name: String = ResultCode::from(code).into();
+            assert!(name.starts_with("LDAP"), "{code}: {name}");
+            assert_eq!(u8::from(ResultCode::from(code)), code);
+        }
     }
 
     #[test]
