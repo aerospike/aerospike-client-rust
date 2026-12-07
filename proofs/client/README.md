@@ -388,8 +388,10 @@ tests named `txn::` are in `tests/src/txn.rs` and run against a server
 | No roll back follows a mark that may have been taken: over any four calls of commit and abort, with any outcome of every step, and the transaction is never both committed and rolled back | `no_roll_back_follows_a_commit_that_may_have_been_applied` |
 | After a commit in doubt only a commit goes on, it sends the mark again without a new verify, and the doubt stays until the server answers that it committed or aborted | `a_commit_in_doubt_is_settled_only_by_the_server`, test `txn_steps::a_mark_that_may_have_been_taken_leaves_only_the_commit` |
 | A mark that failed with no doubt leaves the transaction as it was, so that it can be aborted | `a_mark_that_failed_in_doubt_closes_the_way_to_an_abort`, the same test |
-| A command starts only in an open transaction that no commit and no abort is working on; a commit or an abort starts only when none is running and no command is | `a_command_and_an_end_start_only_when_they_may` |
-| Commands, commits and aborts that start and end in any order never overlap | `no_end_runs_beside_a_command` (any six steps) |
+| A command starts only in an open transaction that no commit and no abort is working on; a commit or an abort starts only when none is running, no command is, and no task of a dropped batch is still stopping; the one refusal it waits out is for such tasks, with nothing else in its way | `a_command_and_an_end_start_only_when_they_may` |
+| Commands, commits and aborts that start and end in any order never overlap, also when a batch is dropped with any number of its tasks alive | `no_end_runs_beside_a_command` (any six steps) |
+| A dropped batch moves its tasks from the commands that run to the tasks that are stopping and loses none | `a_dropped_batch_loses_none_of_its_tasks`, test `a_task_told_to_stop_holds_an_end_back_until_it_has_stopped` |
+| A commit or an abort made right after a batch asked at once was dropped, with no wait between the two, waits for the tasks of the batch and is not refused; a task that ended before the drop is not counted twice; a task that does not stop is waited for no longer than the total timeout of the roll | tests `drop_steps::a_transaction_is_ended_at_once_after_its_batch_was_dropped`, `an_end_waits_for_the_tasks_of_a_dropped_batch` |
 | What a commit and an abort do in each state, and what a failed mark leaves, as the Java client | tests `the_plans_are_the_java_clients`, `a_failed_mark_leaves_the_state_the_java_client_leaves`, `a_command_and_an_end_keep_each_other_out` |
 | A commit or an abort called while a command of the transaction is running is refused and sends nothing; so is a command, a second commit or an abort while a commit is running; a command whose future was dropped holds nothing back | tests `txn_steps::a_commit_or_an_abort_waits_for_the_commands_that_are_running`, `nothing_starts_in_a_transaction_that_is_being_committed`, `a_command_that_was_dropped_does_not_hold_the_commit_back`, `the_guards_give_back_what_they_took` |
 | The steps of a commit and of an abort and their order; the writes of one node are rolled in one batch | tests `txn_steps::a_commit_and_an_abort_send_their_steps_in_order`, `the_writes_of_one_node_are_rolled_in_one_batch` |
@@ -406,7 +408,8 @@ they took. The 19 mutants of what Kani states each fail their harness.
 
 Three things are as they were, on purpose, and are listed in `PROOFS_TODO.md`. A commit or an
 abort is refused beside a running command, it does not wait for it: the caller decides whether
-to wait or to give the command up. A command whose future was dropped after its request was
+to wait or to give the command up. (The tasks of a batch the caller dropped are not such a
+command: the caller has nothing to wait for them with, so the commit and the abort do.) A command whose future was dropped after its request was
 sent is no longer counted, and its write is not among the writes of the transaction, as before:
 the server holds that record until the transaction's deadline. And a transaction whose roll
 forward failed is committed; a second commit sends nothing and the server finishes the roll, as

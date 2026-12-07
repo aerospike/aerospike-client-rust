@@ -124,8 +124,12 @@ pub struct Phase {
     pub state: TxnState,
     /// A commit or an abort is running.
     pub ending: bool,
-    /// The commands that are running.
+    /// The commands that are running, each held by a caller.
     pub running: u32,
+    /// The tasks of batches their callers dropped, told to stop and not
+    /// stopped yet. No caller holds them, so no caller can wait for them:
+    /// a commit or an abort does.
+    pub stopping: u32,
 }
 
 /// Why a command, a commit or an abort may not start.
@@ -137,11 +141,14 @@ pub enum Refusal {
     Ending,
     /// Commands of the transaction are running.
     Running,
+    /// Tasks of a batch its caller dropped have not stopped yet. They stop
+    /// on their own: the commit or the abort waits for them.
+    Stopping,
 }
 
 impl Phase {
     pub const fn new() -> Self {
-        Self { state: TxnState::Open, ending: false, running: 0 }
+        Self { state: TxnState::Open, ending: false, running: 0, stopping: 0 }
     }
 
     /// A command starts: only in an open transaction that no commit and no
@@ -164,15 +171,40 @@ impl Phase {
         Self { running: self.running.saturating_sub(1), ..self }
     }
 
+    /// The caller of a batch dropped it while `alive` of its tasks were
+    /// still counted as commands: they are told to stop, and are counted as
+    /// stopping from here on.
+    // Only the batches of Tokio have tasks of their own.
+    #[cfg_attr(not(feature = "rt-tokio"), allow(dead_code))]
+    pub const fn abandon(self, alive: u32) -> Self {
+        let given_up = if alive > self.running { self.running } else { alive };
+        Self {
+            running: self.running - given_up,
+            stopping: self.stopping.saturating_add(given_up),
+            ..self
+        }
+    }
+
+    /// A task that was told to stop has stopped.
+    #[cfg_attr(not(feature = "rt-tokio"), allow(dead_code))]
+    pub const fn leave_stopping(self) -> Self {
+        Self { stopping: self.stopping.saturating_sub(1), ..self }
+    }
+
     /// A commit or an abort starts: one at a time, and with no command
     /// running. A command that is still running may register a write after
-    /// the writes were rolled, and that write would be left as it is.
+    /// the writes were rolled, and that write would be left as it is. The
+    /// same holds for a task that was told to stop and has not: the end
+    /// starts when the last of them has stopped.
     pub const fn enter_end(self) -> Result<Self, Refusal> {
         if self.ending {
             return Err(Refusal::Ending);
         }
         if self.running > 0 {
             return Err(Refusal::Running);
+        }
+        if self.stopping > 0 {
+            return Err(Refusal::Stopping);
         }
         Ok(Self { ending: true, ..self })
     }
@@ -248,6 +280,30 @@ mod tests {
         let full = Phase { running: u32::MAX, ..open };
         assert_eq!(full.enter_command(), Err(Refusal::Running));
         assert_eq!(open.leave_command(), open);
+    }
+
+    /// The tasks of a dropped batch hold an end back until the last has
+    /// stopped, and are told apart from the commands a caller still has.
+    #[test]
+    fn a_task_told_to_stop_holds_an_end_back_until_it_has_stopped() {
+        let open = Phase::new();
+        let three = open.enter_command().unwrap().enter_command().unwrap().enter_command().unwrap();
+        // Two tasks of a dropped batch, beside a command that goes on.
+        let dropped = three.abandon(2);
+        assert_eq!((dropped.running, dropped.stopping), (1, 2));
+        assert_eq!(dropped.enter_end(), Err(Refusal::Running));
+        let stopping = dropped.leave_command();
+        assert_eq!(stopping.enter_end(), Err(Refusal::Stopping));
+        assert_eq!(stopping.leave_stopping().enter_end(), Err(Refusal::Stopping));
+        let stopped = stopping.leave_stopping().leave_stopping();
+        assert_eq!(stopped, open);
+        assert!(stopped.enter_end().is_ok());
+
+        // A command starts beside tasks that are stopping: the transaction is open.
+        assert!(stopping.enter_command().is_ok());
+        // No more is given up than is running, and nothing stops twice.
+        assert_eq!(open.abandon(3), open);
+        assert_eq!(open.leave_stopping(), open);
     }
 }
 
@@ -405,12 +461,13 @@ mod proofs {
     }
 
     fn any_phase() -> Phase {
-        Phase { state: any_state(), ending: kani::any(), running: kani::any() }
+        Phase { state: any_state(), ending: kani::any(), running: kani::any(), stopping: kani::any() }
     }
 
     /// A command starts only in an open transaction that no commit and no
     /// abort is working on, and a commit or an abort only when none is
-    /// running and no command is. Neither changes the state.
+    /// running, no command is, and no task is stopping. Neither changes the
+    /// state.
     #[kani::proof]
     fn a_command_and_an_end_start_only_when_they_may() {
         let phase = any_phase();
@@ -419,6 +476,7 @@ mod proofs {
                 assert!(matches!(phase.state, TxnState::Open) && !phase.ending);
                 assert!(after.running == phase.running + 1);
                 assert!(after.state == phase.state && after.ending == phase.ending);
+                assert!(after.stopping == phase.stopping);
             }
             Err(refusal) => {
                 let full = phase.running == u32::MAX;
@@ -428,24 +486,54 @@ mod proofs {
         }
         match phase.enter_end() {
             Ok(after) => {
-                assert!(!phase.ending && phase.running == 0);
-                assert!(after.ending && after.running == 0 && after.state == phase.state);
+                assert!(!phase.ending && phase.running == 0 && phase.stopping == 0);
+                assert!(after.ending && after.running == 0 && after.stopping == 0);
+                assert!(after.state == phase.state);
             }
-            Err(_) => assert!(phase.ending || phase.running > 0),
+            // The one refusal an end waits out is for tasks that are
+            // stopping, with nothing else in its way.
+            Err(refusal) => {
+                assert!(phase.ending || phase.running > 0 || phase.stopping > 0);
+                assert!(
+                    matches!(refusal, Refusal::Stopping)
+                        == (!phase.ending && phase.running == 0 && phase.stopping > 0)
+                );
+            }
         }
     }
 
+    /// A dropped batch moves its tasks from the commands that run to the
+    /// tasks that are stopping, and loses none: the two counts together are
+    /// what they were. A task that stopped is taken from the second alone.
+    #[kani::proof]
+    fn a_dropped_batch_loses_none_of_its_tasks() {
+        let phase = any_phase();
+        let alive: u32 = kani::any();
+        kani::assume(alive <= phase.running);
+        kani::assume(phase.stopping <= u32::MAX - alive);
+        let after = phase.abandon(alive);
+        assert!(after.running == phase.running - alive);
+        assert!(after.stopping == phase.stopping + alive);
+        assert!(after.state == phase.state && after.ending == phase.ending);
+
+        let stopped = phase.leave_stopping();
+        assert!(stopped.running == phase.running);
+        assert!(stopped.stopping == phase.stopping.saturating_sub(1));
+    }
+
     /// Commands and ends that start and leave in any order never overlap: no
-    /// commit or abort is running while a command is. Over any six steps on
-    /// a new transaction, where only what entered leaves.
+    /// commit or abort is running while a command is, or while a task of a
+    /// dropped batch has not stopped. Over any six steps on a new
+    /// transaction, where only what entered leaves, and where a batch that
+    /// is dropped gives up any number of the commands that run.
     #[kani::proof]
     #[kani::unwind(7)]
     fn no_end_runs_beside_a_command() {
         let mut phase = Phase::new();
-        let (mut commands, mut ends) = (0u32, 0u32);
+        let (mut commands, mut ends, mut stopping) = (0u32, 0u32, 0u32);
         let mut step = 0;
         while step < 6 {
-            match kani::any::<u8>() % 4 {
+            match kani::any::<u8>() % 6 {
                 0 => {
                     if let Ok(after) = phase.enter_command() {
                         phase = after;
@@ -464,6 +552,19 @@ mod proofs {
                         ends += 1;
                     }
                 }
+                3 => {
+                    let alive: u32 = kani::any();
+                    kani::assume(alive <= commands);
+                    phase = phase.abandon(alive);
+                    commands -= alive;
+                    stopping += alive;
+                }
+                4 => {
+                    if stopping > 0 {
+                        phase = phase.leave_stopping();
+                        stopping -= 1;
+                    }
+                }
                 _ => {
                     if ends > 0 {
                         phase = phase.leave_end();
@@ -472,8 +573,9 @@ mod proofs {
                 }
             }
             assert!(ends <= 1);
-            assert!(!(ends == 1 && commands > 0));
+            assert!(!(ends == 1 && (commands > 0 || stopping > 0)));
             assert!(phase.running == commands && phase.ending == (ends == 1));
+            assert!(phase.stopping == stopping);
             step += 1;
         }
     }

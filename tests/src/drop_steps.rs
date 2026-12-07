@@ -291,6 +291,49 @@ async fn a_batch_asked_at_once_stops_when_it_is_dropped() {
     settled_after_its_drop(Concurrency::Parallel).await;
 }
 
+/// A caller that drops a batch asked at once and ends the transaction in the
+/// same breath, with no wait between the two: the tasks of the batch are
+/// told to stop and have not stopped yet. The commit and the abort wait for
+/// them, they are not refused for commands the caller no longer has.
+#[aerospike_macro::test]
+async fn a_transaction_is_ended_at_once_after_its_batch_was_dropped() {
+    for committed in [true, false] {
+        // The race is short: many tries, each on new nodes.
+        for round in 0..10 {
+            let case = format!("committed {committed}, round {round}");
+            let (even, odd) = halves().await;
+            let client = client(&[&even, &odd]).await;
+            let txn = Arc::new(Txn::new());
+            let mut policy = batch_budget(0, 5000, 5000, 0);
+            policy.concurrency = Concurrency::Parallel;
+            policy.base_policy.txn = Some(txn.clone());
+            for node in [&even, &odd] {
+                node.then(Act::Deadline);
+                node.batch(&[Reply::Stall]);
+            }
+            let write = BatchWritePolicy::default();
+            let bin = as_bin!("a", 1);
+            let mut ops: Vec<BatchOperation> = (1..=8)
+                .map(|id| BatchOperation::write(&write, key(id), vec![operations::put(&bin)]))
+                .collect();
+            let (verify, roll) = once();
+
+            dropped_after(300, client.batch(&policy, &mut ops)).await;
+            for node in [&even, &odd] {
+                node.forget();
+                node.then(Act::Found);
+            }
+            if committed {
+                client.commit_with_policies(&verify, &roll, &txn).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(txn.state(), TxnState::Committed, "{case}");
+            } else {
+                client.abort_with_policy(&roll, &txn).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!(txn.state(), TxnState::Aborted, "{case}");
+            }
+        }
+    }
+}
+
 /// A batch of writes in a transaction that ran to its end leaves no doubt
 /// behind when it is over: what is told to the transaction for a batch that
 /// is dropped is not told for one that was answered.

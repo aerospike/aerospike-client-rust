@@ -4076,7 +4076,8 @@ impl Client {
         // One commit or abort at a time, and none beside a command of the
         // transaction: a write that is answered after the roll would be left
         // as it is. Held until this call is over or its future is dropped.
-        let _ending = txn.enter_end()?;
+        // The tasks of a batch the caller dropped are waited for.
+        let _ending = txn.wait_to_end(roll_policy.batch_policy.base_policy.total_timeout).await?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
         match commit_plan(txn.state()) {
@@ -4137,7 +4138,7 @@ impl Client {
         let roll_policy = roll_policy.as_ref();
 
         // As for a commit: one at a time, and none beside a command.
-        let _ending = txn.enter_end()?;
+        let _ending = txn.wait_to_end(roll_policy.batch_policy.base_policy.total_timeout).await?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
         match abort_plan(txn.state()) {

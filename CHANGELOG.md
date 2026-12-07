@@ -457,8 +457,9 @@
     (`Concurrency::Parallel`, the default, on Tokio) left the request of each node running in a
     task of its own: the writes were still sent and answered, their connections stayed in use,
     and inside a transaction a `commit` or an `abort` could start beside them. The tasks are now
-    stopped when the future is dropped, and each one counts as a command of its transaction for
-    as long as it runs.
+    stopped when the future is dropped, and none of them is left running beside a `commit` or an
+    `abort`: one made right after the drop waits until the tasks have stopped, for the total
+    timeout of the roll policy at most (a second when it is 0), and is refused after that.
   * [CLIENT-6187] A `Client` that was dropped without `close` kept its tend task, and with the
     task its nodes and their connections, until the process ended; a `close` whose future was
     dropped at the wrong moment did the same. The tend task and the watcher of the configuration

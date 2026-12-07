@@ -17,6 +17,7 @@ use crate::txn_rules::{Phase, Refusal};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use crate::errors::{Error, Result};
@@ -90,6 +91,12 @@ pub const COMMIT_FAILED_ABORT_MESSAGE: &str =
 /// Message of the error [`Client::commit`](crate::Client::commit) and
 /// [`Client::abort`](crate::Client::abort) return while a command of the
 /// transaction is still running.
+///
+/// A command whose future was dropped is not running. The node tasks of a
+/// dropped `Concurrency::Parallel` batch stop a moment after the drop, and
+/// the commit and the abort wait for them: they are refused with this
+/// message only when a task has not stopped within the total timeout of the
+/// roll policy (one second when that is 0).
 pub const COMMANDS_RUNNING_MESSAGE: &str =
     "Commit or abort not allowed while commands of this transaction are still running";
 
@@ -102,9 +109,21 @@ fn command_refused(refusal: Refusal) -> Error {
     Error::client_error(match refusal {
         Refusal::Ended => "Issuing commands to this transaction is forbidden because it has been ended by a commit or abort",
         Refusal::Ending => "Issuing commands to this transaction is forbidden because it is being committed or aborted",
-        Refusal::Running => "Issuing commands to this transaction is forbidden because too many of its commands are running",
+        Refusal::Running | Refusal::Stopping => "Issuing commands to this transaction is forbidden because too many of its commands are running",
     })
 }
+
+fn end_refused(refusal: Refusal) -> Error {
+    match refusal {
+        Refusal::Running | Refusal::Stopping => Error::txn_failed(COMMANDS_RUNNING_MESSAGE),
+        Refusal::Ending | Refusal::Ended => Error::txn_failed(END_RUNNING_MESSAGE),
+    }
+}
+
+/// How long a commit or an abort waits for the tasks of a dropped batch to
+/// stop when its policy has no total timeout. A task stops at its next
+/// wait, so the wait is short unless a hook of the caller blocks.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 /// A command of a transaction that is running. Dropped when the command is
 /// over, however it ended, and when its future is dropped.
@@ -115,6 +134,81 @@ impl Drop for Running {
     fn drop(&mut self) {
         let mut phase = lock(&self.0.phase);
         *phase = phase.leave_command();
+    }
+}
+
+/// The tasks of one batch whose nodes are asked at once, each from a task of
+/// its own. Each task is a command of the transaction while its batch is
+/// awaited. When the caller drops the batch the group is dropped with it:
+/// the tasks that have not ended are counted as stopping from then on, in
+/// one step with the drop, so a commit or an abort made right after it
+/// waits for them and is not refused.
+#[cfg(feature = "rt-tokio")]
+#[derive(Debug)]
+pub(crate) struct Group {
+    txn: Arc<Txn>,
+    state: Arc<GroupState>,
+}
+
+/// Read and changed only with the lock of the transaction's phase held.
+#[cfg(feature = "rt-tokio")]
+#[derive(Debug, Default)]
+struct GroupState {
+    /// The tasks of the group that have not ended.
+    alive: std::sync::atomic::AtomicU32,
+    /// The caller dropped the batch.
+    abandoned: AtomicBool,
+}
+
+/// One task of a [`Group`], counted in the transaction until it is dropped.
+#[cfg(feature = "rt-tokio")]
+#[derive(Debug)]
+pub(crate) struct Member {
+    txn: Arc<Txn>,
+    state: Arc<GroupState>,
+}
+
+#[cfg(feature = "rt-tokio")]
+impl Group {
+    pub(crate) fn new(txn: &Arc<Txn>) -> Self {
+        Self { txn: txn.clone(), state: Arc::default() }
+    }
+
+    /// A task of the batch starts. `None` when the transaction takes no
+    /// command, which the batch itself, a command of it, rules out.
+    pub(crate) fn enter(&self) -> Option<Member> {
+        let mut phase = lock(&self.txn.phase);
+        *phase = phase.enter_command().ok()?;
+        self.state.alive.fetch_add(1, Ordering::Relaxed);
+        drop(phase);
+        Some(Member { txn: self.txn.clone(), state: self.state.clone() })
+    }
+}
+
+#[cfg(feature = "rt-tokio")]
+impl Drop for Group {
+    fn drop(&mut self) {
+        let mut phase = lock(&self.txn.phase);
+        self.state.abandoned.store(true, Ordering::Relaxed);
+        *phase = phase.abandon(self.state.alive.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(feature = "rt-tokio")]
+impl Drop for Member {
+    fn drop(&mut self) {
+        let mut phase = lock(&self.txn.phase);
+        self.state.alive.fetch_sub(1, Ordering::Relaxed);
+        if self.state.abandoned.load(Ordering::Relaxed) {
+            *phase = phase.leave_stopping();
+            let stopped = phase.stopping == 0;
+            drop(phase);
+            if stopped {
+                self.txn.wake_ends();
+            }
+        } else {
+            *phase = phase.leave_command();
+        }
     }
 }
 
@@ -226,6 +320,9 @@ pub struct Txn {
     /// commands are: one lock, so that the three are read and changed
     /// together. The rules are `txn_rules::Phase`.
     phase: Mutex<Phase>,
+    /// The commits and aborts that wait for the tasks of a dropped batch to
+    /// stop. A waker is put here with the lock of the phase held.
+    end_waiters: Mutex<Vec<Waker>>,
     namespace: RwLock<Option<String>>,
     timeout: u32,
     pub(crate) deadline: AtomicI32,
@@ -279,6 +376,7 @@ impl Txn {
             reads: RwLock::new(HashMap::with_capacity(16)),
             writes: RwLock::new(HashMap::with_capacity(16)),
             phase: Mutex::new(Phase::new()),
+            end_waiters: Mutex::new(Vec::new()),
             namespace: RwLock::new(None),
             timeout: 0,
             deadline: AtomicI32::new(0),
@@ -299,6 +397,7 @@ impl Txn {
             reads: RwLock::new(HashMap::with_capacity(reads_capacity)),
             writes: RwLock::new(HashMap::with_capacity(writes_capacity)),
             phase: Mutex::new(Phase::new()),
+            end_waiters: Mutex::new(Vec::new()),
             namespace: RwLock::new(None),
             timeout: 0,
             deadline: AtomicI32::new(0),
@@ -343,14 +442,55 @@ impl Txn {
     /// A commit or an abort starts, and is the one that runs until the guard
     /// is dropped. Refused while a command of the transaction is running, or
     /// another commit or abort is.
+    // The client's calls wait for stopping tasks: `wait_to_end`.
+    #[cfg(test)]
     pub(crate) fn enter_end(self: &Arc<Self>) -> Result<Ending> {
         let mut phase = lock(&self.phase);
-        *phase = phase.enter_end().map_err(|refusal| match refusal {
-            Refusal::Running => Error::txn_failed(COMMANDS_RUNNING_MESSAGE),
-            Refusal::Ending | Refusal::Ended => Error::txn_failed(END_RUNNING_MESSAGE),
-        })?;
+        *phase = phase.enter_end().map_err(end_refused)?;
         drop(phase);
         Ok(Ending(self.clone()))
+    }
+
+    /// A commit or an abort starts, and is the one that runs until the guard
+    /// is dropped. It first waits for the tasks of a batch that its caller dropped: they
+    /// were told to stop, and the caller has nothing to wait for them with.
+    /// A command that a caller still runs is not waited for. The wait is at
+    /// most `total_timeout` (in milliseconds; a second when 0): after it the
+    /// call is refused as it is beside a running command.
+    pub(crate) async fn wait_to_end(self: &Arc<Self>, total_timeout: u32) -> Result<Ending> {
+        let entered = std::future::poll_fn(|cx| {
+            let mut phase = lock(&self.phase);
+            match phase.enter_end() {
+                Ok(after) => {
+                    *phase = after;
+                    Poll::Ready(Ok(()))
+                }
+                // With the lock of the phase held: the task that stops takes
+                // it before it wakes, so it finds this waker.
+                Err(Refusal::Stopping) => {
+                    lock(&self.end_waiters).push(cx.waker().clone());
+                    Poll::Pending
+                }
+                Err(refusal) => Poll::Ready(Err(end_refused(refusal))),
+            }
+        });
+        let limit = match total_timeout {
+            0 => STOP_WAIT,
+            millis => Duration::from_millis(u64::from(millis)),
+        };
+        match aerospike_rt::timeout(limit, entered).await {
+            Ok(entered) => entered.map(|()| Ending(self.clone())),
+            Err(_) => Err(end_refused(Refusal::Stopping)),
+        }
+    }
+
+    /// The last task that was stopping has stopped.
+    #[cfg(feature = "rt-tokio")]
+    fn wake_ends(&self) {
+        let waiters = std::mem::take(&mut *lock(&self.end_waiters));
+        for waiter in waiters {
+            waiter.wake();
+        }
     }
 
     /// Process the results of a record read. For internal use only.
@@ -614,6 +754,47 @@ mod tests {
         drop(ending);
         drop(txn.enter_command().expect("the end is over"));
         drop(txn.enter_end().expect("the command is over"));
+    }
+
+    /// The tasks of a batch are commands while the batch is awaited. Once it
+    /// is dropped, an end waits for the ones that have not stopped, and a
+    /// task that ended before the drop is not counted twice.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test]
+    async fn an_end_waits_for_the_tasks_of_a_dropped_batch() {
+        let txn = Arc::new(Txn::new());
+        let group = Group::new(&txn);
+        let (first, second, third) = (group.enter().unwrap(), group.enter().unwrap(), group.enter().unwrap());
+        // Awaited: a command like any other, and an end does not wait.
+        let err = txn.wait_to_end(5000).await.expect_err("the batch is awaited");
+        assert!(err.to_string().contains(COMMANDS_RUNNING_MESSAGE), "{err}");
+        drop(first);
+
+        // Dropped: the two that are left are stopping, with no step between.
+        drop(group);
+        let phase = *lock(&txn.phase);
+        assert_eq!((phase.running, phase.stopping), (0, 2));
+        let waiting = tokio::spawn({
+            let txn = txn.clone();
+            async move { txn.wait_to_end(5000).await.map(drop) }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the end did not wait");
+        drop(second);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the end did not wait for the last task");
+        drop(third);
+        waiting.await.unwrap().expect("every task has stopped");
+        assert_eq!(*lock(&txn.phase), Phase::new());
+
+        // A task that does not stop is not waited for past the limit.
+        let group = Group::new(&txn);
+        let stuck = group.enter().unwrap();
+        drop(group);
+        let err = txn.wait_to_end(50).await.expect_err("the task has not stopped");
+        assert!(err.to_string().contains(COMMANDS_RUNNING_MESSAGE), "{err}");
+        drop(stuck);
+        drop(txn.wait_to_end(50).await.expect("the task has stopped"));
     }
 
     #[test]

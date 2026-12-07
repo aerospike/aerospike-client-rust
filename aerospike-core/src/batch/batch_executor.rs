@@ -27,12 +27,20 @@ use std::sync::Arc;
 /// The tasks of a batch whose nodes are asked at once. A caller that drops
 /// the batch has lost interest: the tasks are stopped, each at its next
 /// wait, and what each leaves behind is what a dropped command leaves.
+///
+/// In a transaction the tasks are a group of it. The group is dropped
+/// first, which tells the transaction that the tasks still alive are
+/// stopping: a commit or an abort that follows the drop waits for them.
 #[cfg(feature = "rt-tokio")]
-struct Tasks(Vec<aerospike_rt::task::JoinHandle<Result<BatchOperateCommand>>>);
+struct Tasks(
+    Vec<aerospike_rt::task::JoinHandle<Result<BatchOperateCommand>>>,
+    Option<crate::txn::Group>,
+);
 
 #[cfg(feature = "rt-tokio")]
 impl Drop for Tasks {
     fn drop(&mut self) {
+        drop(self.1.take());
         for task in &self.0 {
             task.abort();
         }
@@ -438,21 +446,22 @@ impl BatchExecutor {
             Concurrency::Parallel => {
                 // Each task counts as a command of the transaction for as
                 // long as it runs, so no commit and no abort starts beside
-                // it, also when the caller has dropped the batch. The batch
-                // is a command of the transaction itself, so a task is
-                // never refused.
-                let mut tasks = Tasks(
-                    handles
-                        .map(|job| {
-                            let running = txn.and_then(|txn| txn.enter_command().ok());
-                            aerospike_rt::spawn(async move {
-                                let done = job.await;
-                                drop(running);
-                                done
-                            })
+                // it, also when the caller has dropped the batch: from the
+                // drop on they are counted as stopping, and an end waits
+                // for them. The batch is a command of the transaction
+                // itself, so a task is never refused.
+                let group = txn.map(crate::txn::Group::new);
+                let handles: Vec<_> = handles
+                    .map(|job| {
+                        let running = group.as_ref().and_then(crate::txn::Group::enter);
+                        aerospike_rt::spawn(async move {
+                            let done = job.await;
+                            drop(running);
+                            done
                         })
-                        .collect(),
-                );
+                    })
+                    .collect();
+                let mut tasks = Tasks(handles, group);
                 futures::future::join_all(tasks.0.iter_mut())
                     .await
                     .into_iter()
