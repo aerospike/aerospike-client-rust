@@ -313,7 +313,11 @@
     the cause chain.
   * [CLIENT-6146] The total timeout of a single-record command did not bound the reads of a try:
     a try that started shortly before the deadline waited a whole socket timeout past it. Each
-    try now runs with the socket timeout or the time the call has left, whichever is less.
+    try now runs with the socket timeout or the time the call has left, whichever is less. And
+    an answer that came in more than one read, its head and then its body, gave each read that
+    time anew: a read with a total timeout of 400 ms whose head came after 300 ms waited until
+    700 ms for the body. The deadline of the call now bounds every read of the answer. The
+    stream of a query or a scan is not held to it, as before.
   * [CLIENT-6147] An error kept the failure of every try of its call: `sub_errors()` of a
     single-record command and the cause chain of a batch grew with the number of tries, and
     a batch tried many times could overflow the stack when its error was dropped. A call now

@@ -119,6 +119,10 @@ impl Command for QueryExplainCommand<'_> {
         true
     }
 
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        false
+    }
+
     async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
         if let Err(err) = conn.read_header().await {
             debug!("Parse query explain result error: {err}");

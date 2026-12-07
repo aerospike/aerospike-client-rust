@@ -378,12 +378,19 @@ impl<'a> SingleCommand<'a> {
                 }
             }
 
-            // The connection keeps the deadline only until the request is
-            // written, so the try's socket timeout is cut to the time left.
+            // The try's socket timeout is cut to the time the call has
+            // left: the stream of a query keeps the deadline only until the
+            // request is written, and each of its reads waits this long.
             conn.set_socket_timeout(
                 deadline,
                 retry_rules::try_timeout(policy.socket_timeout(), Left::now(deadline)),
             );
+            // The deadline stays on the connection for the reads of the
+            // answer too: they end at it together, and not each after a
+            // wait of its own.
+            if cmd.answer_ends_by_the_deadline() {
+                conn.hold_deadline();
+            }
             conn.set_timeout_delay(cmd.can_recover_connection(), policy.timeout_delay());
 
             conn.buffer

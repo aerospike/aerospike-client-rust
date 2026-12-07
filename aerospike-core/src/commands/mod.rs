@@ -77,6 +77,12 @@ pub trait Command {
     async fn write_buffer(&mut self, conn: &mut Connection) -> Result<()>;
     fn can_retry(&mut self) -> bool;
     fn can_recover_connection(&mut self) -> bool;
+    /// Whether the deadline of the call bounds every read of the answer.
+    /// It does for an answer of one record. The stream of a query or a scan
+    /// is not held to it: its rounds are, by the tracker of the query.
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        true
+    }
     /// True if this command performs a write (for `in_doubt` computation on failure).
     fn is_write(&self) -> bool {
         false

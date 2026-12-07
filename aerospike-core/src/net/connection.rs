@@ -210,12 +210,23 @@ impl Netsocket {
     }
 }
 
+/// What the deadline on a connection bounds.
+#[derive(Debug, Clone, Copy)]
+enum Bounds {
+    /// The reads and writes up to the first that succeeds, which is the
+    /// write of the request.
+    FirstStep,
+    /// Every read and write of the command that has the connection.
+    WholeAnswer,
+}
+
 #[derive(Debug)]
 #[allow(clippy::struct_field_names)]
 pub struct Connection {
     pub(crate) addr: String,
     socket_timeout: u32,
     deadline: Option<Instant>,
+    deadline_bounds: Bounds,
     timeout_delay: u32,
     // duration after which connection is considered idle
     idle_timeout: Option<Duration>,
@@ -504,6 +515,7 @@ impl Connection {
             socket_timeout: policy.login_timeout().as_millis() as u32,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout,
             idle_deadline: idle_timeout.map(|timeout| Instant::now() + timeout),
             state: ConnectionState::Ready,
@@ -613,6 +625,7 @@ impl Connection {
             socket_timeout: policy.login_timeout().as_millis() as u32,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout,
             idle_deadline: idle_timeout.map(|timeout| Instant::now() + timeout),
             state: ConnectionState::Ready,
@@ -652,6 +665,7 @@ impl Connection {
             socket_timeout: 5_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout,
             idle_deadline: idle_timeout.map(|timeout| Instant::now() + timeout),
             state: ConnectionState::Ready,
@@ -751,8 +765,26 @@ impl Connection {
     /// Sets the timeout for the connection.
     pub const fn set_socket_timeout(&mut self, deadline: Option<Instant>, socket_timeout: u32) {
         self.deadline = deadline;
+        self.deadline_bounds = Bounds::FirstStep;
         // No socket timeout is `retry_rules::DEFAULT_SOCKET_TIMEOUT` for a read.
         self.socket_timeout = socket_timeout;
+    }
+
+    /// The deadline given with the socket timeout stays for every read and
+    /// write that follows, until the next command sets its own: the reads
+    /// of one answer end at the deadline together. Without this a deadline
+    /// is dropped at the first read or write that succeeds, which is what
+    /// the stream of a query needs: it may go on past the total timeout of
+    /// its query between two reads.
+    pub(crate) const fn hold_deadline(&mut self) {
+        self.deadline_bounds = Bounds::WholeAnswer;
+    }
+
+    /// The deadline of the last command is not the next one's: a command
+    /// that sets no timeout of its own takes the connection without it.
+    pub(crate) const fn forget_deadline(&mut self) {
+        self.deadline = None;
+        self.deadline_bounds = Bounds::FirstStep;
     }
 
     /// Per-IO deadline. Returns `Duration::ZERO` when the command deadline has
@@ -1074,7 +1106,9 @@ impl Connection {
 
     pub(crate) fn refresh(&mut self) {
         self.idle_deadline = None;
-        self.deadline = None;
+        if matches!(self.deadline_bounds, Bounds::FirstStep) {
+            self.deadline = None;
+        }
         if let Some(idle_to) = self.idle_timeout {
             self.idle_deadline = Some(Instant::now().add(idle_to));
         }
@@ -2079,6 +2113,7 @@ mod liveness_probe_tests {
             socket_timeout: 5_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout: None,
             idle_deadline: None,
             state: ConnectionState::Ready,
@@ -2173,6 +2208,7 @@ mod tests_eof_loopback {
             socket_timeout: 5_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout: None,
             idle_deadline: None,
             state: ConnectionState::Ready,
@@ -2609,6 +2645,7 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             socket_timeout: 30_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout: None,
             idle_deadline: None,
             state: ConnectionState::Ready,

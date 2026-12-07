@@ -704,6 +704,10 @@ impl Command for StreamCommand {
         false
     }
 
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        false
+    }
+
     async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
         let result = self.parse_replies(conn).await;
         if let Err(e) = &result {

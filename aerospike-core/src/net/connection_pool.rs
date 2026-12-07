@@ -691,6 +691,9 @@ impl Slot {
         // an info or an admin command makes none, and its answer is not
         // one the recovery can read to its end.
         conn.set_timeout_delay(false, 0);
+        // Nor is its deadline, which a single-record command keeps on the
+        // connection to the end of its answer.
+        conn.forget_deadline();
         PooledConnection {
             queue: self.queue.clone(),
             conn: Some(conn),

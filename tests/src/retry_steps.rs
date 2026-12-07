@@ -1213,6 +1213,39 @@ async fn a_read_of_a_late_try_ends_at_the_deadline() {
     assert!(elapsed >= Duration::from_millis(390), "{elapsed:?}");
 }
 
+/// An answer comes in more than one read: its head, and then its body. The
+/// time the call has left bounds them together, not each on its own. Here
+/// the head of the answer to a read comes after 300 ms of the 400 the call
+/// has, and the body never: the call ends at 400 ms, not at 700.
+#[aerospike_macro::test]
+async fn the_reads_of_one_answer_end_at_the_deadline_together() {
+    // A record with 20 bytes after its header: the head is read first (the
+    // 8 bytes of the message and the 22 of the header), then the rest.
+    let mut record = header(0, 0, 0);
+    record.extend_from_slice(&[0u8; 20]);
+    let answer = framed(&record);
+    for socket in [0u32, 350, 5000] {
+        let node = Fake::start("A1", Act::Code(0)).await;
+        let client = client(&[&node]).await;
+        node.pieces(&[
+            Piece::Wait(300),
+            Piece::Bytes(answer[..30].to_vec()),
+            Piece::Wait(3000),
+            Piece::Bytes(answer[30..].to_vec()),
+        ]);
+        let mut read = aerospike::ReadPolicy::default();
+        read.base_policy.max_retries = 0;
+        read.base_policy.total_timeout = 400;
+        read.base_policy.socket_timeout = socket;
+        let start = Instant::now();
+        let error = client.get(&read, &key(), Bins::All).await.expect_err("the body never comes");
+        let elapsed = start.elapsed();
+        assert!(error.is_client_timeout(), "socket {socket}: {error}");
+        assert!(elapsed <= Duration::from_millis(400) + SLACK, "socket {socket}: {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(390), "socket {socket}: {elapsed:?}");
+    }
+}
+
 /// A call with no total timeout ends with its retries, each read waiting
 /// the socket timeout.
 #[aerospike_macro::test]
