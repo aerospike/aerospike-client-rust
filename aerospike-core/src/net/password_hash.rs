@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use hazarc::AtomicArc;
 
-use crate::commands::admin_command::AdminCommand;
 use crate::errors::Result;
 use crate::policy::{AuthMode, ClientPolicy};
 
@@ -81,13 +80,13 @@ impl PasswordHash {
         (*self.0.load().clone()).clone()
     }
 
-    /// Takes a new password: its hash, and the password itself where the
-    /// login sends it.
-    pub(crate) fn hash(&self, password: &str) -> Result<()> {
+    /// Takes a new password with the hash the caller has made of it, and
+    /// the password itself where the login sends it. One
+    /// hash takes tens of milliseconds, and the command that changed the
+    /// password has sent this one to the server.
+    pub(crate) fn take(&self, password: &str, hash: String) {
         let clear = self.login().and_then(|login| login.clear).map(|_| password.to_owned());
-        let hash = AdminCommand::hash_password(password)?;
         self.0.store(Arc::new(Some(Login { hash, clear })));
-        Ok(())
     }
 
     /// Forgets the hash, when the client is closed.

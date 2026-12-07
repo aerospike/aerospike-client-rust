@@ -593,7 +593,9 @@
     step with the Java client. The codes a server with LDAP answers a login with had no name, and
     a wrong directory password read "Unknown server error code: 93"; `ResultCode` now has
     `LdapNotEnabled` (90), `LdapSetup` (91), `LdapTlsSetup` (92), `LdapAuthentication` (93) and
-    `LdapQuery` (94). The hash is no longer printed in the `Debug` output of a node.
+    `LdapQuery` (94). `change_password` of the client's own user hashed the new password twice,
+    once for the server and once to keep it; it hashes it once. The hash is no longer printed in
+    the `Debug` output of a node.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

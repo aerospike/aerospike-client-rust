@@ -702,10 +702,13 @@ impl AdminCommand {
         AdminCommand::write_field_str(&mut conn, USER, user)?;
         AdminCommand::write_field_str(&mut conn, OLD_PASSWORD, &AdminCommand::old_password_hash(cluster)?)?;
 
-        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?)?;
+        // Hashed once: the cluster keeps this hash for its next logins.
+        let hash = AdminCommand::hash_password(password)?;
+        AdminCommand::write_field_str(&mut conn, PASSWORD, &hash)?;
 
         AdminCommand::execute(policy, conn).await?;
-        cluster.update_password(user, password)
+        cluster.password_changed(user, password, hash);
+        Ok(())
     }
 
     /// What a login sends in this auth mode, `None` for a client with no

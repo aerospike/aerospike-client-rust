@@ -3158,8 +3158,19 @@ impl Cluster {
         self.hashed_pass.login()
     }
 
-    // Will update the cluster password if the password change was for the current user.
+    /// As [`password_changed`](Self::password_changed), with a hash made
+    /// here.
+    #[cfg(test)]
     pub(crate) fn update_password(&self, user: &str, password: &str) -> Result<()> {
+        let hash = crate::commands::admin_command::AdminCommand::hash_password(password)?;
+        self.password_changed(user, password, hash);
+        Ok(())
+    }
+
+    /// Takes the new password of a user, if the user is the client's own.
+    /// `hash` is the hash of `password` that was sent to the server: it is
+    /// not made a second time.
+    pub(crate) fn password_changed(&self, user: &str, password: &str, hash: String) {
         let auth_mode = { &self.client_policy.load().auth_mode };
         match auth_mode {
             crate::AuthMode::Internal(u, _)
@@ -3169,11 +3180,10 @@ impl Cluster {
             {
                 // The nodes and their queues share this hash: their next
                 // logins use the new password.
-                self.hashed_pass.hash(password)?;
+                self.hashed_pass.take(password, hash);
             }
             _ => (),
         }
-        Ok(())
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -3288,6 +3298,19 @@ mod tend_tests {
         let node = added_node(&cluster, "N1");
         assert_eq!(hashes() - before, 0, "passwords hashed to add one node");
         assert_eq!(node.password_hashes(), vec![cluster.hashed_pass(); 5]);
+    }
+
+    /// The command that changes a password has hashed it for the server, and
+    /// the cluster takes that hash: none is made to keep it.
+    #[test]
+    fn a_changed_password_is_kept_with_the_hash_that_was_sent() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let sent = AdminCommand::hash_password("second").unwrap();
+        let hashes = || crate::commands::admin_command::PASSWORD_HASHES.with(std::cell::Cell::get);
+        let before = hashes();
+        cluster.password_changed("worker", "second", sent.clone());
+        assert_eq!(hashes() - before, 0, "passwords hashed to keep a changed one");
+        assert_eq!(cluster.hashed_pass(), Some(sent));
     }
 
     /// The policy keeps the password the client was made with. A node added
