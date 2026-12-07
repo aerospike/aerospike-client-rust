@@ -462,17 +462,41 @@ async fn query_operate_with_compression() {
             .await
             .unwrap_or_else(|e| panic!("task ({}) did not complete: {:?}", label, e));
 
+        // What the job says it did, asked before the records are read. A
+        // server that has forgotten the job gives zeros.
+        let progress = task.progress().await;
+
         // Verify each record reflects the cumulative update.
         let mut rpolicy = ReadPolicy::default();
         rpolicy.base_policy.use_compression = use_compression;
+        let mut stale = Vec::new();
         for i in 0..200_i64 {
             let key = as_key!(namespace, &set_name, i);
             let rec = client.get(&rpolicy, &key, Bins::All).await.unwrap();
             let val = i64::try_from(&rec.bins["int"]).unwrap();
-            assert_eq!(
-                val,
-                i + expected_int,
-                "{label}: record {i} not updated correctly",
+            if val != i + expected_int {
+                stale.push((i, val));
+            }
+        }
+        if !stale.is_empty() {
+            // This has failed once in a whole run and never alone. Say which
+            // it was: a job that was not done (the records catch up), a job
+            // that passed records over (its counts), or a record written
+            // again after the job (neither).
+            aerospike_rt::sleep(Duration::from_secs(2)).await;
+            let mut later = Vec::new();
+            for &(i, _) in &stale {
+                let key = as_key!(namespace, &set_name, i);
+                let rec = client.get(&rpolicy, &key, Bins::All).await.unwrap();
+                later.push((i, i64::try_from(&rec.bins["int"]).unwrap()));
+            }
+            panic!(
+                "{label}: {} of 200 records not updated (expected +{expected_int}). First (record, value): {:?}; \
+                 the same 2 s later: {:?}; job when it was said complete: {progress:?}; job now: {:?}",
+                stale.len(),
+                &stale[..stale.len().min(5)],
+                &later[..later.len().min(5)],
+                task.progress().await,
             );
         }
     }
