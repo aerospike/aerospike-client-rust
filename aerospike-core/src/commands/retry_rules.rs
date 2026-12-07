@@ -57,8 +57,12 @@ impl Left {
         })
     }
 
-    /// The time left to `deadline` now.
+    /// The time left to `deadline` now. A call with no deadline does not
+    /// read the clock: this runs for every read and write of a connection.
     pub fn now(deadline: Option<Instant>) -> Self {
+        if deadline.is_none() {
+            return Self::Unbounded;
+        }
         Self::at(deadline, Instant::now())
     }
 }
