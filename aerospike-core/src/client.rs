@@ -1923,6 +1923,16 @@ impl Client {
     /// directly. Never block the thread inside it. Invocations run
     /// concurrently — one at a time per node, in parallel across nodes.
     ///
+    /// Once an invocation has resolved to `false` the callback is not called
+    /// again, with a record or with an error, and a node that has not been
+    /// asked yet is not asked. Because invocations run in parallel across
+    /// nodes, the ones already running for other nodes at that moment still
+    /// run to their end, and one that starts in the same instant, before the
+    /// stop is seen, can still be made: a callback that must not run after
+    /// its own stop keeps a flag and checks it first. A record of such a
+    /// node that was not delivered is not lost: a query from the cursor
+    /// gives it.
+    ///
     /// The returned [`QueryHandle`] can [`wait`](QueryHandle::wait) for
     /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
     /// leaving the query running.
@@ -2538,6 +2548,9 @@ impl Client {
                         let top_k = top_k.clone();
                         let handle = aerospike_rt::spawn(async move {
                             let permit = semaphore.acquire().await;
+                            // The query may have been stopped while this
+                            // node waited for its turn: it is not asked.
+                            let stopped = !sink.is_active();
                             // QueryCommand handles both filtered queries
                             // and filterless scans — set_query writes
                             // the filter fields conditionally.
@@ -2550,7 +2563,11 @@ impl Client {
                                 top_k,
                                 execute_where,
                             );
-                            let result = cmd.execute().await;
+                            let result = if stopped {
+                                Err(Error::stream_terminated(None))
+                            } else {
+                                cmd.execute().await
+                            };
 
                             drop(permit);
                             // Handed back on every path, error included, so a

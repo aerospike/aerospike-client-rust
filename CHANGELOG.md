@@ -386,8 +386,14 @@
     and another round asks the next replica.
   * [CLIENT-6169] A callback that stopped its query by returning `false` was called once more,
     with "Max retries exceeded" or a timeout, and `QueryHandle::wait` returned that error, when
-    the policy allowed no other round (`max_retries` of 0) or the total timeout had passed. A
-    query its caller stopped now ends without an error.
+    the policy allowed no other round (`max_retries` of 0) or the total timeout had passed. It
+    was also called again from the task of another node: with a record, when that node had not
+    given one yet (it waited for its turn under `max_concurrent_nodes`), and with the error of a
+    node that refused the query. A query its caller stopped now ends without an error and
+    without another call, and a node whose turn comes after the stop is not asked. A call that
+    was already running for another node when the callback returned `false` ends as before,
+    and one that starts in the same instant can still be made: the documentation of
+    `query_foreach` says so.
   * [CLIENT-6170] `PartitionFilter::by_range(begin, count)` with a count near `usize::MAX`
     panicked on an overflow when the query started, in a build with overflow checks, and passed
     the range check without them. A cursor read with `serde` had the same check. Both are now an

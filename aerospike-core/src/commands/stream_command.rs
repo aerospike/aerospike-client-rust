@@ -480,6 +480,15 @@ impl StreamCommand {
                             // future resolves — delivery and commit are
                             // atomic, which is what makes this mode
                             // exactly-once, cancel and resume included.
+                            //
+                            // The callback may have stopped the query from
+                            // the task of another node since this one last
+                            // looked: it is not called again. The record is
+                            // not delivered and not committed, so a query
+                            // from the cursor gives it.
+                            if !self.sink.is_active() {
+                                return Err(Error::stream_terminated(None));
+                            }
                             let key = rec.key.as_ref().unwrap();
                             let (pid, digest) = (key.partition_id(), key.digest);
                             let keep_going = (ctx.callback)(Ok(rec)).await;

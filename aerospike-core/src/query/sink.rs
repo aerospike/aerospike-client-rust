@@ -108,6 +108,8 @@ impl QuerySink {
     /// invokes the callback inline (a `false` return aborts, as for records).
     /// Stream-termination "errors" are internal signals — a cancelled or
     /// aborted stream reporting its own teardown — and are not delivered.
+    /// Neither is any error once the callback has stopped the query: it is
+    /// not called again.
     pub(crate) async fn err(&self, e: Error) {
         if matches!(e.kind(), crate::ErrorKind::StreamTerminated) {
             return;
@@ -115,6 +117,9 @@ impl QuerySink {
         match self {
             QuerySink::Channel(rs) => rs.err(e).await,
             QuerySink::Callback(ctx) => {
+                if !ctx.active.load(Ordering::Relaxed) {
+                    return;
+                }
                 if !(ctx.callback)(Err(e)).await {
                     ctx.active.store(false, Ordering::Relaxed);
                 }
@@ -128,6 +133,11 @@ impl QuerySink {
     /// the callback receives the original.
     pub(crate) async fn fatal(&self, e: Error) {
         if let QuerySink::Callback(ctx) = self {
+            // A query its caller stopped ends without an error: what a node
+            // answers after that is not the end of the query.
+            if !ctx.active.load(Ordering::Relaxed) {
+                return;
+            }
             let copy = Error::client_error(e.to_string());
             ctx.terminal.lock().get_or_insert(copy);
         }

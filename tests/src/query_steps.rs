@@ -392,6 +392,72 @@ async fn a_callback_that_stops_the_query_is_not_called_again() {
     }
 }
 
+/// Each node is read in a task of its own, and each task calls the callback.
+/// A task checks whether the query goes on after each call it made, so one
+/// that has made none yet did not check: here the nodes are asked one at a
+/// time, and the second has its turn when the callback has stopped the
+/// query from the first. It is not asked, and the callback is not called
+/// with a record of it.
+#[aerospike_macro::test]
+async fn a_callback_that_stopped_the_query_is_given_no_record_of_another_node() {
+    let (most, one) = split(9).await;
+    most.hold(3, 1);
+    one.hold(9, 5);
+    let client = client(&[&most, &one]).await;
+    let mut policy = rounds(0);
+    policy.max_concurrent_nodes = 1;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut handle = client
+        .query_foreach(&policy, PartitionFilter::all(), scan(), move |row| {
+            row.expect("no node fails");
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                false
+            }
+        })
+        .await
+        .expect("the query starts");
+    let ended = handle.wait().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the callback was called after it stopped the query");
+    assert_eq!(most.queries().len() + one.queries().len(), 1, "a node was asked for a query that was stopped");
+    assert!(ended.is_ok(), "{ended:?}");
+    assert!(!handle.partition_filter().expect("the query is over").done());
+}
+
+/// The same for an error: a node that refuses the query, when the callback
+/// has stopped it from another node, is not told to the callback, and the
+/// query its caller stopped ends without an error.
+#[aerospike_macro::test]
+async fn a_callback_that_stopped_the_query_is_given_no_error_of_another_node() {
+    let (most, one) = split(9).await;
+    most.hold(3, 1);
+    one.stream(Stream::Rows(vec![Row::End(PARAMETER_ERROR)]));
+    let client = client(&[&most, &one]).await;
+    let (records, errors) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (seen, failed) = (records.clone(), errors.clone());
+    let mut handle = client
+        .query_foreach(&rounds(0), PartitionFilter::all(), scan(), move |row| {
+            let stops = row.is_ok();
+            if stops { &seen } else { &failed }.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if stops {
+                    // The other node has answered by the time the query is stopped.
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+                !stops
+            }
+        })
+        .await
+        .expect("the query starts");
+    let ended = handle.wait().await;
+    assert_eq!(records.load(Ordering::SeqCst), 1);
+    assert_eq!(errors.load(Ordering::SeqCst), 0, "the callback was given an error after it stopped the query");
+    assert!(ended.is_ok(), "{ended:?}");
+    assert!(!handle.partition_filter().expect("the query is over").done());
+}
+
 /// A callback query that a node refused ends with that error.
 #[aerospike_macro::test]
 async fn a_callback_query_a_node_refused_ends_with_the_error() {
