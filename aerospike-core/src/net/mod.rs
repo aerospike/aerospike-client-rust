@@ -20,7 +20,7 @@ pub use self::connection_pool::ConnectionPool;
 pub use self::connection_pool::PooledConnection;
 pub use self::connection_pool::{sweep_queues, LoginOnly, Look, TailVerdict};
 pub use self::host::Host;
-pub use self::password_hash::PasswordHash;
+pub use self::password_hash::{Login, PasswordHash};
 pub use self::host::ToHosts;
 
 pub mod buffer_pool;

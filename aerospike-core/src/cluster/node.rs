@@ -1130,7 +1130,7 @@ impl Node {
             let conn = Connection::open(
                 &self.host,
                 &self.client_policy,
-                self.password_hash.get().as_ref(),
+                self.password_hash.login().as_ref(),
                 session.as_ref(),
             )
             .await
@@ -1476,6 +1476,13 @@ impl Node {
         let mut hashes = vec![self.password_hash.get()];
         hashes.extend(self.connection_pool.password_hashes());
         hashes
+    }
+
+    /// What the tend connection logs in with, then each connection queue.
+    pub(crate) fn logins(&self) -> Vec<Option<crate::net::Login>> {
+        let mut logins = vec![self.password_hash.login()];
+        logins.extend(self.connection_pool.logins());
+        logins
     }
 
     /// As [`test_node`](Self::test_node), at an address of its own.

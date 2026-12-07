@@ -3153,6 +3153,11 @@ impl Cluster {
         self.hashed_pass.get()
     }
 
+    /// What a connection of the cluster logs in with now.
+    pub(crate) fn login(&self) -> Option<crate::net::Login> {
+        self.hashed_pass.login()
+    }
+
     // Will update the cluster password if the password change was for the current user.
     pub(crate) fn update_password(&self, user: &str, password: &str) -> Result<()> {
         let auth_mode = { &self.client_policy.load().auth_mode };
@@ -3294,6 +3299,54 @@ mod tend_tests {
         cluster.update_password("worker", "second").unwrap();
         let new = AdminCommand::hash_password("second").unwrap();
         assert_eq!(added_node(&cluster, "N1").password_hashes(), vec![Some(new); 5]);
+    }
+
+    /// With external authentication a login sends the password itself beside
+    /// its hash, and the server passes it on to the directory that knows
+    /// the user. After the user's password was changed, the password a
+    /// login sends is the new one, on the nodes that were there and on one
+    /// that is added: the policy keeps the one the client was made with.
+    #[test]
+    fn a_changed_password_is_the_one_an_external_login_sends() {
+        for insecure in [false, true] {
+            let auth_mode = if insecure {
+                crate::AuthMode::ExternalInsecure("worker".into(), "first".into())
+            } else {
+                crate::AuthMode::External("worker".into(), "first".into())
+            };
+            let cluster = Cluster::new_unconnected(ClientPolicy { auth_mode, ..secured("first") });
+            let policy = cluster.client_policy();
+            // The hash and the password of a login made now.
+            let sent = |login: Option<crate::net::Login>| {
+                let fields = AdminCommand::login_fields(&policy.auth_mode, login.as_ref()).unwrap().unwrap();
+                assert_eq!(fields.user, Some("worker"));
+                (fields.hash.map(str::to_owned), fields.clear.map(str::to_owned))
+            };
+            let first = (Some(AdminCommand::hash_password("first").unwrap()), Some("first".to_owned()));
+            let second = (Some(AdminCommand::hash_password("second").unwrap()), Some("second".to_owned()));
+            let there = added_node(&cluster, "N1");
+            assert_eq!(sent(cluster.login()), first, "insecure {insecure}");
+
+            cluster.update_password("worker", "second").unwrap();
+            assert_eq!(sent(cluster.login()), second, "insecure {insecure}");
+            for node in [&there, &added_node(&cluster, "N2")] {
+                for login in node.logins() {
+                    assert_eq!(sent(login), second, "insecure {insecure}");
+                }
+            }
+            // Another user's password is not this client's.
+            cluster.update_password("someone", "third").unwrap();
+            assert_eq!(sent(cluster.login()), second, "insecure {insecure}");
+        }
+
+        // With internal authentication the password itself is never sent.
+        let cluster = Cluster::new_unconnected(secured("first"));
+        cluster.update_password("worker", "second").unwrap();
+        let policy = cluster.client_policy();
+        let login = cluster.login();
+        let fields = AdminCommand::login_fields(&policy.auth_mode, login.as_ref()).unwrap().unwrap();
+        assert_eq!(fields.clear, None);
+        assert_eq!(fields.hash, Some(AdminCommand::hash_password("second").unwrap().as_str()));
     }
 
     /// The server changes a user's own password only when it is given the

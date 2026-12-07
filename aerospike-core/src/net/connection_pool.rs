@@ -454,7 +454,7 @@ impl Queue {
             Connection::open_tls_login(
                 &login.tls_host,
                 &self.0.policy,
-                self.0.password_hash.get().as_ref(),
+                self.0.password_hash.login().as_ref(),
             ),
         )
         .await
@@ -498,7 +498,7 @@ impl Queue {
             Connection::open(
                 &self.0.host,
                 &self.0.policy,
-                self.0.password_hash.get().as_ref(),
+                self.0.password_hash.login().as_ref(),
                 cached_session.as_ref(),
             ),
         )
@@ -808,6 +808,12 @@ impl ConnectionPool {
     #[cfg(test)]
     pub(crate) fn password_hashes(&self) -> Vec<Option<String>> {
         self.queues.iter().map(|queue| queue.0.password_hash.get()).collect()
+    }
+
+    /// What each connection queue logs in with.
+    #[cfg(test)]
+    pub(crate) fn logins(&self) -> Vec<Option<crate::net::Login>> {
+        self.queues.iter().map(|queue| queue.0.password_hash.login()).collect()
     }
 
     /// Total number of connections owned across all queues, including those

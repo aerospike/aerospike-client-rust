@@ -20,7 +20,7 @@ use hazarc::AtomicArc;
 
 use crate::commands::admin_command::AdminCommand;
 use crate::errors::Result;
-use crate::policy::ClientPolicy;
+use crate::policy::{AuthMode, ClientPolicy};
 
 /// The hash of the client's password, as a node is given it in a login.
 ///
@@ -29,34 +29,64 @@ use crate::policy::ClientPolicy;
 /// is made and when the user's password is changed, and never to add a node;
 /// and a change reaches every node at once, those already there included.
 #[derive(Clone)]
-pub struct PasswordHash(Arc<AtomicArc<Option<String>>>);
+pub struct PasswordHash(Arc<AtomicArc<Option<Login>>>);
+
+/// What a login gives a node for the password: its hash, and with external
+/// authentication the password itself, which the server passes on to the
+/// directory that knows the user.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Login {
+    pub(crate) hash: String,
+    /// `Some` in the external auth modes only.
+    pub(crate) clear: Option<String>,
+}
+
+/// Neither is printed: with internal authentication the hash is the
+/// credential.
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Login(set)")
+    }
+}
 
 impl PasswordHash {
     /// Hashes the password of the policy; `None` in an auth mode that has
     /// no password.
     pub(crate) fn of(policy: &ClientPolicy) -> Result<Self> {
-        Ok(Self::holding(policy.hashed_pass()?))
+        Ok(Self::holding(policy.hashed_pass()?, policy))
     }
 
-    fn holding(hash: Option<String>) -> Self {
-        Self(Arc::new(AtomicArc::from(hash)))
+    fn holding(hash: Option<String>, policy: &ClientPolicy) -> Self {
+        let clear = match &policy.auth_mode {
+            AuthMode::External(_, password) | AuthMode::ExternalInsecure(_, password) => Some(password.clone()),
+            _ => None,
+        };
+        Self(Arc::new(AtomicArc::from(hash.map(|hash| Login { hash, clear }))))
     }
 
     /// As [`of`](Self::of) for a node or a pool a test makes with no
     /// cluster. `ClientPolicy::validate` has proved the password hashable.
     #[cfg(test)]
     pub(crate) fn of_tested(policy: &ClientPolicy) -> Self {
-        Self::holding(policy.hashed_pass().ok().flatten())
+        Self::holding(policy.hashed_pass().ok().flatten(), policy)
     }
 
     /// The hash to log in with now.
     pub(crate) fn get(&self) -> Option<String> {
+        self.login().map(|login| login.hash)
+    }
+
+    /// What to log in with now.
+    pub(crate) fn login(&self) -> Option<Login> {
         (*self.0.load().clone()).clone()
     }
 
-    /// Takes the hash of a new password.
+    /// Takes a new password: its hash, and the password itself where the
+    /// login sends it.
     pub(crate) fn hash(&self, password: &str) -> Result<()> {
-        self.0.store(Arc::new(Some(AdminCommand::hash_password(password)?)));
+        let clear = self.login().and_then(|login| login.clear).map(|_| password.to_owned());
+        let hash = AdminCommand::hash_password(password)?;
+        self.0.store(Arc::new(Some(Login { hash, clear })));
         Ok(())
     }
 

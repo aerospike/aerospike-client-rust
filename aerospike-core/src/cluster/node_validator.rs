@@ -274,12 +274,12 @@ impl NodeValidator {
         // `NodeValidator.validateAddress` before handing off to `SwitchClear`.
         let login_only = self.client_policy.login_only_active();
         let (mut conn, session) = if login_only {
-            Connection::open_tls_login(alias, &self.client_policy, cluster.hashed_pass().as_ref())
+            Connection::open_tls_login(alias, &self.client_policy, cluster.login().as_ref())
                 .await
                 .map_err(Error::from)?
         } else {
             (
-                Connection::new(alias, &self.client_policy, cluster.hashed_pass().as_ref()).await?,
+                Connection::new(alias, &self.client_policy, cluster.login().as_ref()).await?,
                 None,
             )
         };
@@ -621,7 +621,7 @@ impl NodeValidator {
                 if let Ok(mut probe) = Connection::new(
                     &real_alias,
                     &self.client_policy,
-                    cluster.hashed_pass().as_ref(),
+                    cluster.login().as_ref(),
                 )
                 .await
                 {

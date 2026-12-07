@@ -27,7 +27,7 @@ use crate::commands::buffer::{self, Buffer, MAX_BUFFER_SIZE};
 use crate::commands::retry_rules::{self, Left};
 use crate::errors::{Error, Result};
 use crate::net::recovery_rules::{self, Reading};
-use crate::net::Host;
+use crate::net::{Host, Login};
 #[cfg(not(test))]
 use crate::policy::AuthMode;
 use crate::policy::ClientPolicy;
@@ -412,7 +412,7 @@ impl Connection {
     pub async fn new(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> Result<Self> {
         Self::open(host, policy, hashed_pass, None)
             .await
@@ -433,7 +433,7 @@ impl Connection {
     pub(crate) async fn open(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
         session: Option<&crate::commands::admin_command::SessionInfo>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
@@ -455,7 +455,7 @@ impl Connection {
     pub(crate) async fn open_tls_login(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
@@ -467,7 +467,7 @@ impl Connection {
     async fn open_inner(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
         session: Option<&crate::commands::admin_command::SessionInfo>,
         use_tls: bool,
         allow_full_login: bool,
@@ -574,7 +574,7 @@ impl Connection {
     pub(crate) async fn open_tls_login(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
@@ -586,7 +586,7 @@ impl Connection {
     pub(crate) async fn open(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
         _session: Option<&crate::commands::admin_command::SessionInfo>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
@@ -603,7 +603,7 @@ impl Connection {
     pub async fn new(
         host: &Host,
         policy: &ClientPolicy,
-        _hashed_pass: Option<&String>,
+        _hashed_pass: Option<&Login>,
     ) -> Result<Self> {
         let addr = host.address();
         let stream = Netsocket::TestDummy;
@@ -1118,7 +1118,7 @@ impl Connection {
     async fn authenticate(
         &mut self,
         auth_mode: &AuthMode,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> Result<Option<crate::commands::admin_command::SessionInfo>> {
         self.state = ConnectionState::Writing;
         match AdminCommand::authenticate(self, auth_mode, hashed_pass).await {

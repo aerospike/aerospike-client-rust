@@ -585,8 +585,11 @@
     has one password hash that every node and queue reads when it logs in: adding a node hashes
     nothing, and a changed password is used by all of them from the next login on. A second
     `change_password` of the client's own user also failed, because it gave the server the password
-    the client was made with as the old one; it now gives the current one. The hash is no longer
-    printed in the `Debug` output of a node.
+    the client was made with as the old one; it now gives the current one. With external
+    authentication a login also sends the password itself, and that one stayed the password the
+    client was made with after a change, so every later login was sent the new hash beside the old
+    password; it is now the changed one too. The hash is no longer printed in the `Debug` output of
+    a node.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

@@ -23,6 +23,7 @@ use crate::cluster::{Cluster, Node};
 use crate::commands;
 use crate::errors::{Error, Result};
 use crate::net::Connection;
+use crate::net::Login;
 use crate::net::PooledConnection;
 use crate::policy::AuthMode;
 use crate::ResultCode;
@@ -95,6 +96,21 @@ impl SessionInfo {
 }
 
 pub struct AdminCommand {}
+
+/// The fields of a login request. It has no `Debug`: two of them are
+/// credentials.
+pub struct LoginFields<'a> {
+    pub(crate) user: Option<&'a str>,
+    pub(crate) hash: Option<&'a str>,
+    /// The password itself, in the external auth modes.
+    pub(crate) clear: Option<&'a str>,
+}
+
+impl LoginFields<'_> {
+    fn count(&self) -> u8 {
+        u8::from(self.user.is_some()) + u8::from(self.hash.is_some()) + u8::from(self.clear.is_some())
+    }
+}
 
 impl AdminCommand {
     pub const fn new() -> Self {
@@ -450,30 +466,24 @@ impl AdminCommand {
     pub(crate) async fn authenticate(
         conn: &mut Connection,
         auth_mode: &AuthMode,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> Result<Option<SessionInfo>> {
-        fn credential(hashed_pass: Option<&String>) -> Result<&String> {
-            hashed_pass.ok_or_else(|| {
-                Error::client_error("the auth mode needs a password hash and none was computed")
-            })
-        }
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        match auth_mode {
-            AuthMode::Internal(ref user, _) => {
-                AdminCommand::write_header(conn, LOGIN, 2)?;
-                AdminCommand::write_field_str(conn, USER, user)?;
-                AdminCommand::write_field_bytes(conn, CREDENTIAL, credential(hashed_pass)?.as_bytes())?;
+        match AdminCommand::login_fields(auth_mode, hashed_pass)? {
+            None => return Ok(None),
+            Some(fields) => {
+                AdminCommand::write_header(conn, LOGIN, fields.count())?;
+                if let Some(user) = fields.user {
+                    AdminCommand::write_field_str(conn, USER, user)?;
+                }
+                if let Some(hash) = fields.hash {
+                    AdminCommand::write_field_bytes(conn, CREDENTIAL, hash.as_bytes())?;
+                }
+                if let Some(clear) = fields.clear {
+                    AdminCommand::write_field_str(conn, CLEAR_PASSWORD, clear)?;
+                }
             }
-            AuthMode::External(ref user, ref password)
-            | AuthMode::ExternalInsecure(ref user, ref password) => {
-                AdminCommand::write_header(conn, LOGIN, 3)?;
-                AdminCommand::write_field_str(conn, USER, user)?;
-                AdminCommand::write_field_bytes(conn, CREDENTIAL, credential(hashed_pass)?.as_bytes())?;
-                AdminCommand::write_field_str(conn, CLEAR_PASSWORD, password)?;
-            }
-            AuthMode::Pki => AdminCommand::write_header(conn, LOGIN, 0)?,
-            AuthMode::None => return Ok(None),
         }
 
         conn.buffer.size_buffer()?;
@@ -696,6 +706,33 @@ impl AdminCommand {
 
         AdminCommand::execute(policy, conn).await?;
         cluster.update_password(user, password)
+    }
+
+    /// What a login sends in this auth mode, `None` for a client with no
+    /// authentication. The user is the policy's. The password is the one the
+    /// client logs in with now, which is the policy's only until it is
+    /// changed.
+    pub(crate) fn login_fields<'a>(
+        auth_mode: &'a AuthMode,
+        login: Option<&'a Login>,
+    ) -> Result<Option<LoginFields<'a>>> {
+        fn hash(login: Option<&Login>) -> Result<&str> {
+            login.map(|login| login.hash.as_str()).ok_or_else(|| {
+                Error::client_error("the auth mode needs a password hash and none was computed")
+            })
+        }
+        Ok(match auth_mode {
+            AuthMode::Internal(user, _) => {
+                Some(LoginFields { user: Some(user), hash: Some(hash(login)?), clear: None })
+            }
+            AuthMode::External(user, password) | AuthMode::ExternalInsecure(user, password) => {
+                // The password beside the hash is the one the hash is of.
+                let clear = login.and_then(|login| login.clear.as_deref()).unwrap_or(password);
+                Some(LoginFields { user: Some(user), hash: Some(hash(login)?), clear: Some(clear) })
+            }
+            AuthMode::Pki => Some(LoginFields { user: None, hash: None, clear: None }),
+            AuthMode::None => None,
+        })
     }
 
     /// The hash of the password the user has now, which the server asks for
