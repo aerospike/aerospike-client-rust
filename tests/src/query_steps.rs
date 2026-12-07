@@ -217,6 +217,82 @@ async fn pages_give_every_record_once() {
     assert_eq!(sorted(all), [(3, 1), (3, 2), (7, 1), (7, 2), (7, 3), (9, 1)]);
 }
 
+/// A page asked from a cursor that says done has no partition left to ask.
+/// It ends with the error the Java client throws there, "No nodes were
+/// assigned" with the code of an invalid node, and it does so every time:
+/// no node is asked, and the cursor is left as it was.
+#[aerospike_macro::test]
+async fn a_page_from_a_cursor_that_is_done_is_refused_every_time() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 3);
+    let client = client(&[&node]).await;
+    let mut policy = rounds(0);
+    policy.max_records = 100;
+    let first = run(&client, &policy, PartitionFilter::by_range(0, 16)).await;
+    assert!(first.errors.is_empty(), "{:?}", first.errors);
+    assert_eq!(first.records.len(), 5);
+    assert!(first.cursor.done());
+
+    let mut cursor = first.cursor;
+    for call in 1..=3 {
+        node.forget();
+        let again = run(&client, &policy, cursor).await;
+        assert!(again.records.is_empty(), "call {call}: {:?}", again.records);
+        assert_eq!(again.errors.len(), 1, "call {call}: {:?}", again.errors);
+        let error = &again.errors[0];
+        assert!(super::retry_steps::is(error, aerospike::ClientResultCode::InvalidNodeError), "call {call}: {error:?}");
+        assert!(error.to_string().contains("No nodes were assigned"), "call {call}: {error}");
+        assert!(error.to_string().contains("the cursor is done"), "call {call}: {error}");
+        assert!(node.kinds().is_empty(), "call {call}: a node was asked: {:?}", node.kinds());
+        assert!(again.cursor.done(), "call {call}: the cursor is no longer done");
+        cursor = again.cursor;
+    }
+}
+
+/// The same without a limit of records, and with the limit on one call only:
+/// done means that nothing is left to read, however the next query is
+/// asked. (The Java client asks every partition again when there is no
+/// limit, and gives an empty result.) A cursor that is not done goes on in
+/// both ways, as before.
+#[aerospike_macro::test]
+async fn a_query_from_a_cursor_that_is_done_is_refused_with_or_without_a_limit() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 3);
+    let client = client(&[&node]).await;
+    let unlimited = rounds(0);
+    let mut limited = rounds(0);
+    limited.max_records = 100;
+
+    for (first, then) in [(&unlimited, &unlimited), (&limited, &unlimited), (&unlimited, &limited)] {
+        let case = format!("first {}, then {}", first.max_records, then.max_records);
+        let done = run(&client, first, PartitionFilter::by_range(0, 16)).await;
+        assert!(done.errors.is_empty() && done.records.len() == 5 && done.cursor.done(), "{case}");
+        let mut cursor = done.cursor;
+        for call in 1..=2 {
+            node.forget();
+            let again = run(&client, then, cursor).await;
+            assert!(again.records.is_empty(), "{case}, call {call}: {:?}", again.records);
+            assert_eq!(again.errors.len(), 1, "{case}, call {call}: {:?}", again.errors);
+            let error = &again.errors[0];
+            assert!(super::retry_steps::is(error, aerospike::ClientResultCode::InvalidNodeError), "{case}: {error:?}");
+            assert!(error.to_string().contains("the cursor is done"), "{case}: {error}");
+            assert!(node.kinds().is_empty(), "{case}, call {call}: a node was asked: {:?}", node.kinds());
+            assert!(again.cursor.done(), "{case}, call {call}");
+            cursor = again.cursor;
+        }
+    }
+
+    // A cursor that is not done: a query with no limit reads what is left.
+    let mut page = rounds(0);
+    page.max_records = 2;
+    let part = run(&client, &page, PartitionFilter::by_range(0, 16)).await;
+    assert!(!part.cursor.done());
+    let rest = run(&client, &unlimited, part.cursor).await;
+    assert!(rest.errors.is_empty(), "{:?}", rest.errors);
+    assert_eq!(part.records.len() + rest.records.len(), 5);
+    assert!(rest.cursor.done());
+}
+
 /// A node sends more records than it was asked for. The page gives the
 /// limit and no more, and the record that was dropped comes on the next
 /// page.

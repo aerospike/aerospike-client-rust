@@ -405,7 +405,13 @@
     partition again, the nodes that had already returned all their records among them. Each
     such request came back empty, so the records were right and the work was not. A node that
     returns fewer records than its share is now left out of the pages that follow, as in the
-    Java client.
+    Java client. With that, a page asked from a cursor that says `done()` has no partition left
+    to ask, and it ends with the error the Java client throws there, where it was an empty page:
+    `ErrorKind::InvalidNode`, result code -3, "No nodes were assigned: the cursor is done, every
+    partition was read to its end". A query with no `max_records` from such a cursor is refused
+    the same way, before a node is asked; it asked every partition again and gave an empty
+    result (the Java client still does). The same error without that reason, for a query that
+    finds no node for another cause, had the code -1. Page with `while !cursor.done()`.
   * [CLIENT-6174] A query or a scan asked a node again, round after round, when the node had
     answered `DEVICE_OVERLOAD` or `KEY_BUSY`, and gave up at once on `INDEX_NOTFOUND` and
     `INDEX_NOTREADABLE`, which an index that is still being built answers. It is now the other

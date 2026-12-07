@@ -418,6 +418,17 @@ impl PartitionTracker {
         cluster: &Arc<Cluster>,
         namespace: &str,
     ) -> Result<()> {
+        // A cursor that says done has nothing left to read, with a limit of
+        // records or without one: the query is refused before a node is
+        // asked, with the error the Java client throws for a page that
+        // finds no partition to ask. (Without a limit the Java client asks
+        // every partition again, each from its end, for an empty result.)
+        if self.iteration == 1 && self.shared.partition_filter.done() {
+            return Err(Error::invalid_node(
+                "No nodes were assigned: the cursor is done, every partition was read to its end",
+            ));
+        }
+
         // One snapshot of the partition map for the whole round, and the
         // namespace looked up once, on the first partition that needs a node:
         // a round with nothing to (re)query still answers "No nodes were
@@ -600,7 +611,8 @@ impl PartitionTracker {
     fn install_round(&mut self, mut list: Vec<NodePartitions>) -> Result<()> {
         let node_size = list.len();
         if node_size == 0 {
-            return Err(Error::client_error("No nodes were assigned"));
+            // As the Java client: an invalid node, with its text.
+            return Err(Error::invalid_node("No nodes were assigned"));
         }
 
         // Set global retry to true because scan/query may terminate early and all partitions
@@ -828,6 +840,18 @@ impl PartitionTracker {
             if let Some(entry) = node_partitions.entry(index) {
                 entry.lock().retry = true;
             }
+        }
+    }
+
+    /// A round could not be given to the nodes. In the first round nothing
+    /// was asked, so the cursor is left as the caller gave it: a query from
+    /// it fails the same way again, and a cursor that says done still says
+    /// so. (Marked for retry, a cursor that was done asked every partition
+    /// on the next call and gave an empty page with no error.) In a later
+    /// round records were given, and the cursor is marked as for any error.
+    pub(crate) fn round_not_assigned(&self) {
+        if self.iteration > 1 {
+            self.partition_error();
         }
     }
 

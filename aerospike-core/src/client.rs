@@ -2499,7 +2499,7 @@ impl Client {
             {
                 if let Err(e) = tracker.assign_partitions_to_nodes(&cluster, &namespace) {
                     sink.fatal(e).await;
-                    tracker.partition_error();
+                    tracker.round_not_assigned();
                     return;
                 }
 
