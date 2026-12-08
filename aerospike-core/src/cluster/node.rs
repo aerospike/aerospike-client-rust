@@ -1506,6 +1506,36 @@ mod node_tests {
         Node::test_node("test-node")
     }
 
+    /// A node moves to another address of its hostname. The name may have
+    /// one address only, and not the node's: the node was given a new
+    /// address and the old one is gone from the name. That one address is
+    /// the one to move to, each time it is asked for.
+    #[test]
+    fn a_node_moves_to_the_one_other_address_of_its_name() {
+        let own = Host::new("10.0.0.1", 3000);
+        let addresses = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let node = Node::test_node_on("A1", &own);
+        let moved = addresses(&["10.0.0.2"]);
+        assert_eq!(node.next_move_address(&moved).as_deref(), Some("10.0.0.2"));
+        assert_eq!(node.next_move_address(&moved).as_deref(), Some("10.0.0.2"));
+
+        // The name still has the node's own address, alone or with the
+        // other: the node's own is never the one to move to.
+        let node = Node::test_node_on("A1", &own);
+        assert_eq!(node.next_move_address(&addresses(&["10.0.0.1"])), None);
+        assert_eq!(node.next_move_address(&[]), None);
+        let both = addresses(&["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(node.next_move_address(&both).as_deref(), Some("10.0.0.2"));
+        assert_eq!(node.next_move_address(&both).as_deref(), Some("10.0.0.2"));
+
+        // With more, each in its turn.
+        let node = Node::test_node_on("A1", &own);
+        let three = addresses(&["10.0.0.2", "10.0.0.1", "10.0.0.3"]);
+        let tried: Vec<_> = (0..4).map(|_| node.next_move_address(&three).unwrap()).collect();
+        assert_eq!(tried, ["10.0.0.2", "10.0.0.3", "10.0.0.2", "10.0.0.3"]);
+    }
+
     /// One idle connection in the pool, using the test [`crate::net::Connection`] (no real socket).
     async fn create_node_with_connection() -> Node {
         let node = test_node();
