@@ -2171,6 +2171,31 @@ mod yaml {
         let _ = std::fs::remove_file(path);
     }
 
+    // A provider and a translator the file selected are closed when the
+    // policy does not validate: no caller holds them to close them.
+    #[aerospike_macro::test]
+    async fn a_refused_policy_closes_what_the_file_selected() {
+        let path = temp_file(
+            "refused",
+            "version: 1.2.0\nstatic:\n  client:\n    discovery:\n      provider: consul\n    translation:\n      provider: nat-table\n",
+        );
+        let mut p = ClientPolicy { max_conns_per_node: 0, ..policy() };
+        let selected = Scripted::new(vec![Ok(vec![])], false);
+        let s = selected.clone();
+        p.register_seed_candidate_provider("consul", Arc::new(move |_| Ok(s.clone()))).unwrap();
+        let translator = recording();
+        let t = translator.clone();
+        p.register_address_translator("nat-table", Arc::new(move |_| Ok(t.clone()))).unwrap();
+
+        let provider = Arc::new(YamlFileProvider::new(path.clone()));
+        let err = expect_err(Client::new_with_config(&p, &Vec::<Host>::new(), provider).await);
+        assert!(err.to_string().contains("max_conns_per_node"), "{err}");
+        assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(selected.closed.load(Ordering::SeqCst), 1);
+        assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[aerospike_macro::test]
     async fn an_invalid_discovery_setting_ignores_the_whole_file() {
         let a = FakeNode::start("BB9A").await;
