@@ -642,11 +642,13 @@ async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
 }
 
 #[aerospike_macro::test]
-async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds() {
+async fn three_consecutive_overruns_disable_the_provider_on_its_last_seeds() {
     let a = FakeNode::start("BB9A").await;
     let b = Host::new("192.0.2.2", 3000);
     let c = Host::new("192.0.2.3", 3000);
-    let mut scripted = Scripted::new(vec![Ok(vec![b.clone()]), Ok(vec![c.clone()])], true);
+    let d = Host::new("192.0.2.4", 3000);
+    let mut scripted =
+        Scripted::new(vec![Ok(vec![b.clone()]), Ok(vec![c.clone()]), Ok(vec![d.clone()])], true);
     Arc::get_mut(&mut scripted).unwrap().delay = Duration::from_millis(200);
     let provider = scripted;
     let p = ClientPolicy {
@@ -660,12 +662,15 @@ async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds(
     let client = connect(&p, &[&a]).await;
     let init = client.seeds();
     assert_eq!(init, vec![a.host(), b.clone()]);
-    // Three tend refreshes overrun, each cancelled at the deadline, then the
-    // provider is disabled: no further call, and the init list is back.
+    // Three tend refreshes overrun. Each is waited for and its answer
+    // published; then the provider is disabled: no further call, and the
+    // seed list stays the last one it gave, not the one of initialization.
+    wait_for("the first late answer", || client.seeds() == vec![c.clone()]).await;
     wait_for("provider tripped", || provider.calls() == 4).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(provider.calls(), 4, "disabled after three overruns");
-    assert_eq!(client.seeds(), init);
+    assert_eq!(client.seeds(), vec![d]);
+    assert_eq!(node_names(&client), vec!["BB9A"], "the cluster is still served");
     client.close().await.unwrap();
 }
 

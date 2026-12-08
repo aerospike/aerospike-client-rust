@@ -595,12 +595,14 @@ pub struct ClientPolicy {
     /// Deadline in milliseconds for one periodic
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refresh on
     /// the tend task, in [tend mode](DiscoveryExecutionMode::Tend); not used
-    /// in thread mode. The refresh future is cancelled at the deadline, its
-    /// result discarded, a warning logged, and the last good seed list kept.
-    /// After three consecutive overruns the provider is no longer called from
-    /// the tend for the life of the client instance and the seed list reverts
-    /// to the one established at client initialization. A new client
-    /// instance starts with no overruns.
+    /// in thread mode. The deadline is measured, not enforced: a refresh
+    /// that runs past it is not cancelled and holds the tend until it
+    /// returns. A warning is logged and the overrun counted; the answer is
+    /// still published, and the last good seed list is kept only when the
+    /// refresh fails. After three consecutive overruns the provider is no
+    /// longer called from the tend for the life of the client instance and
+    /// the seed list it published last is kept. A new client instance starts
+    /// with no overruns.
     ///
     /// When the provider needs periodic refresh in tend mode, this value
     /// must be greater than zero and less or equal to

@@ -345,7 +345,6 @@ impl Cluster {
             )));
         }
         Self::default_tls_names(&policy, &mut seeds);
-        refresher.start(seeds.clone());
 
         let cluster = Self::assemble(policy, seeds, refresher, tx)?;
         // Seed the cluster and tend until the partition table is fully

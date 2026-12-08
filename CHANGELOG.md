@@ -124,6 +124,11 @@
       is left, construction fails with the `TranslationMiss` error itself (-25), which names the
       node, the address, the list and the translator, where a refused seed with no alternate
       address was the only error reported so. A strict configuration must now map its seeds too.
+    * In tend mode `discovery_tend_refresh_deadline` is measured, not enforced. A refresh that
+      runs past it was cancelled and its answer lost; it now holds the tend until it returns, and
+      its answer is published. After three consecutive overruns the provider is disabled as
+      before, and the seed list it published last is kept, where the list of initialization was
+      put back.
   * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
     like any other, as the tech spec requires: the merge policy is applied to it, so under
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and

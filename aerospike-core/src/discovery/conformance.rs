@@ -174,7 +174,6 @@ impl Refresher {
     pub async fn initial(&mut self) -> (Result<Vec<Host>>, Vec<Host>) {
         let (hosts, error) = self.refresher.initial().await;
         let seeds = self.refresher.merge(&hosts, true);
-        self.refresher.start(seeds.clone());
         self.seeds.clone_from(&seeds);
         let result = match error {
             Some(e) => Err(e),

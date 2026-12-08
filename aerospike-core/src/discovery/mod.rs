@@ -73,10 +73,11 @@
 //!   [`supports_deadline`](SeedCandidateProvider::supports_deadline) and
 //!   finish within
 //!   [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline):
-//!   the refresh future is cancelled at the deadline, its result discarded,
-//!   and after three consecutive overruns the provider is disabled for the
-//!   life of the client and the seed list of initialization restored. No
-//!   urgent refresh is made in this mode.
+//!   the deadline is measured, not enforced. A refresh that runs past it
+//!   holds the tend until it returns, is logged and counted, and its answer
+//!   is published like any other. After three consecutive overruns the
+//!   provider is disabled for the life of the client and the seed list it
+//!   published last is kept. No urgent refresh is made in this mode.
 //!
 //! A provider that needs no periodic refresh is called once, in the client
 //! constructor, and no task is started in either mode. `dns` runs in either
