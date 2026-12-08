@@ -41,9 +41,10 @@
     over `ip_map`), `port-map` (`host:port` or node name to `host:port`) and `pass-through`.
     A translator's `close` is called once when its client is closed, and once when the client
     could not be constructed, also when its policy or its seed hosts are refused before anything
-    is connected. A translator that panics costs the address it was asked about, which
-    is left out with a warning, and not the tend; a panic in `on_cluster_view_changed` or `close`
-    is a warning.
+    is connected. It is not called while an attempt at a peer off the tend is still in
+    `translate`: those attempts are stopped and waited for first. A translator that panics costs
+    the address it was asked about, which is left out with a warning, and not the tend; a panic
+    in `on_cluster_view_changed` or `close` is a warning.
     `translation_on_miss` decides a miss: `PassThrough` (the default: the advertised address is
     connected, with one warning for each node and address when the translator is one the policy
     sets) or `Strict` (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two

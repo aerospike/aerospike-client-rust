@@ -521,7 +521,8 @@ impl Cluster {
     }
 
     /// Closes the address translator, once. Called when no tend runs any
-    /// more, so never while the translator is in another call.
+    /// more and the attempts at peers off the tend have ended, so never
+    /// while the translator is in another call.
     fn close_translator(&self) {
         if !self.translator_closed.swap(true, Ordering::SeqCst) {
             Self::close_guarded(&*self.address_translator);
@@ -793,8 +794,10 @@ impl Cluster {
         // The provider is closed here, after the last refresh has returned
         // and never concurrently with one.
         cluster.seed_refresher.close().await;
+        // The attempts at peers that run off the tend ask the translator
+        // too: they are stopped and waited for before it is closed.
+        cluster.peer_retries.stop().await;
         cluster.close_translator();
-        cluster.peer_retries.clear();
 
         // Cleanup is performed here — as the last act of the tend thread —
         // rather than in `close()`, so the "all node additions/deletions are
@@ -3370,8 +3373,8 @@ impl Cluster {
             // it exits; a cluster that never started one closes them here.
             if lock(&self.tend_task).is_none() {
                 self.seed_refresher.close().await;
+                self.peer_retries.stop().await;
                 self.close_translator();
-                self.peer_retries.clear();
             }
 
             // Actually close the tend channel: locking the Mutex and dropping
