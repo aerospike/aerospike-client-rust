@@ -918,8 +918,7 @@ fn aws_provider(block: &Value, http_port: u16) -> aerospike::Result<AwsEc2TagSee
         .region(str_of(block, "region"))
         .endpoint(format!("http://127.0.0.1:{http_port}"))
         .credentials(Credentials::new(FIXTURE_ACCESS_KEY_ID, FIXTURE_SECRET, None)?)
-        .timeout(timeout)
-        .init_timeout(timeout);
+        .timeout(timeout);
     for filter in get(block, "filters").and_then(Value::as_sequence).into_iter().flatten() {
         let values: Vec<String> = get(filter, "values")
             .and_then(Value::as_sequence)

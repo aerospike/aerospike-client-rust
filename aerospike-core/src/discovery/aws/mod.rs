@@ -96,10 +96,8 @@ impl FromStr for AddressField {
 
 /// Default port set on every host.
 pub const DEFAULT_PORT: u16 = 3000;
-/// Default total time for one tend refresh, in milliseconds.
-pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
-/// Default total time for the first refresh, in milliseconds.
-pub const DEFAULT_INIT_TIMEOUT_MS: u32 = 10_000;
+/// Default total time for one refresh, the first included, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u32 = 5000;
 
 const API_VERSION: &str = "2016-11-15";
 const STATE_FILTER: &str = "instance-state-name";
@@ -168,8 +166,8 @@ const SERVICE: &str = "ec2";
 /// fails in tend mode, and when [`timeout`](Builder::timeout) exceeds
 /// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout).
 /// Every connect and read of one refresh, credentials included, is bounded
-/// by the time left of the timeout, and the first refresh by
-/// [`init_timeout`](Builder::init_timeout). The endpoint host name is
+/// by the time left of the timeout, at client construction and on every
+/// later refresh. The endpoint host name is
 /// resolved by the system resolver, which the provider cannot bound. The
 /// provider starts no task of its own and uses no HTTP proxy.
 ///
@@ -203,7 +201,6 @@ pub struct AwsEc2TagSeedCandidateProvider {
     port: u16,
     tls_name: Option<String>,
     timeout: u32,
-    init_timeout: u32,
     endpoint: Option<String>,
     url: Url,
     host_header: String,
@@ -221,7 +218,6 @@ impl fmt::Debug for AwsEc2TagSeedCandidateProvider {
             .field("port", &self.port)
             .field("tls_name", &self.tls_name)
             .field("timeout", &self.timeout)
-            .field("init_timeout", &self.init_timeout)
             .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
     }
@@ -270,16 +266,11 @@ impl AwsEc2TagSeedCandidateProvider {
         self.tls_name.as_deref()
     }
 
-    /// Total time in milliseconds for one tend refresh, credentials included.
+    /// Total time in milliseconds for one refresh, the first included,
+    /// credentials included.
     #[must_use]
     pub const fn timeout(&self) -> u32 {
         self.timeout
-    }
-
-    /// Total time in milliseconds for the first refresh, credentials included.
-    #[must_use]
-    pub const fn init_timeout(&self) -> u32 {
-        self.init_timeout
     }
 
     /// The configured EC2 endpoint, or `None` for the regional endpoint.
@@ -369,15 +360,10 @@ impl AwsEc2TagSeedCandidateProvider {
 #[async_trait::async_trait]
 impl SeedCandidateProvider for AwsEc2TagSeedCandidateProvider {
     /// Lists the running instances matching the filters and returns one host
-    /// per instance. The first call, at client initialization, is bounded by
-    /// [`init_timeout`](Self::init_timeout); later calls by
-    /// [`timeout`](Self::timeout).
-    async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
-        let budget = if ctx.tend_iteration == 0 {
-            self.init_timeout
-        } else {
-            self.timeout
-        };
+    /// per instance. Every call, the first at client initialization
+    /// included, is bounded by [`timeout`](Self::timeout).
+    async fn refresh_seed_candidates(&self, _ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
+        let budget = self.timeout;
         let deadline = Instant::now() + Duration::from_millis(u64::from(budget));
         let credentials = self.chain.get(deadline).await?;
         let mut addresses = BTreeSet::new();
@@ -436,8 +422,8 @@ impl SeedCandidateProvider for AwsEc2TagSeedCandidateProvider {
     }
 
     /// `false`: all I/O of one refresh is bounded by
-    /// [`timeout`](Self::timeout), or [`init_timeout`](Self::init_timeout)
-    /// for the first, but an EC2 call does not fit a tend deadline. The
+    /// [`timeout`](Self::timeout), but an EC2 call does not fit a tend
+    /// deadline. The
     /// provider runs in thread mode only.
     fn supports_deadline(&self) -> bool {
         false
@@ -462,7 +448,6 @@ pub struct Builder {
     port: Option<u16>,
     tls_name: Option<String>,
     timeout: Option<u32>,
-    init_timeout: Option<u32>,
     endpoint: Option<String>,
     credentials: Option<Credentials>,
     credentials_hook: Option<CredentialsHook>,
@@ -478,7 +463,6 @@ impl fmt::Debug for Builder {
             .field("port", &self.port)
             .field("tls_name", &self.tls_name)
             .field("timeout", &self.timeout)
-            .field("init_timeout", &self.init_timeout)
             .field("endpoint", &self.endpoint)
             .field("credentials", &self.credentials)
             .field("credentials_hook", &self.credentials_hook.is_some())
@@ -549,22 +533,14 @@ impl Builder {
         self
     }
 
-    /// Total time in milliseconds for one refresh after the first,
-    /// credentials and every page included. Must be greater than zero and
-    /// must not exceed the discovery refresh timeout, which is checked at
-    /// client construction. Default: [`DEFAULT_TIMEOUT_MS`].
+    /// Total time in milliseconds for one refresh, credentials and every
+    /// page included, at client construction and on every later refresh.
+    /// Must be greater than zero and must not exceed the discovery refresh
+    /// timeout, which is checked at client construction. Default:
+    /// [`DEFAULT_TIMEOUT_MS`].
     #[must_use]
     pub const fn timeout(mut self, timeout_ms: u32) -> Self {
         self.timeout = Some(timeout_ms);
-        self
-    }
-
-    /// Total time in milliseconds for the first refresh, which runs in the
-    /// client constructor and resolves the credential chain. Must be greater
-    /// than zero. Default: [`DEFAULT_INIT_TIMEOUT_MS`].
-    #[must_use]
-    pub const fn init_timeout(mut self, init_timeout_ms: u32) -> Self {
-        self.init_timeout = Some(init_timeout_ms);
         self
     }
 
@@ -655,12 +631,6 @@ impl Builder {
                 "Invalid AWS EC2 seed provider timeout: 0",
             ));
         }
-        let init_timeout = self.init_timeout.unwrap_or(DEFAULT_INIT_TIMEOUT_MS);
-        if init_timeout == 0 {
-            return Err(Error::invalid_argument(
-                "Invalid AWS EC2 seed provider init_timeout: 0",
-            ));
-        }
         if self.credentials.is_some() && self.credentials_hook.is_some() {
             return Err(Error::invalid_argument(
                 "Invalid AWS EC2 seed provider credentials: credentials and credentials_hook \
@@ -694,7 +664,6 @@ impl Builder {
             port,
             tls_name: self.tls_name,
             timeout,
-            init_timeout,
             endpoint: self.endpoint,
             url,
             host_header,
@@ -787,7 +756,6 @@ mod tests {
             .tag_filter("aerospike-cluster", ["prod-a"])
             .environment(env)
             .timeout(2000)
-            .init_timeout(2000)
     }
 
     #[aerospike_macro::test]
@@ -909,21 +877,21 @@ mod tests {
         assert!(err.to_string().contains("invalid DescribeInstances response"), "{err}");
     }
 
+    /// One budget bounds every refresh: the first, in the client
+    /// constructor, has no longer one of its own.
     #[aerospike_macro::test]
-    async fn unanswered_endpoint_fails_within_the_timeout_and_init_timeout() {
+    async fn unanswered_endpoint_fails_within_the_timeout_on_every_refresh() {
         let handler: Handler = Arc::new(|_| ok(""));
         let ec2 = StubHttpServer::start(handler).await;
         ec2.set_silent(true);
-        let provider = builder(env_with_keys(&ec2)).timeout(100).init_timeout(300).build().unwrap();
-        let started = Instant::now();
-        let err = provider.refresh_seed_candidates(&ctx(0)).await.unwrap_err();
-        assert_eq!(err.base_message(), "AWS EC2 seed provider: DescribeInstances timed out after 300ms");
-        let elapsed = started.elapsed();
-        assert!(elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(800), "{elapsed:?}");
-        let started = Instant::now();
-        let err = provider.refresh_seed_candidates(&ctx(5)).await.unwrap_err();
-        assert_eq!(err.base_message(), "AWS EC2 seed provider: DescribeInstances timed out after 100ms");
-        assert!(started.elapsed() < Duration::from_millis(500));
+        let provider = builder(env_with_keys(&ec2)).timeout(100).build().unwrap();
+        for tend_iteration in [0, 5] {
+            let started = Instant::now();
+            let err = provider.refresh_seed_candidates(&ctx(tend_iteration)).await.unwrap_err();
+            assert_eq!(err.base_message(), "AWS EC2 seed provider: DescribeInstances timed out after 100ms");
+            let elapsed = started.elapsed();
+            assert!(elapsed >= Duration::from_millis(80) && elapsed < Duration::from_millis(500), "{elapsed:?}");
+        }
     }
 
     #[aerospike_macro::test]
@@ -991,7 +959,7 @@ mod tests {
         .unwrap_err();
         assert!(
             err.to_string().contains(
-                "AWS EC2 seed provider timeout 2000 must be less or equal to the discovery refresh timeout 1500"
+                "AWS EC2 seed provider timeout 5000 must be less or equal to the discovery refresh timeout 1500"
             ),
             "{err}"
         );
@@ -1012,7 +980,6 @@ mod tests {
             (b().port(0), "port: 0"),
             (b().tls_name(""), "tls_name: empty"),
             (b().timeout(0), "timeout: 0"),
-            (b().init_timeout(0), "init_timeout: 0"),
             (b().endpoint("ftp://x"), "endpoint: 'ftp://x'"),
             (b().endpoint("https://x/?q=1"), "no query"),
             (
@@ -1041,7 +1008,6 @@ mod tests {
         assert_eq!(p.port(), DEFAULT_PORT);
         assert_eq!(p.tls_name(), None);
         assert_eq!(p.timeout(), DEFAULT_TIMEOUT_MS);
-        assert_eq!(p.init_timeout(), DEFAULT_INIT_TIMEOUT_MS);
         assert_eq!(p.endpoint(), None);
         assert_eq!(p.url, Url::parse("https://ec2.eu-west-1.amazonaws.com").unwrap());
         assert_eq!(p.to_string(), "aws-tags eu-west-1 [(\"tag:a\", [\"9\"]), (\"b\", [\"2\", \"3\"])]");

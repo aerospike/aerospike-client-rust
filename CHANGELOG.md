@@ -146,8 +146,10 @@
     `discovery_execution_mode` to `DiscoveryExecutionMode::Tend` (YAML `execution_mode: tend`) for
     the earlier behaviour, where `discovery_tend_refresh_deadline` applies; it is not looked at in
     thread mode. The `aws-tags` provider runs in thread mode only: `supports_deadline` is `false`,
-    its default `timeout` is 2000 ms (was 80 ms), and client construction fails with an invalid
-    argument error in tend mode. The `dns` provider runs in either mode, and a `timeout` that is not
+    its default `timeout` is 5000 ms (was 80 ms) and bounds every refresh, the first in the client
+    constructor included (`Builder::init_timeout`, `init_timeout()` and the YAML key
+    `init_timeout_ms` are gone; the key is passed over like any unknown one), and client
+    construction fails with an invalid argument error in tend mode. The `dns` provider runs in either mode, and a `timeout` that is not
     set is 2000 ms in thread mode and 80 ms in tend mode (`dns::DEFAULT_TIMEOUT_MS` is now 2000,
     `dns::DEFAULT_TEND_TIMEOUT_MS` 80).
   * [CLIENT-5975] `SeedCandidateProvider::supports_deadline` is optional and defaults to `false`.

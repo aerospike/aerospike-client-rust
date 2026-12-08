@@ -712,9 +712,6 @@ fn aws_provider(value: &ConfigValue, build: bool) -> Result<Option<Arc<dyn SeedC
     if let Some(value) = map.get("timeout_ms") {
         builder = builder.timeout(int_value(&format!("{path}.timeout_ms"), value, 1, i64::from(u32::MAX))?);
     }
-    if let Some(value) = map.get("init_timeout_ms") {
-        builder = builder.init_timeout(int_value(&format!("{path}.init_timeout_ms"), value, 1, i64::from(u32::MAX))?);
-    }
     if let Some(value) = map.get("endpoint") {
         builder = builder.endpoint(string_value(&format!("{path}.endpoint"), value)?);
     }
@@ -990,11 +987,14 @@ static:
     #[test]
     fn aws_block_builds_the_aws_provider() {
         let policy = resolve(
-            "static:\n  client:\n    discovery:\n      provider: aws-tags\n      merge_policy: merge\n      tend_refresh_deadline_ms: 100\n      aws:\n        region: eu-west-1\n        filters:\n          - name: tag:aerospike-cluster\n            values:\n              - prod-a\n              - prod-b\n          - name: subnet-id\n            values:\n              - subnet-0123\n        address_field: public_dns\n        port: 3100\n        tls_name: tls-seed\n        timeout_ms: 60\n        init_timeout_ms: 5000\n        endpoint: https://vpce-0123.ec2.eu-west-1.vpce.amazonaws.com\n        access_key_id: ignored-unknown-key\n",
+            "static:\n  client:\n    discovery:\n      provider: aws-tags\n      merge_policy: merge\n      tend_refresh_deadline_ms: 100\n      aws:\n        region: eu-west-1\n        filters:\n          - name: tag:aerospike-cluster\n            values:\n              - prod-a\n              - prod-b\n          - name: subnet-id\n            values:\n              - subnet-0123\n        address_field: public_dns\n        port: 3100\n        tls_name: tls-seed\n        timeout_ms: 60\n        init_timeout_ms: ten\n        endpoint: https://vpce-0123.ec2.eu-west-1.vpce.amazonaws.com\n        access_key_id: ignored-unknown-key\n",
         )
         .unwrap();
         let provider = policy.seed_candidate_provider.unwrap();
         assert_eq!(provider.name(), "aws-tags");
+        // `init_timeout_ms` is no key any more: it is passed over like any
+        // unknown one, whatever its value, and the first refresh has the
+        // budget of every other.
         assert_eq!(provider.refresh_timeout(), Some(std::time::Duration::from_millis(60)));
     }
 
@@ -1170,7 +1170,6 @@ static:
             ("region: us-east-1\n        filters:\n          - name: a\n            values: []\n", "Invalid static.client.discovery.aws.filters[0].values value '[]': expected a non-empty list of strings"),
             ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        address_field: ip\n", "Invalid static.client.discovery.aws.address_field value 'ip': valid values: private_ip, public_ip, private_dns, public_dns"),
             ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        port: 0\n", "Invalid static.client.discovery.aws.port value '0': expected an integer from 1 to 65535"),
-            ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        init_timeout_ms: x\n", "Invalid static.client.discovery.aws.init_timeout_ms value 'x': expected an integer"),
             ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        endpoint: ftp://x\n", "Invalid static.client.discovery.aws: Invalid argument: Invalid AWS EC2 seed provider endpoint: 'ftp://x'"),
             ("region: US\n        filters:\n          - name: a\n            values: [b]\n", "Invalid static.client.discovery.aws: Invalid argument: Invalid AWS EC2 seed provider region: 'US'"),
             ("region: us-east-1\n        filters:\n          - name: instance-state-name\n            values: [running]\n", "the provider adds instance-state-name=running"),
