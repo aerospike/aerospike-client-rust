@@ -120,7 +120,7 @@ impl QuerySink {
                 if !ctx.active.load(Ordering::Relaxed) {
                     return;
                 }
-                if !(ctx.callback)(Err(e)).await {
+                if !ctx.call(Err(e)).await {
                     ctx.active.store(false, Ordering::Relaxed);
                 }
             }
@@ -143,6 +143,34 @@ impl QuerySink {
         }
         self.err(e).await;
     }
+
+    /// The task that read a node's answer died: a panic, in the callback of
+    /// the caller or in the client. In callback mode the error is what
+    /// [`QueryHandle::wait`] reports and the callback is not called with
+    /// it: it may be the one that panicked. Tokio only: async-std passes
+    /// the panic of a task on to the one that waits for it.
+    #[cfg(feature = "rt-tokio")]
+    pub(crate) async fn task_died(&self, e: Error) {
+        match self {
+            QuerySink::Channel(_) => self.fatal(e).await,
+            QuerySink::Callback(ctx) => {
+                ctx.terminal.lock().get_or_insert(e);
+                ctx.active.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Stops the query when the callback panics, where it is called or where it
+/// is awaited: the unwinding drops this.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The engine state of a callback-mode query: what [`Recordset`] is to the
@@ -157,6 +185,14 @@ pub struct CallbackCtx {
 }
 
 impl CallbackCtx {
+    /// Calls the callback of the caller. One that panics has stopped its
+    /// query at that moment: no task calls it again, with a record of
+    /// another node or with an error.
+    pub(crate) async fn call(&self, row: Result<crate::Record>) -> bool {
+        let _stop = StopOnPanic(&self.active);
+        (self.callback)(row).await
+    }
+
     pub(crate) fn new(callback: QueryCallback, tracker: Arc<TrackerShared>) -> Self {
         CallbackCtx {
             callback,

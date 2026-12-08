@@ -1933,6 +1933,11 @@ impl Client {
     /// node that was not delivered is not lost: a query from the cursor
     /// gives it.
     ///
+    /// A callback that panics has stopped its query the same way. It is not
+    /// called again, not with the error either: on Tokio
+    /// [`wait`](QueryHandle::wait) returns it, and on async-std the panic
+    /// itself is passed on to the task that waits.
+    ///
     /// The returned [`QueryHandle`] can [`wait`](QueryHandle::wait) for
     /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
     /// leaving the query running.
@@ -2597,7 +2602,7 @@ impl Client {
                                 // task had not read is still to read.
                                 failed = true;
                                 tracker.partition_error();
-                                err_sink.fatal(Error::client_error(e.to_string())).await;
+                                err_sink.task_died(Error::client_error(e.to_string())).await;
                                 continue;
                             }
                         };
@@ -2857,7 +2862,7 @@ impl Client {
             }
             QuerySink::Callback(ctx) => {
                 for record in records {
-                    if !(ctx.callback)(Ok(record)).await {
+                    if !ctx.call(Ok(record)).await {
                         sink.close();
                         break;
                     }

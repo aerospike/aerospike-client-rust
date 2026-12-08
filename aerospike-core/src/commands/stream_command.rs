@@ -491,7 +491,7 @@ impl StreamCommand {
                             }
                             let key = rec.key.as_ref().unwrap();
                             let (pid, digest) = (key.partition_id(), key.digest);
-                            let keep_going = (ctx.callback)(Ok(rec)).await;
+                            let keep_going = ctx.call(Ok(rec)).await;
                             ctx.tracker.commit_direct(pid, digest, bval);
                             self.node_partitions.record_count += 1;
                             if !keep_going {

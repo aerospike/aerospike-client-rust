@@ -653,7 +653,9 @@ impl Client {
     /// the query: it is not called again after that, with a record or with
     /// an error. Calls run in parallel across nodes, so one that is running
     /// for another node at that moment runs to its end, and one that starts
-    /// in the same instant can still be made. Returns a [`QueryHandle`] to [`wait`](QueryHandle::wait) for
+    /// in the same instant can still be made. A callback that panics has
+    /// stopped the query the same way, and is not called again.
+    /// Returns a [`QueryHandle`] to [`wait`](QueryHandle::wait) for
     /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
     /// leaving the query running.
     pub fn query_foreach<F>(

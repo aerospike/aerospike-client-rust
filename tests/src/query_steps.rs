@@ -426,6 +426,62 @@ async fn a_callback_that_stopped_the_query_is_given_no_record_of_another_node() 
     assert!(!handle.partition_filter().expect("the query is over").done());
 }
 
+/// A callback that panicked is not called again: not with the error that
+/// ends the query, which `wait` gives, and not with a record of another
+/// node. Here the nodes are asked one at a time, and the second has its turn
+/// when the callback has panicked on a record of the first: it is not asked.
+#[aerospike_macro::test]
+async fn a_callback_that_panicked_is_not_called_again() {
+    let (most, one) = split(9).await;
+    most.hold(3, 1);
+    one.hold(9, 5);
+    let client = client(&[&most, &one]).await;
+    let mut policy = rounds(0);
+    policy.max_concurrent_nodes = 1;
+    // Every call, with a record or with an error.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut handle = client
+        .query_foreach(&policy, PartitionFilter::all(), scan(), move |_row| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("the callback of the test panics on its first call");
+            }
+            async { true }
+        })
+        .await
+        .expect("the query starts");
+    let ended = handle.wait().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the callback was called after it panicked");
+    assert_eq!(most.queries().len() + one.queries().len(), 1, "a node was asked after the callback panicked");
+    assert!(ended.is_err(), "a query whose callback panicked ended well");
+    assert!(!handle.partition_filter().expect("the query is over").done());
+}
+
+/// The same for a callback that panics where it is awaited, not where it is
+/// called.
+#[aerospike_macro::test]
+async fn a_callback_that_panicked_in_its_future_is_not_called_again() {
+    let node = Fake::start("A1", Act::Code(0)).await;
+    node.hold(3, 2).hold(7, 3);
+    let client = client(&[&node]).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let mut handle = client
+        .query_foreach(&rounds(2), PartitionFilter::by_range(0, 16), scan(), move |_row| {
+            let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                tokio::task::yield_now().await;
+                assert!(!first, "the callback of the test panics in its first future");
+                true
+            }
+        })
+        .await
+        .expect("the query starts");
+    let ended = handle.wait().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the callback was called after it panicked");
+    assert!(ended.is_err(), "a query whose callback panicked ended well");
+}
+
 /// The same for an error: a node that refuses the query, when the callback
 /// has stopped it from another node, is not told to the callback, and the
 /// query its caller stopped ends without an error.

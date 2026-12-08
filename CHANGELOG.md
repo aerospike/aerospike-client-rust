@@ -397,7 +397,10 @@
     without another call, and a node whose turn comes after the stop is not asked. A call that
     was already running for another node when the callback returned `false` ends as before,
     and one that starts in the same instant can still be made: the documentation of
-    `query_foreach` says so.
+    `query_foreach` says so. A callback that panicked was called again as well, with records of
+    other nodes until their tasks ended and then with the error of its own panic. A panic now
+    stops the query at once and the callback is not called again; `QueryHandle::wait` returns
+    the error, as before.
   * [CLIENT-6170] `PartitionFilter::by_range(begin, count)` with a count near `usize::MAX`
     panicked on an overflow when the query started, in a build with overflow checks, and passed
     the range check without them. A cursor read with `serde` had the same check. Both are now an
