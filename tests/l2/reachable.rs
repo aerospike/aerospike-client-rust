@@ -94,7 +94,7 @@ fn translation_misses() -> Vec<String> {
 
 /// N-10: on_miss unset (pass_through). port-map covers every node but the
 /// reachable one, whose advertised address is used unchanged for its node.
-/// All nodes join, no translation miss is logged and the partition map is
+/// All nodes join, the miss is warned of once and the partition map is
 /// complete.
 #[test]
 fn n10_unmapped_peer_passes_through_unchanged() {
@@ -150,7 +150,11 @@ fn n10_unmapped_peer_passes_through_unchanged() {
 
         let owners = topo::owners(&topo::assert_all_partitions_owned("N-10", &client).await);
         assert_eq!(topo::node_names().await, owners.keys().cloned().collect::<Vec<_>>());
-        assert_eq!(Vec::<String>::new(), translation_misses());
+        let misses = translation_misses();
+        assert_eq!(1, misses.len(), "One miss warning for {}: {misses:?}", reachable.name);
+        for part in [reachable.name.as_str(), advertised.as_str(), "port-map", "pass_through"] {
+            assert!(misses[0].contains(part), "{part} not in: {}", misses[0]);
+        }
         client.close().await.expect("close");
     });
 }
@@ -164,7 +168,7 @@ fn alternate_default_joins_nodes_with_alternate() {
         if !require_alternates() {
             return;
         }
-        assert_alternate_joins("alternate-default", alternate_policy()).await;
+        assert_alternate_joins("alternate-default", alternate_policy(), false).await;
     });
 }
 
@@ -182,7 +186,7 @@ fn alternate_identity_ip_map_strict_joins() {
         let mut policy = alternate_policy();
         policy.ip_map = Some([(hostname.clone(), hostname)].into_iter().collect());
         policy.translation_on_miss = TranslationMissMode::Strict;
-        assert_alternate_joins("alternate-ipmap-identity-strict", policy).await;
+        assert_alternate_joins("alternate-ipmap-identity-strict", policy, false).await;
     });
 }
 
@@ -197,7 +201,7 @@ fn alternate_empty_custom_pass_through_joins() {
         let mut policy = alternate_policy();
         policy.address_translator = Some(Arc::new(EmptyTranslator));
         policy.translation_on_miss = TranslationMissMode::PassThrough;
-        assert_alternate_joins("alternate-custom-empty-pass-through", policy).await;
+        assert_alternate_joins("alternate-custom-empty-pass-through", policy, true).await;
     });
 }
 
@@ -270,7 +274,7 @@ fn alternate_seed_without_alternate_fails_init() {
     });
 }
 
-async fn assert_alternate_joins(row: &str, policy: ClientPolicy) {
+async fn assert_alternate_joins(row: &str, policy: ClientPolicy, warns_on_miss: bool) {
     let nodes = topo::nodes().await;
     let reachable = reachable(&nodes);
     let with_alternate = with_alternate(&nodes).await;
@@ -310,7 +314,23 @@ async fn assert_alternate_joins(row: &str, policy: ClientPolicy) {
         capture::warnings()
     );
     println!("L2-ALT-LOG {row} {}", missing[0]);
-    assert_eq!(Vec::<String>::new(), translation_misses());
+    let misses = translation_misses();
+    if !warns_on_miss {
+        assert_eq!(Vec::<String>::new(), misses);
+        client.close().await.expect("close");
+        return;
+    }
+    let distinct: std::collections::HashSet<&String> = misses.iter().collect();
+    assert_eq!(distinct.len(), misses.len(), "A miss warned of twice: {misses:?}");
+    for expected in &with_alternate {
+        let alternates = topo::alternates(expected).await;
+        let of_node = misses.iter().filter(|m| m.contains(&expected.name) && m.contains("pass_through")).count();
+        assert!(
+            (1..=alternates.len()).contains(&of_node),
+            "{of_node} miss warnings for {}, at most one for each of {alternates:?}: {misses:?}",
+            expected.name
+        );
+    }
     client.close().await.expect("close");
 }
 

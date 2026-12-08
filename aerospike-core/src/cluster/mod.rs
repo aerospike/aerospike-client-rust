@@ -43,8 +43,8 @@ use self::seed_refresher::{Refresh, SeedRefresher};
 #[cfg(feature = "dynamic-config")]
 use crate::config::{ConfigDocument, ConfigProvider, DynConfig, DynamicConfig};
 use crate::discovery::{
-    AddressTranslator, Endpoint, StaticMapAddressTranslator, StaticSeedCandidateProvider,
-    TranslationMissMode,
+    AddressTranslator, Endpoint, PassThroughMisses, StaticMapAddressTranslator,
+    StaticSeedCandidateProvider, TranslationMissMode,
 };
 use crate::errors::{Error, ErrorKind, Result};
 use crate::metrics::{Labels, MetricsPolicy, NodeMetrics, NodeMetricsSnapshot, PoolGauges};
@@ -114,6 +114,10 @@ pub struct Cluster {
 
     // What a translation miss does, fixed at construction.
     translation_on_miss: TranslationMissMode,
+
+    // The pass-through misses already warned of, kept only when the policy
+    // sets a translator: the default one, over `ip_map`, misses by design.
+    translation_misses: Option<PassThroughMisses>,
 
     // Cluster view change counter passed to the address translator.
     view_change: AtomicU32,
@@ -561,6 +565,10 @@ impl Cluster {
             seed_refresher,
             address_translator,
             translation_on_miss: policy.translation_on_miss,
+            translation_misses: policy
+                .address_translator
+                .as_ref()
+                .map(|_| PassThroughMisses::default()),
             view_change: AtomicU32::new(0),
             initialized: AtomicBool::new(false),
             tending: AtomicBool::new(false),
@@ -1135,7 +1143,12 @@ impl Cluster {
     ///
     /// [`ErrorKind::TranslationMiss`] on a strict miss.
     pub fn translate_endpoint(&self, advertised: &Endpoint) -> Result<Host> {
-        crate::discovery::translate(&*self.address_translator, self.translation_on_miss, advertised)
+        crate::discovery::translate_noting(
+            &*self.address_translator,
+            self.translation_on_miss,
+            advertised,
+            self.translation_misses.as_ref(),
+        )
     }
 
     /// The current seed list.

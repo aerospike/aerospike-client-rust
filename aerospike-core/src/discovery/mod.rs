@@ -156,10 +156,10 @@ pub mod aws;
 pub mod conformance;
 pub mod dns;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::errors::{Error, Result};
@@ -453,7 +453,9 @@ impl fmt::Display for Endpoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TranslationMissMode {
     /// Connect to the advertised endpoint unchanged. YAML value:
-    /// `pass_through`. The default.
+    /// `pass_through`. The default. When the policy sets a translator, the
+    /// miss is logged as a warning, once for each node and advertised
+    /// address.
     #[default]
     PassThrough,
     /// Do not connect to the advertised endpoint; the miss fails with
@@ -663,6 +665,47 @@ pub fn translate(
     on_miss: TranslationMissMode,
     advertised: &Endpoint,
 ) -> Result<Host> {
+    translate_noting(translator, on_miss, advertised, None)
+}
+
+/// The pass-through misses a client has warned of: a translator set by the
+/// user that has no mapping for an address is a likely gap in its map, and
+/// the client says so once for each node and advertised address, not on
+/// every tend.
+#[derive(Debug, Default)]
+pub(crate) struct PassThroughMisses {
+    seen: Mutex<HashSet<(String, String, u16)>>,
+}
+
+impl PassThroughMisses {
+    /// The warning for a pass-through miss on `advertised`, the first time
+    /// it is asked for that node and address; `None` afterwards.
+    pub(crate) fn first(&self, translator: &str, advertised: &Endpoint) -> Option<String> {
+        let key = (advertised.node_name.clone(), advertised.host.clone(), advertised.port);
+        if !crate::locks::lock(&self.seen).insert(key) {
+            return None;
+        }
+        let list = match advertised.source_list {
+            SourceList::Alternate => "alternate",
+            SourceList::Standard => "standard",
+        };
+        Some(format!(
+            "Address translator {translator} has no mapping for node {} advertised address \
+             {}:{} in the {list} list. Connecting to the advertised address because \
+             translation.on_miss is pass_through",
+            advertised.node_name, advertised.host, advertised.port
+        ))
+    }
+}
+
+/// [`translate`], warning of a pass-through miss the first time `misses`
+/// sees it.
+pub(crate) fn translate_noting(
+    translator: &dyn AddressTranslator,
+    on_miss: TranslationMissMode,
+    advertised: &Endpoint,
+    misses: Option<&PassThroughMisses>,
+) -> Result<Host> {
     // A port is 1 to 65535. A translator that answers port 0 has named no
     // address to connect to, which is a miss, not a host.
     let answer = translator.translate(advertised).filter(|host| {
@@ -689,7 +732,13 @@ pub fn translate(
             TranslationMissMode::Strict => {
                 Err(Error::translation_miss(advertised, &translator.name()))
             }
-            TranslationMissMode::PassThrough => Ok(advertised.to_host()),
+            TranslationMissMode::PassThrough => {
+                let warning = misses.and_then(|m| m.first(&translator.name(), advertised));
+                if let Some(warning) = warning {
+                    warn!("{warning}");
+                }
+                Ok(advertised.to_host())
+            }
         },
     }
 }
@@ -1240,6 +1289,49 @@ mod tests {
         assert!(shared == shared.clone());
         let other: SharedAddressTranslator = Arc::new(PassThroughAddressTranslator);
         assert!(shared != other);
+    }
+
+    /// A pass-through miss is warned of once for a node and an advertised
+    /// address, and never for a hit or a strict miss.
+    #[test]
+    fn a_pass_through_miss_is_warned_of_once_per_node_and_address() {
+        struct OnlyHit;
+        impl AddressTranslator for OnlyHit {
+            fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+                (advertised.host == "hit").then(|| Host::new("x", 9))
+            }
+            fn name(&self) -> String {
+                "only-hit".to_string()
+            }
+        }
+        let misses = PassThroughMisses::default();
+        let miss = Endpoint::new("BB9A", None, "10.0.0.1", 3000, SourceList::Alternate);
+        assert_eq!(
+            misses.first("only-hit", &miss).as_deref(),
+            Some(
+                "Address translator only-hit has no mapping for node BB9A advertised address \
+                 10.0.0.1:3000 in the alternate list. Connecting to the advertised address \
+                 because translation.on_miss is pass_through"
+            )
+        );
+        assert_eq!(misses.first("only-hit", &miss), None);
+        // Another address of the node, and the address on another node.
+        assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.1", 3001)).is_some());
+        assert!(misses.first("only-hit", &ep("BB9B", "10.0.0.1", 3000)).is_some());
+        assert_eq!(misses.first("only-hit", &miss), None);
+
+        // `translate_noting` asks only on a pass-through miss.
+        let misses = PassThroughMisses::default();
+        let on = Some(&misses);
+        let hit = ep("BB9A", "hit", 1);
+        let other = ep("BB9A", "other", 1);
+        translate_noting(&OnlyHit, TranslationMissMode::PassThrough, &hit, on).unwrap();
+        translate_noting(&OnlyHit, TranslationMissMode::Strict, &other, on).unwrap_err();
+        assert!(misses.first("only-hit", &other).is_some(), "not noted by a strict miss");
+        let third = ep("BB9A", "third", 1);
+        let got = translate_noting(&OnlyHit, TranslationMissMode::PassThrough, &third, on).unwrap();
+        assert_eq!(got, Host::new("third", 1));
+        assert_eq!(misses.first("only-hit", &third), None, "noted by the pass-through miss");
     }
 
     #[test]
