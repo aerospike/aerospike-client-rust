@@ -296,11 +296,12 @@ pub struct ClientPolicy {
     /// for a seed. For a peer found on the tend it is the tend interval,
     /// or this timeout when it is set and shorter, over the number of
     /// addresses, between 100 and 250 ms. Each of those connects has this
-    /// timeout; for a peer the connects and the validation after them also
-    /// end by the tend interval. A node that
-    /// fails three tends running is tried on another address of its
-    /// hostname, one address per tend, within the smaller of this timeout and
-    /// half the tend interval.
+    /// timeout; for a peer validated in the tend, with one address or with
+    /// several, the connects and the validation after them also end by the
+    /// tend interval. A peer that fails there is tried again off the tend,
+    /// with no such bound. A node that fails three tends running is tried
+    /// on another address of its hostname, one address per tend, within the
+    /// smaller of this timeout and half the tend interval.
     ///
     /// `0` (the default) falls back to [`timeout`](field@Self::timeout).
     #[cfg_attr(feature = "dynamic-config", config(skip))]
