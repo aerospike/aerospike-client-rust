@@ -1247,7 +1247,10 @@ mod tests {
             assert!(msg.contains(part), "{msg}");
         }
         let alt = Error::alternate_address_missing("BB9B", None);
-        assert_eq!(alt.result_code(), -1);
+        // Java's `ALTERNATE_ADDRESS_MISSING`.
+        assert_eq!(alt.result_code(), -28);
+        let code = alt.client_result_code().expect("a client code");
+        assert_eq!(code.into_string(), "Alternate address missing");
         assert!(alt.to_string().contains("use_services_alternate"));
         assert!(Error::alternate_address_missing("BB9B", Some(&h("127.0.0.1", 1))).to_string().contains("127.0.0.1:1"));
     }

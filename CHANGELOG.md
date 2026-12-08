@@ -110,6 +110,10 @@
     since CLIENT-6033:
     * `static.client.discovery.dns.record_type` is read in any case. `A` and `SRV` were refused,
       and only `a` and `srv` taken.
+    * A node with no alternate access address under `use_services_alternate` is an error with
+      code -28 (`ClientResultCode::AlternateAddressMissing`, Java's `ALTERNATE_ADDRESS_MISSING`),
+      where it had the code of any client error (-1). `ErrorKind::AlternateAddressMissing` is the
+      same. A peer that is left out for it is logged as a warning, not as an error.
   * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
     like any other, as the tech spec requires: the merge policy is applied to it, so under
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and

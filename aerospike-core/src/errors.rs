@@ -554,13 +554,13 @@ impl Error {
     }
 
     /// A node advertises no alternate address while `use_services_alternate`
-    /// is set. A client error, like Java's `AlternateAddressMissing`.
+    /// is set: Java's `AlternateAddressMissing`, code -28.
     #[must_use]
     pub(crate) fn alternate_address_missing(node_name: &str, host: Option<&crate::Host>) -> Error {
         let host = host.map(|h| format!(" {h}")).unwrap_or_default();
         Error::new(
             ErrorKind::AlternateAddressMissing,
-            ClientResultCode::ClientError.into(),
+            ClientResultCode::AlternateAddressMissing.into(),
             Some(format!(
                 "Node {node_name}{host} has no alternate-access-address and \
                  use_services_alternate is true. Configure alternate-access-address on the \

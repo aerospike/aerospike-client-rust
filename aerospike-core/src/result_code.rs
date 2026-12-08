@@ -624,6 +624,10 @@ impl fmt::Display for ResultCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ClientResultCode {
+    /// `use_services_alternate` is set and a node has no alternate access
+    /// address.
+    AlternateAddressMissing,
+
     /// The seed candidate provider failed at client construction and the
     /// merge policy left no seed host to try.
     SeedDiscoveryFailed,
@@ -694,6 +698,7 @@ impl ClientResultCode {
     /// Convert a Java-compatible numeric client code into the enum.
     pub(crate) const fn from_i32(n: i32) -> ClientResultCode {
         match n {
+            -28 => ClientResultCode::AlternateAddressMissing,
             -27 => ClientResultCode::SeedDiscoveryFailed,
             -26 => ClientResultCode::TranslationCollision,
             -25 => ClientResultCode::TranslationMiss,
@@ -720,6 +725,7 @@ impl ClientResultCode {
     /// Convert a client result code into a string.
     pub fn into_string(self) -> String {
         match self {
+            ClientResultCode::AlternateAddressMissing => String::from("Alternate address missing"),
             ClientResultCode::SeedDiscoveryFailed => String::from("Seed discovery failed"),
             ClientResultCode::TranslationCollision => {
                 String::from("Address translation collision")
@@ -760,6 +766,7 @@ impl From<ClientResultCode> for i32 {
     /// Numeric value (inverse of `ClientResultCode::from(i32)`).
     fn from(rc: ClientResultCode) -> i32 {
         match rc {
+            ClientResultCode::AlternateAddressMissing => -28,
             ClientResultCode::SeedDiscoveryFailed => -27,
             ClientResultCode::TranslationCollision => -26,
             ClientResultCode::TranslationMiss => -25,
@@ -817,6 +824,10 @@ mod tests {
         assert_eq!(
             ClientResultCode::from(-27),
             ClientResultCode::SeedDiscoveryFailed
+        );
+        assert_eq!(
+            ClientResultCode::from(-28),
+            ClientResultCode::AlternateAddressMissing
         );
     }
 

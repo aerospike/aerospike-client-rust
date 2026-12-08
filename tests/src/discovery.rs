@@ -1315,7 +1315,7 @@ async fn a_seed_without_an_alternate_address_fails_construction_when_it_has_peer
     };
     let err = expect_err(Client::new(&p, &vec![a.host()]).await);
     assert!(matches!(err.kind(), ErrorKind::AlternateAddressMissing), "{err}");
-    assert_eq!(err.result_code(), -1);
+    assert_eq!(err.result_code(), -28, "{err}");
     let msg = err.to_string();
     for part in ["BB9A", "use_services_alternate", "alternate-access-address", "set use_services_alternate to false"] {
         assert!(msg.contains(part), "{msg} should contain {part}");

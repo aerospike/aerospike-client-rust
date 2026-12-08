@@ -1229,7 +1229,9 @@ impl Cluster {
             // whose translated address another peer or a live node already
             // answers at, never becomes a node.
             if peer.alternate_missing {
-                error!("{}", Error::alternate_address_missing(&peer.node_name, None));
+                // A warning: the cluster goes on with its other nodes. When
+                // it leaves none, the caller is given the error itself.
+                warn!("{}", Error::alternate_address_missing(&peer.node_name, None));
                 for source in &sources {
                     peers.invalidate_pending_generation(source);
                 }
@@ -1342,7 +1344,7 @@ impl Cluster {
                     }
                     self.incr_node_invalid();
                     if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                        error!("Add peer node `{host}` failed: {err}");
+                        warn!("Add peer node `{host}` failed: {err}");
                     } else {
                         warn!("Add peer node `{host}` failed: `{err}`");
                     }
@@ -1840,7 +1842,7 @@ impl Cluster {
             if let Err(err) = seed_node_validator.validate_node(self, seed).await {
                 self.record_seed_error(seed.clone(), &err);
                 if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                    error!("Seed {seed} failed: {err}");
+                    warn!("Seed {seed} failed: {err}");
                 } else {
                     log_error_chain!(err, "Failed to validate seed host: {}", seed);
                 }
@@ -1918,7 +1920,9 @@ impl Cluster {
                 }
 
                 if peer.alternate_missing {
-                    error!("{}", Error::alternate_address_missing(&peer.node_name, None));
+                    // A warning: the cluster goes on with its other nodes. When
+                // it leaves none, the caller is given the error itself.
+                warn!("{}", Error::alternate_address_missing(&peer.node_name, None));
                     if let Some(ref source) = peer.from_node_name {
                         harvest.invalidate_pending_generation(source);
                     }
@@ -1944,7 +1948,7 @@ impl Cluster {
                         harvest.fail(host.clone());
                         self.incr_node_invalid();
                         if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                            error!("Add node {host} failed: {err}");
+                            warn!("Add node {host} failed: {err}");
                         } else {
                             log_error_chain!(err, "Seeding peer host {} failed", host);
                         }
