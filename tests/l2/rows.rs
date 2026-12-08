@@ -53,6 +53,16 @@ impl AddressTranslator for EmptyTranslator {
     }
 }
 
+/// A translator that maps one node to the address it advertises, and no
+/// other: under a strict miss mode that node can be the seed.
+pub struct NodeOnlyTranslator(pub String);
+
+impl AddressTranslator for NodeOnlyTranslator {
+    fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        (advertised.node_name == self.0).then(|| Host::new(&advertised.host, advertised.port))
+    }
+}
+
 /// A port-map the row can replace while the client runs.
 pub struct SwappablePortMap(pub RwLock<PortMapAddressTranslator>);
 
@@ -308,6 +318,35 @@ async fn assert_owned_keys_work(client: &Client, mapped_names: &[String], victim
     assert!(no_master > 0);
     assert!(owned > 0);
     assert!(missed_keys > 0);
+}
+
+/// The seed's own advertised address has no mapping: the seed is not used
+/// and, with no seed left, the client is not made. The error is the miss,
+/// and names the seed node, the list and the translator.
+pub async fn assert_strict_miss_rejects_seed(
+    row: &str,
+    policy: ClientPolicy,
+    seed: Host,
+    seed_name: &str,
+    source_list: &str,
+    translator: &str,
+) {
+    capture::clear();
+    match Client::new(&policy, &vec![seed]).await {
+        Ok(client) => {
+            client.close().await.expect("close");
+            panic!("{row}: client constructed at a seed with no mapping for its own address");
+        }
+        Err(e) => {
+            let message = e.to_string();
+            println!("L2-SEED-MISS {row} {message}");
+            assert!(matches!(e.kind(), ErrorKind::TranslationMiss), "{e}");
+            assert_eq!(e.result_code(), -25, "{e}");
+            for part in [seed_name, source_list, translator] {
+                assert!(message.contains(part), "{part} not in: {message}");
+            }
+        }
+    }
 }
 
 async fn assert_strict_miss_drops_peers(row: &str, policy: ClientPolicy, translator: &str) {
@@ -1116,29 +1155,41 @@ fn n14_use_services_alternate_without_alternate_fails_init() {
     });
 }
 
-/// on_miss strict with an empty static-map (ip_map): every peer misses, the
-/// error names the peer, its advertised endpoint, the standard list and the
-/// translator, and is repeated every tend. Only the seed is a node and
-/// serves the keys it holds.
+/// on_miss strict with an empty static-map (ip_map): the seed's own
+/// advertised address misses, so the seed is not used and, with no seed
+/// left, initialization fails with the miss, naming the seed node, the
+/// standard list and the translator.
 #[test]
-fn strict_empty_ip_map_drops_peers() {
+fn strict_empty_ip_map_rejects_seed() {
     run("ipmap-empty-strict", || async {
         let mut policy = topo::policy();
         policy.ip_map = Some(Default::default());
         policy.translation_on_miss = TranslationMissMode::Strict;
-        assert_strict_miss_drops_peers("ipmap-empty-strict", policy, "static-map").await;
+        let seed_name = topo::nodes().await[0].name.clone();
+        assert_strict_miss_rejects_seed(
+            "ipmap-empty-strict",
+            policy,
+            topo::seed().await,
+            &seed_name,
+            "standard",
+            "static-map",
+        )
+        .await;
     });
 }
 
-/// on_miss strict with a custom translator that maps nothing: as with the
-/// empty ip_map, named by the translator.
+/// on_miss strict with a custom translator that maps only the seed: every
+/// peer misses, the error names the peer, its advertised endpoint, the
+/// standard list and the translator, and is repeated every tend. Only the
+/// seed is a node and serves the keys it holds.
 #[test]
-fn strict_empty_custom_translator_drops_peers() {
-    run("custom-empty-strict", || async {
+fn strict_seed_only_translator_drops_peers() {
+    run("custom-seed-only-strict", || async {
+        let translator = NodeOnlyTranslator(topo::nodes().await[0].name.clone());
+        let name = translator.name();
         let mut policy = topo::policy();
-        policy.address_translator = Some(Arc::new(EmptyTranslator));
+        policy.address_translator = Some(Arc::new(translator));
         policy.translation_on_miss = TranslationMissMode::Strict;
-        let name = EmptyTranslator.name();
-        assert_strict_miss_drops_peers("custom-empty-strict", policy, &name).await;
+        assert_strict_miss_drops_peers("custom-seed-only-strict", policy, &name).await;
     });
 }

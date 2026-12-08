@@ -28,7 +28,7 @@ use aerospike::discovery::{
 };
 use aerospike::{Client, ClientPolicy, ErrorKind, Host};
 
-use super::rows::{self, EmptyTranslator, MISS_RETRIES};
+use super::rows::{self, EmptyTranslator, NodeOnlyTranslator, MISS_RETRIES};
 use super::topology::{self as topo, L2Node};
 use super::{capture, run, skip_unless};
 
@@ -83,12 +83,9 @@ fn names(nodes: &[L2Node]) -> Vec<String> {
     names
 }
 
-/// The errors that `node` advertises no alternate address.
+/// The warnings that `node` advertises no alternate address.
 fn alternate_missing(node: &L2Node) -> Vec<String> {
-    capture::errors()
-        .into_iter()
-        .filter(|e| e.contains(&format!("Node {}", node.name)) && e.contains("use_services_alternate"))
-        .collect()
+    capture::messages_containing(&[&format!("Node {}", node.name), "use_services_alternate"])
 }
 
 fn translation_misses() -> Vec<String> {
@@ -204,35 +201,47 @@ fn alternate_empty_custom_pass_through_joins() {
     });
 }
 
-/// use_services_alternate, on_miss strict and an empty ip_map: the peer with
-/// an alternate address misses on the alternate list on every tend and only
-/// the seed is a node.
+/// use_services_alternate, on_miss strict and an empty ip_map: the seed's
+/// own alternate address misses, so the seed is not used and initialization
+/// fails with the miss.
 #[test]
-fn alternate_empty_ip_map_strict_drops_peer() {
+fn alternate_empty_ip_map_strict_rejects_seed() {
     run("alternate-ipmap-empty-strict", || async {
         if !require_alternates() {
             return;
         }
+        let seed = with_alternate(&topo::nodes().await).await[0].clone();
         let mut policy = alternate_policy();
         policy.ip_map = Some(Default::default());
         policy.translation_on_miss = TranslationMissMode::Strict;
-        assert_alternate_misses("alternate-ipmap-empty-strict", policy, "static-map").await;
+        rows::assert_strict_miss_rejects_seed(
+            "alternate-ipmap-empty-strict",
+            policy,
+            Host::new(&topo::t().host, seed.port),
+            &seed.name,
+            "alternate",
+            "static-map",
+        )
+        .await;
     });
 }
 
 /// use_services_alternate, on_miss strict and a custom translator that maps
-/// nothing: as with the empty ip_map, named by the translator.
+/// only the seed: the peer with an alternate address misses on the alternate
+/// list on every tend and only the seed is a node.
 #[test]
-fn alternate_empty_custom_strict_drops_peer() {
-    run("alternate-custom-empty-strict", || async {
+fn alternate_seed_only_custom_strict_drops_peer() {
+    run("alternate-custom-seed-only-strict", || async {
         if !require_alternates() {
             return;
         }
+        let seed = with_alternate(&topo::nodes().await).await[0].clone();
+        let translator = NodeOnlyTranslator(seed.name);
+        let name = translator.name();
         let mut policy = alternate_policy();
-        policy.address_translator = Some(Arc::new(EmptyTranslator));
+        policy.address_translator = Some(Arc::new(translator));
         policy.translation_on_miss = TranslationMissMode::Strict;
-        let name = EmptyTranslator.name();
-        assert_alternate_misses("alternate-custom-empty-strict", policy, &name).await;
+        assert_alternate_misses("alternate-custom-seed-only-strict", policy, &name).await;
     });
 }
 
@@ -298,7 +307,7 @@ async fn assert_alternate_joins(row: &str, policy: ClientPolicy) {
         missing.len() >= MISS_RETRIES,
         "Node {} without alternate not reported every tend: {:?}",
         reachable.name,
-        capture::errors()
+        capture::warnings()
     );
     println!("L2-ALT-LOG {row} {}", missing[0]);
     assert_eq!(Vec::<String>::new(), translation_misses());
