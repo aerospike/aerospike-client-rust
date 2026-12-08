@@ -344,8 +344,15 @@ impl Client {
     /// Validates the policy, resolves seed hosts, and brings up the cluster.
     /// Shared by [`new`](Self::new) and [`new_with_config`](Self::new_with_config).
     async fn connect(policy: &ClientPolicy, hosts: &(dyn ToHosts + Send + Sync)) -> Result<Self> {
-        policy.validate()?;
-        let hosts = hosts.to_hosts()?;
+        let hosts = match policy.validate().and_then(|()| hosts.to_hosts()) {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                // No cluster was made to close the provider and the
+                // translator of the policy through.
+                Cluster::close_unused(policy).await;
+                return Err(error);
+            }
+        };
         let cluster = Cluster::new(policy.clone(), &hosts).await?;
 
         Ok(Client { cluster })
@@ -379,8 +386,15 @@ impl Client {
                 log_error_chain!(err, "Error loading initial dynamic configuration");
             }
         }
-        policy.validate()?;
-        let hosts = hosts.to_hosts()?;
+        let hosts = match policy.validate().and_then(|()| hosts.to_hosts()) {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                // As in `connect`. The provider and the translator may be
+                // the ones the file selected, which no caller holds.
+                Cluster::close_unused(&policy).await;
+                return Err(error);
+            }
+        };
         let cluster = Cluster::new(policy, &hosts).await?;
         cluster.attach_dyn_config(provider, initial_doc).await;
 

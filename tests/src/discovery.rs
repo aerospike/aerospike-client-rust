@@ -926,6 +926,44 @@ async fn a_failed_construction_closes_the_provider_once() {
     }
 }
 
+// The same holds for a construction that fails before anything is
+// connected, on a policy that does not validate: the provider and the
+// translator are closed once, before the error is returned.
+#[aerospike_macro::test]
+async fn a_policy_that_does_not_validate_closes_the_provider_and_the_translator_once() {
+    for mode in MODES {
+        for periodic in [false, true] {
+            let provider = Scripted::new(vec![Ok(vec![])], periodic);
+            let translator = recording();
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(provider.clone()),
+                address_translator: Some(translator.clone()),
+                discovery_execution_mode: mode,
+                max_conns_per_node: 0,
+                ..policy()
+            };
+            let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+            assert!(err.to_string().contains("max_conns_per_node"), "{mode} {err}");
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0, "{mode} periodic={periodic}");
+            assert_eq!(provider.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+            assert_eq!(translator.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+        }
+    }
+
+    // Seed hosts that cannot be read are refused at the same point.
+    let provider = Scripted::new(vec![Ok(vec![])], false);
+    let translator = recording();
+    let p = ClientPolicy {
+        seed_candidate_provider: Some(provider.clone()),
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    expect_err(Client::new(&p, &"127.0.0.1:").await);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+}
+
 // A client with no active node asks for a refresh at once instead of
 // waiting out the refresh interval, and reaches the cluster through the
 // seed it brings. One such request is made per refresh interval. In tend
