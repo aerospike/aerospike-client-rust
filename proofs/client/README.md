@@ -20,8 +20,14 @@ written against Kani 0.68. `kani.sh` stops a solver that passes `KANI_MEM_GB` (d
 fit takes the machine with it.
 
 CI runs both (`.github/workflows/proofs.yml`): every night on `v3` with the nightly workflow, and
-on a pull request that touches `aerospike-core/src/net/`, `aerospike-core/src/cluster/`,
-`aerospike-core/src/msgpack/`, `commands/buffer.rs`, `commands/retry_rules.rs`, `commands/error_rules.rs`, `query/round_rules.rs`, `batch/row_rules.rs`, `key.rs` or this directory. It is not a required check, and the pull-request gate does
+on a pull request that touches a file with a proof or the code around it. Under
+`aerospike-core/src/` those are `net/`, `cluster/`, `msgpack/`, `metrics/`, `commands/buffer.rs`,
+`commands/retry_rules.rs`, `commands/error_rules.rs`, `query/round_rules.rs`,
+`query/top_k_merge.rs`, `batch/row_rules.rs`, `txn_rules.rs`, `vector.rs`, `sampler.rs` and
+`key.rs`; beside them `aerospike-core/Cargo.toml`, this directory and the workflow itself. The
+list in the workflow is the one that counts: a file that gets its first proof is added there. The
+callers of the rules (`client.rs`, `txn.rs` and the commands) are not in it, so a change of a
+caller alone is checked by the nightly run. It is not a required check, and the pull-request gate does
 not run it: the proofs take minutes, and a harness that stops fitting must not block other work.
 The Kani version is pinned there.
 
