@@ -528,7 +528,7 @@ impl NodeValidator {
                 let host = match cluster.translate_endpoint(&endpoint) {
                     Ok(host) => host,
                     Err(e) => {
-                        debug!("for_login_only: {e}");
+                        Self::log_untranslated("for_login_only", &e);
                         continue;
                     }
                 };
@@ -577,6 +577,17 @@ impl NodeValidator {
         }
     }
 
+    /// Logs an address of the node that was left untranslated. A strict
+    /// miss is the policy at work; anything else is the translator failing,
+    /// which the application has to see.
+    fn log_untranslated(what: &str, error: &Error) {
+        if matches!(error.kind(), crate::errors::ErrorKind::TranslationMiss) {
+            debug!("{what}: {error}");
+        } else {
+            warn!("{what}: {error}");
+        }
+    }
+
     /// Translates the addresses the node advertises for itself (`raw`, the
     /// answer to the service command). A strict miss leaves the address out.
     /// Java's `translateHosts`.
@@ -610,7 +621,7 @@ impl NodeValidator {
                 match cluster.translate_endpoint(&endpoint) {
                     Ok(host) => real_hosts.push(host),
                     Err(e) => {
-                        debug!("LB-detect: {e}");
+                        Self::log_untranslated("LB-detect", &e);
                         miss.get_or_insert(e);
                     }
                 }

@@ -494,7 +494,7 @@ impl Cluster {
     /// Closes the translator of a policy that no cluster was made from.
     fn close_unused_translator(policy: &ClientPolicy) {
         if let Some(translator) = &policy.address_translator {
-            translator.close();
+            Self::close_guarded(&**translator);
         }
     }
 
@@ -502,7 +502,15 @@ impl Cluster {
     /// more, so never while the translator is in another call.
     fn close_translator(&self) {
         if !self.translator_closed.swap(true, Ordering::SeqCst) {
-            self.address_translator.close();
+            Self::close_guarded(&*self.address_translator);
+        }
+    }
+
+    /// A translator's `close`. Its panic is a warning: the client closes
+    /// all the same.
+    fn close_guarded(translator: &dyn AddressTranslator) {
+        if let Err(panic) = crate::discovery::guarded(|| translator.close()) {
+            warn!("Address translator {} close panicked: {panic}", translator.name());
         }
     }
 
@@ -1176,7 +1184,13 @@ impl Cluster {
 
     fn cluster_view_changed(&self) {
         let count = self.view_change.fetch_add(1, Ordering::Relaxed) + 1;
-        self.address_translator.on_cluster_view_changed(count);
+        let translator = &self.address_translator;
+        if let Err(panic) = crate::discovery::guarded(|| translator.on_cluster_view_changed(count)) {
+            warn!(
+                "Address translator {} panicked on view change {count}: {panic}",
+                translator.name()
+            );
+        }
     }
 
     /// The name the client logs for the address translator.

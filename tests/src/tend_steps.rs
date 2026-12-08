@@ -996,13 +996,19 @@ async fn a_map_that_cannot_be_read_is_asked_for_again() {
 // A tend that does not finish, and a tend after close
 // ---------------------------------------------------------------------------
 
-/// A translator that panics while its flag is up.
+/// A translator that makes the tend panic while its flag is up. A panic in
+/// `translate` is caught where it is called and costs one address, so this
+/// one misses instead, and panics when the tend asks its name to warn of
+/// the miss: a call the client does not guard.
 struct Panicking(AtomicBool);
 
 impl AddressTranslator for Panicking {
     fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        (!self.0.load(Ordering::SeqCst)).then(|| advertised.to_host())
+    }
+    fn name(&self) -> String {
         assert!(!self.0.load(Ordering::SeqCst), "the translator panics");
-        Some(advertised.to_host())
+        "panicking".to_string()
     }
 }
 
@@ -1025,7 +1031,7 @@ async fn a_tend_that_panics_publishes_nothing_and_the_next_one_runs() {
     let map = masters(&cluster);
 
     // A lists B, and gives away half of what it owns: the tend reads the
-    // list first and panics in the translator.
+    // list first and panics on the translator's name.
     a.lists(6, &[&b]).owns(2, 0..1000);
     translator.0.store(true, Ordering::SeqCst);
     let outcome = std::panic::AssertUnwindSafe(cluster.tend_once()).catch_unwind().await;
@@ -1090,16 +1096,19 @@ async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
-/// A translator that panics while its flag is up, and counts its panics.
+/// As [`Panicking`], counting its panics.
 struct CountingPanics(AtomicBool, AtomicUsize);
 
 impl AddressTranslator for CountingPanics {
     fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        (!self.0.load(Ordering::SeqCst)).then(|| advertised.to_host())
+    }
+    fn name(&self) -> String {
         if self.0.load(Ordering::SeqCst) {
             self.1.fetch_add(1, Ordering::SeqCst);
             panic!("the translator panics");
         }
-        Some(advertised.to_host())
+        "counting-panics".to_string()
     }
 }
 

@@ -237,7 +237,8 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// are left, construction fails with
     /// [`ClientResultCode::SeedDiscoveryFailed`](crate::ClientResultCode::SeedDiscoveryFailed).
     /// An error on a periodic refresh is logged at warning level and the
-    /// previous seed list is kept.
+    /// previous seed list is kept. A panic is caught and is an error like
+    /// any other, here and in [`close`](Self::close).
     ///
     /// An empty list from a periodic refresh is an answer, not a failure:
     /// the merge policy is applied to it like any other, so under
@@ -298,7 +299,7 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// [`Client::close`](crate::Client::close), from the tend task as it
     /// exits, after the last refresh has returned, and once when the client
     /// could not be constructed, before the error is returned. An error is
-    /// logged at warning level. A provider shared by several clients is
+    /// logged at warning level, and so is a panic. A provider shared by several clients is
     /// closed by each of them. The default does nothing.
     async fn close(&self) -> Result<()> {
         Ok(())
@@ -344,7 +345,10 @@ pub trait AddressTranslator: Send + Sync {
     /// miss, with a warning.
     ///
     /// Runs on the cluster tend task and must be in memory only: no I/O of
-    /// any kind, including name resolution.
+    /// any kind, including name resolution. A panic is caught: the address
+    /// is left out with a warning, as on a strict miss, and the tend goes
+    /// on. A panic in [`on_cluster_view_changed`](Self::on_cluster_view_changed)
+    /// or [`close`](Self::close) is a warning and no more.
     fn translate(&self, advertised: &Endpoint) -> Option<Host>;
 
     /// Notifies the translator that the cluster view changed, so it can drop
@@ -708,6 +712,21 @@ impl PassThroughMisses {
     }
 }
 
+/// Runs a call into a translator, giving what its panic said in place of
+/// the panic.
+pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> std::result::Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|panic| panic_text(&*panic))
+}
+
+/// What a panic said.
+pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
 /// [`translate`], warning of a pass-through miss the first time `misses`
 /// sees it.
 pub(crate) fn translate_noting(
@@ -716,9 +735,22 @@ pub(crate) fn translate_noting(
     advertised: &Endpoint,
     misses: Option<&PassThroughMisses>,
 ) -> Result<Host> {
+    // A translator is the application's code. One that panics has failed
+    // for this address, which the callers leave out as they do a strict
+    // miss; the tend that asked goes on.
+    let answer = guarded(|| translator.translate(advertised)).map_err(|panic| {
+        Error::client_error(format!(
+            "Address translator {} panicked for node {} advertised address {}:{}: {panic}. \
+             The address is not used",
+            translator.name(),
+            advertised.node_name,
+            advertised.host,
+            advertised.port
+        ))
+    })?;
     // A port is 1 to 65535. A translator that answers port 0 has named no
     // address to connect to, which is a miss, not a host.
-    let answer = translator.translate(advertised).filter(|host| {
+    let answer = answer.filter(|host| {
         if host.port == 0 {
             warn!(
                 "Address translator {} returned {} with port 0, outside 1-65535, for {}:{}. \
@@ -1299,6 +1331,32 @@ mod tests {
         assert!(shared == shared.clone());
         let other: SharedAddressTranslator = Arc::new(PassThroughAddressTranslator);
         assert!(shared != other);
+    }
+
+    // A translator that panics is an error for that address, under either
+    // miss mode, and the panic goes no further.
+    #[test]
+    fn a_translator_that_panics_is_an_error_for_that_address() {
+        struct Broken;
+        impl AddressTranslator for Broken {
+            fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+                panic!("no table for {}", advertised.node_name)
+            }
+            fn name(&self) -> String {
+                "broken".to_string()
+            }
+        }
+        let asked = Endpoint::new("BB9A", None, "10.0.0.1", 3000, SourceList::Standard);
+        for mode in [TranslationMissMode::PassThrough, TranslationMissMode::Strict] {
+            let err = translate_noting(&Broken, mode, &asked, None).unwrap_err();
+            assert!(
+                err.to_string().ends_with(
+                    "Address translator broken panicked for node BB9A advertised address \
+                     10.0.0.1:3000: no table for BB9A. The address is not used"
+                ),
+                "{err}"
+            );
+        }
     }
 
     /// A pass-through miss is warned of once for a node and an advertised

@@ -19,15 +19,17 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use aerospike_rt::time::Instant;
 use futures::channel::{mpsc, oneshot};
 use futures::future::{select, Either};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 
 use crate::discovery::{
-    DiscoveryExecutionMode, SeedCandidateContext, SeedCandidateProvider, SeedMergePolicy,
+    panic_text, DiscoveryExecutionMode, SeedCandidateContext, SeedCandidateProvider,
+    SeedMergePolicy,
 };
 use crate::errors::{Error, Result};
 use crate::locks::lock;
@@ -403,8 +405,20 @@ impl Shared {
             self.static_seeds.clone(),
             tend_count,
         );
-        let hosts = self.provider.refresh_seed_candidates(&ctx).await?;
-        self.checked(hosts)
+        // A provider is the application's code. One that panics has failed
+        // this refresh, as one that returned an error has: the task or the
+        // tend that called it goes on to the next.
+        let answer = AssertUnwindSafe(self.provider.refresh_seed_candidates(&ctx))
+            .catch_unwind()
+            .await
+            .map_err(|panic| {
+                Error::client_error(format!(
+                    "Seed candidate provider {} panicked: {}",
+                    self.provider.name(),
+                    panic_text(&*panic)
+                ))
+            })?;
+        self.checked(answer?)
     }
 
     /// A provider's answer, refused whole when one of its hosts cannot be
@@ -556,11 +570,17 @@ impl Shared {
         if self.provider_closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Err(e) = self.provider.close().await {
-            warn!(
+        match AssertUnwindSafe(self.provider.close()).catch_unwind().await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(
                 "Seed candidate provider {} close failed: {e}",
                 self.provider.name()
-            );
+            ),
+            Err(panic) => warn!(
+                "Seed candidate provider {} close panicked: {}",
+                self.provider.name(),
+                panic_text(&*panic)
+            ),
         }
     }
 }

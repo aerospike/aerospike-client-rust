@@ -40,7 +40,9 @@
     name, host, port and the standard or alternate source list). Built in: `static-map` (the default,
     over `ip_map`), `port-map` (`host:port` or node name to `host:port`) and `pass-through`.
     A translator's `close` is called once when its client is closed, and once when the client
-    could not be constructed.
+    could not be constructed. A translator that panics costs the address it was asked about, which
+    is left out with a warning, and not the tend; a panic in `on_cluster_view_changed` or `close`
+    is a warning.
     `translation_on_miss` decides a miss: `PassThrough` (the default: the advertised address is
     connected, with one warning for each node and address when the translator is one the policy
     sets) or `Strict` (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two
@@ -77,7 +79,8 @@
     once, without waiting for it: at most once per refresh interval, never while a refresh is
     running, and never in tend mode. `Client::close` waits for a refresh in flight for at most the
     refresh timeout, then cancels it, and the provider is closed once. A client that could not be
-    constructed closes its provider too, once, before the error is returned. Construction fails when the
+    constructed closes its provider too, once, before the error is returned. A provider that panics
+    has failed that refresh, as one that returned an error has, and the next refresh is made. Construction fails when the
     refresh timeout is 0 in thread mode, and when a built-in provider's timeout exceeds the refresh
     timeout (thread mode) or the tend refresh deadline (tend mode). The YAML keys `execution_mode`
     and `refresh_timeout_ms` used to be refused, so a file written for another client did not load.

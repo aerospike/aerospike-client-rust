@@ -1392,6 +1392,121 @@ async fn a_failed_construction_closes_the_translator_once() {
     assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
 }
 
+/// A translator that panics for one node, and whenever it is told of a view
+/// change or closed.
+struct Faulty {
+    victim: &'static str,
+    asked: AtomicUsize,
+}
+
+impl AddressTranslator for Faulty {
+    fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert!(advertised.node_name != self.victim, "no table for {}", self.victim);
+        None
+    }
+    fn on_cluster_view_changed(&self, view_change: u32) {
+        panic!("view change {view_change} not expected");
+    }
+    fn close(&self) {
+        panic!("nothing to close");
+    }
+}
+
+// A translator that panics costs the client the address it was asked about
+// and nothing else: the node is not connected, the other nodes of the same
+// reply join, the tend goes on, and `close` succeeds. A panic in the view
+// change notice or in `close` is no more than a warning.
+#[aerospike_macro::test]
+async fn a_translator_that_panics_costs_one_address_and_not_the_tend() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    let c = FakeNode::start("BB9C").await;
+    b.claims_no_partitions();
+    c.claims_no_partitions();
+    let translator = Arc::new(Faulty { victim: "BB9B", asked: AtomicUsize::new(0) });
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    a.change_peers(
+        &format!("[[BB9B,,[127.0.0.1:{}]],[BB9C,,[127.0.0.1:{}]]]", b.port(), c.port()),
+        6,
+    );
+    wait_for("node C added", || node_names(&client) == vec!["BB9A", "BB9C"]).await;
+    // The tend is still running: it reads a later peers list too.
+    a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()), 7);
+    wait_for("node C removed", || node_names(&client) == vec!["BB9A"]).await;
+    assert_eq!(b.accepted(), 0, "the address the translator panicked for was connected");
+    client.close().await.expect("close");
+
+    // A seed whose own address the translator panics for is a failed
+    // construction with an error, not a panic in the caller. The seed is
+    // one that is asked for its own addresses: the IPv4-mapped form reaches
+    // the listener and is not loopback to the load balancer check.
+    let translator = Arc::new(Faulty { victim: "BB9A", asked: AtomicUsize::new(0) });
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        fail_if_not_connected: true,
+        ..policy()
+    };
+    let seed = Host::new("::ffff:127.0.0.1", a.port());
+    let err = expect_err(Client::new(&p, &vec![seed]).await);
+    assert!(translator.asked.load(Ordering::SeqCst) > 0);
+    let text = err.to_string();
+    assert!(text.contains("panicked") && text.contains("no table for BB9A"), "{text}");
+}
+
+/// A provider whose first refresh panics, and whose close does.
+struct Unsteady {
+    calls: AtomicUsize,
+    later: Vec<Host>,
+}
+
+#[async_trait::async_trait]
+impl SeedCandidateProvider for Unsteady {
+    async fn refresh_seed_candidates(&self, _ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(call > 0, "registry answer could not be read");
+        Ok(self.later.clone())
+    }
+    fn needs_periodic_refresh(&self) -> bool {
+        true
+    }
+    fn supports_deadline(&self) -> bool {
+        true
+    }
+    async fn close(&self) -> Result<()> {
+        panic!("nothing to close");
+    }
+}
+
+// A seed provider that panics has failed that refresh and no more: the
+// client is constructed on its configured seed, the next refresh is made
+// and used, and `close` succeeds though the provider's close panics.
+#[aerospike_macro::test]
+async fn a_provider_that_panics_fails_one_refresh_and_not_discovery() {
+    let a = FakeNode::start("BB9A").await;
+    let later = Host::new("192.0.2.9", 3000);
+    for mode in MODES {
+        let provider = Arc::new(Unsteady { calls: AtomicUsize::new(0), later: vec![later.clone()] });
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(provider.clone()),
+            discovery_execution_mode: mode,
+            discovery_refresh_interval: 250,
+            discovery_tend_refresh_deadline: 100,
+            ..policy()
+        };
+        let client = connect(&p, &[&a]).await;
+        assert_eq!(node_names(&client), vec!["BB9A"], "{mode}");
+        wait_for("the refresh after the panic", || client.seeds().contains(&later)).await;
+        client.close().await.expect("close");
+    }
+}
+
 // A peer whose listener never answers is retried off the tend: another peer
 // advertised meanwhile joins without waiting out the stuck attempt's timeout.
 #[aerospike_macro::test]
