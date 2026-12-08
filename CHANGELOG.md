@@ -47,7 +47,9 @@
     in `on_cluster_view_changed` or `close` is a warning.
     `translation_on_miss` decides a miss: `PassThrough` (the default: the advertised address is
     connected, with one warning for each node and address when the translator is one the policy
-    sets) or `Strict` (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two
+    sets; the client remembers 4096 of them and then starts again, so that a cluster whose nodes
+    change address does not grow the list for good) or `Strict`
+    (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two
     nodes have after translation is used by neither: each goes on to its next address, and a live
     node is kept. Two addresses are one when the port is the same and the host name is, whatever
     its case; names are not resolved. An address that answers under the name of a node the client

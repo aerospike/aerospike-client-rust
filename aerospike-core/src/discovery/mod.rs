@@ -686,18 +686,34 @@ pub fn translate(
 /// user that has no mapping for an address is a likely gap in its map, and
 /// the client says so once for each node and advertised address, not on
 /// every tend.
+///
+/// The addresses it remembers are bounded: in a cluster whose nodes come
+/// and go at new addresses (pods of Kubernetes) they would gather for as
+/// long as the client lives. At [`PASS_THROUGH_MISSES_MAX`] the set is
+/// emptied and starts again, so an address that still misses is warned of
+/// once more.
 #[derive(Debug, Default)]
 pub(crate) struct PassThroughMisses {
     seen: Mutex<HashSet<(String, String, u16)>>,
 }
+
+/// The most pass-through misses a client remembers having warned of.
+pub(crate) const PASS_THROUGH_MISSES_MAX: usize = 4096;
 
 impl PassThroughMisses {
     /// The warning for a pass-through miss on `advertised`, the first time
     /// it is asked for that node and address; `None` afterwards.
     pub(crate) fn first(&self, translator: &str, advertised: &Endpoint) -> Option<String> {
         let key = (advertised.node_name.clone(), advertised.host.clone(), advertised.port);
-        if !crate::locks::lock(&self.seen).insert(key) {
-            return None;
+        {
+            let mut seen = crate::locks::lock(&self.seen);
+            if seen.contains(&key) {
+                return None;
+            }
+            if seen.len() >= PASS_THROUGH_MISSES_MAX {
+                seen.clear();
+            }
+            seen.insert(key);
         }
         let list = match advertised.source_list {
             SourceList::Alternate => "alternate",
@@ -1387,6 +1403,19 @@ mod tests {
         assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.1", 3001)).is_some());
         assert!(misses.first("only-hit", &ep("BB9B", "10.0.0.1", 3000)).is_some());
         assert_eq!(misses.first("only-hit", &miss), None);
+
+        // The set does not grow without end: once full it starts again,
+        // and an address warned of before is warned of once more.
+        let misses = PassThroughMisses::default();
+        for port in 0..PASS_THROUGH_MISSES_MAX {
+            let port = u16::try_from(port).unwrap();
+            assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.2", port)).is_some());
+        }
+        assert_eq!(crate::locks::lock(&misses.seen).len(), PASS_THROUGH_MISSES_MAX);
+        assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.3", 1)).is_some());
+        assert_eq!(crate::locks::lock(&misses.seen).len(), 1);
+        assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.2", 0)).is_some());
+        assert_eq!(misses.first("only-hit", &ep("BB9A", "10.0.0.2", 0)), None);
 
         // `translate_noting` asks only on a pass-through miss.
         let misses = PassThroughMisses::default();
