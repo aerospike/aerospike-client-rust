@@ -118,6 +118,12 @@
       seed either, fails construction with `SeedDiscoveryFailed` (-27), as one that failed does.
       The client used to be made with no node. The message of both says what the merge had:
       "Merge policy: replace, configured seeds: 0". The static provider is not concerned.
+    * Under `TranslationMissMode::Strict` a seed is refused like a peer when the translator has a
+      mapping for none of the addresses the seed advertises for itself; with one mapped address it
+      is used. The seed used to be connected on the address it was configured with. When no seed
+      is left, construction fails with the `TranslationMiss` error itself (-25), which names the
+      node, the address, the list and the translator, where a refused seed with no alternate
+      address was the only error reported so. A strict configuration must now map its seeds too.
   * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
     like any other, as the tech spec requires: the merge policy is applied to it, so under
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and

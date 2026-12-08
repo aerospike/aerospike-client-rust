@@ -24,7 +24,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use crate::cluster::version_parser::{Version, VersionParser};
 use crate::cluster::Cluster;
 use crate::commands::Message;
-use crate::discovery::{Endpoint, SourceList};
+use crate::discovery::{Endpoint, SourceList, TranslationMissMode};
 use crate::errors::{Error, Result};
 use crate::net::{Connection, Host};
 use crate::policy::{AdminPolicy, ClientPolicy};
@@ -308,9 +308,16 @@ impl NodeValidator {
         // the alternate address list must contain the node itself, or it has
         // no alternate access address and cannot be used (Java's
         // `validateAlternateAddress`).
+        //
+        // Under a strict miss mode a seed is asked as well: its own address
+        // must have a translation, as a peer's must (Java's `strictSeed`).
+        // Not after a login-only switch, where the address the node is used
+        // on was translated already.
+        let strict_seed = self.detect_load_balancer
+            && cluster.translation_on_miss == TranslationMissMode::Strict;
         let detect = self.detect_load_balancer && !host_is_loopback(alias);
         let alternate = self.client_policy.use_services_alternate;
-        let address_command: Option<&'static str> = if detect || alternate {
+        let address_command: Option<&'static str> = if detect || alternate || strict_seed {
             Some(cluster.client_policy.load().service_string())
         } else {
             None
@@ -466,9 +473,15 @@ impl NodeValidator {
         // and the seed isn't listed in the service response, the seed is
         // probably an LB. Replace `self.aliases` with the first reachable
         // real backend. Mirrors Java's `setAddress`.
-        if detect {
-            if let Some(s) = service_response {
-                self.maybe_swap_lb_address(cluster, alias, s).await;
+        //
+        // A strict seed that is not looked at for a load balancer (a
+        // loopback one) still has its own addresses translated: with a
+        // mapping for none of them it is not used.
+        if let Some(s) = service_response {
+            if detect {
+                self.maybe_swap_lb_address(cluster, alias, s).await?;
+            } else if strict_seed {
+                self.translate_own_addresses(cluster, alias, s)?;
             }
         }
 
@@ -564,11 +577,17 @@ impl NodeValidator {
         }
     }
 
-    async fn maybe_swap_lb_address(&mut self, cluster: &Cluster, seed: &Host, raw: &str) {
-        // Parse the service response into Hosts, translating each at the
-        // same time so seed comparison happens on post-translation values
-        // (matches Java). A strict miss drops the address.
+    /// Translates the addresses the node advertises for itself (`raw`, the
+    /// answer to the service command). A strict miss leaves the address out.
+    /// Java's `translateHosts`.
+    ///
+    /// # Errors
+    ///
+    /// The first miss, when a mapping was found for no address: the node
+    /// cannot be used.
+    fn translate_own_addresses(&self, cluster: &Cluster, seed: &Host, raw: &str) -> Result<Vec<Host>> {
         let mut real_hosts: Vec<Host> = Vec::new();
+        let mut miss: Option<Error> = None;
         for entry in raw.split(';') {
             if entry.trim().is_empty() {
                 continue;
@@ -590,17 +609,33 @@ impl NodeValidator {
                 );
                 match cluster.translate_endpoint(&endpoint) {
                     Ok(host) => real_hosts.push(host),
-                    Err(e) => debug!("LB-detect: {e}"),
+                    Err(e) => {
+                        debug!("LB-detect: {e}");
+                        miss.get_or_insert(e);
+                    }
                 }
             }
         }
+        match miss {
+            Some(miss) if real_hosts.is_empty() => Err(miss),
+            _ => Ok(real_hosts),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// A strict miss on every address the seed advertises for itself.
+    async fn maybe_swap_lb_address(&mut self, cluster: &Cluster, seed: &Host, raw: &str) -> Result<()> {
+        // The service response as Hosts, translated, so seed comparison
+        // happens on post-translation values (matches Java).
+        let real_hosts = self.translate_own_addresses(cluster, seed, raw)?;
 
         // Seed found in the response — not an LB. Nothing to do.
         if real_hosts
             .iter()
             .any(|h| h.name == seed.name && h.port == seed.port)
         {
-            return;
+            return Ok(());
         }
 
         // Seed missing → LB. Find the first real host that accepts a
@@ -630,7 +665,7 @@ impl NodeValidator {
                     info!("Seed {seed} is a load balancer; using real host {real_alias}");
                     self.aliases = vec![real_alias.clone()];
                     self.address = real_alias.address();
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -639,6 +674,7 @@ impl NodeValidator {
             "Seed {seed} appears to be a load balancer but no real host was reachable; \
              using the original seed address"
         );
+        Ok(())
     }
 }
 

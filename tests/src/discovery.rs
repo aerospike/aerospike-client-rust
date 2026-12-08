@@ -937,7 +937,11 @@ async fn strict_miss_drops_the_missed_peer_and_pass_through_keeps_it() {
         (TranslationMissMode::PassThrough, vec!["BB9A", "BB9B", "BB9C"]),
     ] {
         let p = ClientPolicy {
-            ip_map: Some(HashMap::from([("10.0.0.2".to_string(), "127.0.0.1".to_string())])),
+            // The seed's own address is mapped too: a strict seed needs it.
+            ip_map: Some(HashMap::from([
+                ("10.0.0.2".to_string(), "127.0.0.1".to_string()),
+                ("127.0.0.1".to_string(), "127.0.0.1".to_string()),
+            ])),
             translation_on_miss: on_miss,
             ..policy()
         };
@@ -956,6 +960,7 @@ async fn port_map_translates_by_endpoint_and_by_node_name() {
     c.claims_no_partitions();
     a.peers("[[BB9B,,[10.0.0.2:3000]],[BB9C,,[10.0.0.3:3000]]]");
     let translator = PortMapAddressTranslator::new([
+        ("BB9A".to_string(), format!("127.0.0.1:{}", a.port())),
         ("10.0.0.2:3000".to_string(), format!("127.0.0.1:{}", b.port())),
         ("BB9C".to_string(), format!("127.0.0.1:{}", c.port())),
     ])
@@ -967,6 +972,84 @@ async fn port_map_translates_by_endpoint_and_by_node_name() {
     };
     let client = connect(&p, &[&a]).await;
     assert_eq!(node_names(&client), vec!["BB9A", "BB9B", "BB9C"]);
+    client.close().await.unwrap();
+}
+
+/// A strict policy whose port map knows the given nodes, each at its own
+/// address.
+fn strict_for(mapped: &[&FakeNode]) -> ClientPolicy {
+    let table = mapped.iter().map(|node| {
+        let address = format!("127.0.0.1:{}", node.port());
+        (address.clone(), address)
+    });
+    ClientPolicy {
+        address_translator: Some(Arc::new(PortMapAddressTranslator::new(table).unwrap())),
+        translation_on_miss: TranslationMissMode::Strict,
+        ..policy()
+    }
+}
+
+// Under a strict miss mode a seed is a node like any other: one whose own
+// advertised address has no mapping is not used, and the next seed is tried.
+// The seed used to be taken on the address it was configured with, so a
+// client that was told to refuse unmapped nodes was connected to one.
+#[aerospike_macro::test]
+async fn a_strict_seed_with_no_mapping_for_its_own_address_is_not_used() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+
+    let client = connect(&strict_for(&[&b]), &[&a, &b]).await;
+    assert_eq!(node_names(&client), vec!["BB9B"]);
+    assert!(a.received("service-clear-std"), "the seed is asked for its own address");
+    client.close().await.unwrap();
+
+    // Pass-through keeps the seed, and does not ask it.
+    let c = FakeNode::start("BB9C").await;
+    let p = ClientPolicy { translation_on_miss: TranslationMissMode::PassThrough, ..strict_for(&[&b]) };
+    let client = connect(&p, &[&c]).await;
+    assert_eq!(node_names(&client), vec!["BB9C"]);
+    assert!(!c.received("service-clear-std"));
+    client.close().await.unwrap();
+}
+
+// With no seed left the client is not made, and the error is the miss
+// itself: its code, the node, the address, the list and the translator.
+#[aerospike_macro::test]
+async fn a_strict_miss_on_every_seed_fails_construction_with_the_miss() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    let p = ClientPolicy { fail_if_not_connected: true, ..strict_for(&[&b]) };
+
+    let err = expect_err(Client::new(&p, &vec![a.host()]).await);
+    assert!(matches!(err.kind(), ErrorKind::TranslationMiss), "{err}");
+    assert_eq!(err.result_code(), -25);
+    let text = err.to_string();
+    assert!(
+        text.contains(&format!(
+            "Address translator port-map has no mapping for node BB9A advertised address \
+             127.0.0.1:{} in the standard list",
+            a.port()
+        )),
+        "{text}"
+    );
+
+    // The same for a seed that load-balancer detection looks at: the
+    // IPv4-mapped form reaches the listener and is not loopback to the check.
+    let lb = Host::new("::ffff:127.0.0.1", a.port());
+    let err = expect_err(Client::new(&p, &vec![lb]).await);
+    assert!(matches!(err.kind(), ErrorKind::TranslationMiss), "{err}");
+    assert_eq!(err.result_code(), -25);
+}
+
+// A seed that advertises several addresses is used when one of them has a
+// mapping: the others are left out, as a peer's are.
+#[aerospike_macro::test]
+async fn a_strict_seed_with_one_mapped_address_is_used() {
+    let a = FakeNode::start("BB9A").await;
+    a.set("service-clear-std", &format!("10.9.9.9:3000;127.0.0.1:{}", a.port()));
+    let p = ClientPolicy { fail_if_not_connected: true, ..strict_for(&[&a]) };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
     client.close().await.unwrap();
 }
 

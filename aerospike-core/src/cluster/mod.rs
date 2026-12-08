@@ -216,6 +216,16 @@ pub struct Cluster {
     dyn_config: std::sync::OnceLock<Arc<DynConfig>>,
 }
 
+/// Whether `err` says the seed answered and is refused for what it
+/// advertises: no alternate address, or no translation for its own address.
+/// Java's `isSeedRejected`.
+fn seed_rejected(err: &Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::AlternateAddressMissing | ErrorKind::TranslationMiss
+    )
+}
+
 /// `true` when `node.host().name` parses to a loopback address, or is the
 /// `localhost` / `::1` literal. Used by `peer_exists` as a shortcut for
 /// loopback-host comparisons.
@@ -1764,8 +1774,9 @@ impl Cluster {
     /// The error `Cluster::new` fails with when no seed connected: the
     /// per-seed errors recorded during the most recent `seed_nodes` call in
     /// one connection error, or a generic message when nothing was recorded
-    /// (e.g. the seed list was empty). A seed with no alternate address is
-    /// reported as that error itself, as in Java.
+    /// (e.g. the seed list was empty). A seed with no alternate address, or
+    /// with no translation for its own address under a strict miss mode, is
+    /// reported as that error itself, as in Java (`isSeedRejected`).
     fn init_error(&self) -> Error {
         let errs = self
             .last_seed_errors
@@ -1773,10 +1784,7 @@ impl Cluster {
             .map(|guard| guard.clone())
             .unwrap_or_default();
 
-        if let Some((_, err)) = errs
-            .iter()
-            .find(|(_, e)| matches!(e.kind(), ErrorKind::AlternateAddressMissing))
-        {
+        if let Some((_, err)) = errs.iter().find(|(_, e)| seed_rejected(e)) {
             return err.clone();
         }
 
@@ -1848,7 +1856,7 @@ impl Cluster {
             let mut seed_node_validator = NodeValidator::new_for_seed(self.client_policy());
             if let Err(err) = seed_node_validator.validate_node(self, seed).await {
                 self.record_seed_error(seed.clone(), &err);
-                if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
+                if seed_rejected(&err) {
                     warn!("Seed {seed} failed: {err}");
                 } else {
                     log_error_chain!(err, "Failed to validate seed host: {}", seed);
