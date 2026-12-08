@@ -570,18 +570,21 @@ impl Shared {
         if self.provider_closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        match AssertUnwindSafe(self.provider.close()).catch_unwind().await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(
-                "Seed candidate provider {} close failed: {e}",
-                self.provider.name()
-            ),
-            Err(panic) => warn!(
-                "Seed candidate provider {} close panicked: {}",
-                self.provider.name(),
-                panic_text(&*panic)
-            ),
-        }
+        close_provider_guarded(&*self.provider).await;
+    }
+}
+
+/// A provider's `close`. Its error and its panic are warnings: the client
+/// closes, or fails its construction, all the same.
+pub(crate) async fn close_provider_guarded(provider: &dyn SeedCandidateProvider) {
+    match AssertUnwindSafe(provider.close()).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Seed candidate provider {} close failed: {e}", provider.name()),
+        Err(panic) => warn!(
+            "Seed candidate provider {} close panicked: {}",
+            provider.name(),
+            panic_text(&*panic)
+        ),
     }
 }
 

@@ -496,19 +496,8 @@ impl Cluster {
     /// [`new`](Self::new) is called, on its policy or on its seed hosts,
     /// returns no client to close them through either.
     pub(crate) async fn close_unused(policy: &ClientPolicy) {
-        use futures::FutureExt;
         if let Some(provider) = policy.discovery_provider() {
-            match std::panic::AssertUnwindSafe(provider.close()).catch_unwind().await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    warn!("Seed candidate provider {} close failed: {e}", provider.name());
-                }
-                Err(panic) => warn!(
-                    "Seed candidate provider {} close panicked: {}",
-                    provider.name(),
-                    crate::discovery::panic_text(&*panic)
-                ),
-            }
+            seed_refresher::close_provider_guarded(&*provider).await;
         }
         Self::close_unused_translator(policy);
     }
