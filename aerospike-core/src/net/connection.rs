@@ -444,7 +444,24 @@ impl Connection {
         // would put credentials on a cleartext socket, which is precisely
         // what the setting exists to avoid, so it is refused.
         let login_only = policy.login_only_active();
-        Self::open_inner(host, policy, hashed_pass, session, !login_only, !login_only).await
+        Self::open_inner(host, policy, hashed_pass, session, !login_only, !login_only, None).await
+    }
+
+    /// As [`new`](Self::new), on a TCP connection to `host` that is already
+    /// made when there is one: node validation hands over the connect that
+    /// completed first among a name's addresses instead of making another.
+    #[cfg(not(test))]
+    pub(crate) async fn new_on(
+        host: &Host,
+        policy: &ClientPolicy,
+        hashed_pass: Option<&Login>,
+        stream: Option<TcpStream>,
+    ) -> Result<Self> {
+        let login_only = policy.login_only_active();
+        Self::open_inner(host, policy, hashed_pass, None, !login_only, !login_only, stream)
+            .await
+            .map(|(conn, _session)| conn)
+            .map_err(Error::from)
     }
 
     /// Opens a **TLS** connection and performs the full credential exchange,
@@ -456,11 +473,12 @@ impl Connection {
         host: &Host,
         policy: &ClientPolicy,
         hashed_pass: Option<&Login>,
+        stream: Option<TcpStream>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
     > {
-        Self::open_inner(host, policy, hashed_pass, None, true, true).await
+        Self::open_inner(host, policy, hashed_pass, None, true, true, stream).await
     }
 
     #[cfg(not(test))]
@@ -471,21 +489,25 @@ impl Connection {
         session: Option<&crate::commands::admin_command::SessionInfo>,
         use_tls: bool,
         allow_full_login: bool,
+        connected: Option<TcpStream>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
     > {
         let addr = host.address();
-        let stream =
-            aerospike_rt::timeout(policy.connect_timeout(), TcpStream::connect(addr.clone())).await;
-        let stream = match stream {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(io)) => return Err(ConnectError::new(ConnectPhase::Tcp, Error::from(io))),
-            Err(_) => {
-                return Err(ConnectError::new(
-                    ConnectPhase::Tcp,
-                    Error::connection("Could not open network connection".to_string()),
-                ))
+        let stream = if let Some(stream) = connected {
+            stream
+        } else {
+            let connect = TcpStream::connect(addr.clone());
+            match aerospike_rt::timeout(policy.connect_timeout(), connect).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(io)) => return Err(ConnectError::new(ConnectPhase::Tcp, Error::from(io))),
+                Err(_) => {
+                    return Err(ConnectError::new(
+                        ConnectPhase::Tcp,
+                        Error::connection("Could not open network connection".to_string()),
+                    ))
+                }
             }
         };
 
@@ -575,11 +597,24 @@ impl Connection {
         host: &Host,
         policy: &ClientPolicy,
         hashed_pass: Option<&Login>,
+        _stream: Option<TcpStream>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
     > {
         Self::open(host, policy, hashed_pass, None).await
+    }
+
+    /// `cfg(test)` twin of [`new_on`](Self::new_on): the dummy connection
+    /// has no socket to take over.
+    #[cfg(test)]
+    pub(crate) async fn new_on(
+        host: &Host,
+        policy: &ClientPolicy,
+        hashed_pass: Option<&Login>,
+        _stream: Option<TcpStream>,
+    ) -> Result<Self> {
+        Self::new(host, policy, hashed_pass).await
     }
 
     #[cfg(test)]

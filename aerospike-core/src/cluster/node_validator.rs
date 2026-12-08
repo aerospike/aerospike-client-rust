@@ -17,6 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::str;
 use std::vec::Vec;
 
+use aerospike_rt::net::TcpStream;
 use aerospike_rt::time::{Duration, Instant};
 use futures::future::Either;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -76,8 +77,28 @@ pub struct NodeValidator {
 /// address is started beside it. Long enough that a healthy address has
 /// answered, so a host whose first address is up makes one connect, and
 /// short enough that an address that swallows the connect does not hold a
-/// new node back for a connect timeout.
+/// new node back for a connect timeout. A seed's addresses are this far
+/// apart; a peer's are [`peer_stagger`] apart, which is never more.
 pub const STAGGER_DELAY: Duration = Duration::from_millis(250);
+
+/// The least a peer's addresses are apart, however many there are.
+pub const STAGGER_DELAY_MIN: Duration = Duration::from_millis(100);
+
+/// How far apart the connects to a peer's `addresses` are started, so that
+/// each of them is started inside the time the peer has: that time over the
+/// number of addresses, no less than [`STAGGER_DELAY_MIN`] and no more than
+/// [`STAGGER_DELAY`]. The time is the tend interval, or the connect timeout
+/// when one is set (`connect_timeout` is not 0) and is shorter. Both are in
+/// milliseconds.
+pub fn peer_stagger(addresses: usize, connect_timeout: u32, tend_interval: u32) -> Duration {
+    let budget = if connect_timeout > 0 {
+        connect_timeout.min(tend_interval)
+    } else {
+        tend_interval
+    };
+    let count = u32::try_from(addresses).unwrap_or(u32::MAX).max(1);
+    Duration::from_millis(u64::from(budget / count)).clamp(STAGGER_DELAY_MIN, STAGGER_DELAY)
+}
 
 /// Normalizes a `cluster-name` info value: a server without a configured
 /// cluster name answers `null` (or nothing), which is "no name", not a name.
@@ -147,11 +168,13 @@ impl NodeValidator {
     /// address ahead of the live one would hold a new node back for that
     /// long, and the tend with it. The addresses are connected in turn a
     /// short step apart ([`connect_first`]), the one that validated last
-    /// time first, and the first that connects is validated. For a peer the
-    /// connects end by the tend interval, so one host cannot hold the tend
-    /// for longer; a seed has no such bound, since nothing waits behind it
-    /// but the caller. Mirrors the Java client's `validateNode` and
-    /// `seedNode`.
+    /// time first, and the first that connects is validated on that
+    /// connection. For a peer the connects and the validation after them
+    /// end by the tend interval, so one host cannot hold the tend for
+    /// longer, and the step between its addresses is [`peer_stagger`]; a
+    /// seed has no such bound, since nothing waits behind it but the
+    /// caller, and its addresses are [`STAGGER_DELAY`] apart. Mirrors the
+    /// Java client's `validateNode` and `seedNode`.
     pub async fn validate_node(&mut self, cluster: &Cluster, host: &Host) -> Result<()> {
         self.resolve_aliases(host)
             .await
@@ -164,23 +187,46 @@ impl NodeValidator {
         let timeout = self.client_policy.connect_timeout();
         let tend_interval = Duration::from_millis(u64::from(self.client_policy.tend_interval));
         let deadline = (staggered && !self.seed).then(|| Instant::now() + tend_interval);
+        let stagger = if self.seed {
+            STAGGER_DELAY
+        } else {
+            peer_stagger(
+                count,
+                self.client_policy.connect_timeout,
+                self.client_policy.tend_interval,
+            )
+        };
 
         let mut last_err = None;
         loop {
-            let alias = if staggered {
-                let connected =
-                    connect_first(&mut remaining, timeout, deadline, STAGGER_DELAY, probe).await;
-                match connected {
-                    Some(alias) => alias,
+            let (alias, connected) = if staggered {
+                match connect_first(&mut remaining, timeout, deadline, stagger, probe).await {
+                    Some((alias, stream)) => (alias, Some(stream)),
                     None => break,
                 }
             } else if remaining.is_empty() {
                 break;
             } else {
-                remaining.remove(0)
+                (remaining.remove(0), None)
             };
 
-            match self.validate_alias(cluster, &alias).await {
+            // The connect that completed is the connection the node is
+            // validated on. A peer's validation has what is left of the
+            // tend interval, as its connects had.
+            let validation = self.validate_alias(cluster, &alias, connected);
+            let validated = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    aerospike_rt::timeout(left, validation).await.unwrap_or_else(|_| {
+                        Err(Error::timeout(format!(
+                            "Validation of {alias} did not finish within tend interval {}ms",
+                            tend_interval.as_millis()
+                        )))
+                    })
+                }
+                None => validation.await,
+            };
+            match validated {
                 Ok(()) => {
                     promote_alias(&mut self.aliases, &alias);
                     self.set_hostname(host, &alias);
@@ -219,7 +265,7 @@ impl NodeValidator {
         limit: Duration,
     ) -> Result<()> {
         self.aliases = vec![alias.clone()];
-        match aerospike_rt::timeout(limit, self.validate_alias(cluster, alias)).await {
+        match aerospike_rt::timeout(limit, self.validate_alias(cluster, alias, None)).await {
             Ok(result) => result?,
             Err(_) => {
                 return Err(Error::timeout(format!(
@@ -268,18 +314,26 @@ impl NodeValidator {
         }
     }
 
-    async fn validate_alias(&mut self, cluster: &Cluster, alias: &Host) -> Result<()> {
+    /// Validates the node at `alias`, on `connected` when the TCP connection
+    /// to it is already made.
+    async fn validate_alias(
+        &mut self,
+        cluster: &Cluster,
+        alias: &Host,
+        connected: Option<TcpStream>,
+    ) -> Result<()> {
         // `for_login_only` keeps exactly one connection encrypted: this one,
         // which carries the credential exchange. Java does the same in
         // `NodeValidator.validateAddress` before handing off to `SwitchClear`.
         let login_only = self.client_policy.login_only_active();
+        let login = cluster.login();
         let (mut conn, session) = if login_only {
-            Connection::open_tls_login(alias, &self.client_policy, cluster.login().as_ref())
+            Connection::open_tls_login(alias, &self.client_policy, login.as_ref(), connected)
                 .await
                 .map_err(Error::from)?
         } else {
             (
-                Connection::new(alias, &self.client_policy, cluster.login().as_ref()).await?,
+                Connection::new_on(alias, &self.client_policy, login.as_ref(), connected).await?,
                 None,
             )
         };
@@ -716,20 +770,18 @@ fn prefer_address(mut addresses: Vec<Host>, preferred: Option<&str>) -> Vec<Host
     addresses
 }
 
-/// A bare TCP connect to an address, dropped as soon as it is made: whether
-/// the address is there to be validated.
-async fn probe(address: Host) -> std::io::Result<()> {
+/// A bare TCP connect to an address. The one that completes first is the
+/// connection the node is validated on; the others are dropped.
+async fn probe(address: Host) -> std::io::Result<TcpStream> {
     let ip: IpAddr = address
         .name
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    aerospike_rt::net::TcpStream::connect(SocketAddr::new(ip, address.port))
-        .await
-        .map(drop)
+    TcpStream::connect(SocketAddr::new(ip, address.port)).await
 }
 
-/// Returns the first of `addresses` whose connect completes, or `None` when
-/// every connect fails or times out.
+/// Returns the first of `addresses` whose connect completes, with what the
+/// connect made, or `None` when every connect fails or times out.
 ///
 /// Connects are started one at a time in list order: the next one when
 /// `stagger` has passed since the last was started, or at once when an
@@ -741,16 +793,16 @@ async fn probe(address: Host) -> std::io::Result<()> {
 /// The returned address and the addresses whose connect failed are removed
 /// from the list; one still connecting stays, so a caller whose validation
 /// of the returned address fails can call again for the rest.
-pub async fn connect_first<C, F>(
+pub async fn connect_first<C, F, T>(
     addresses: &mut Vec<Host>,
     timeout: Duration,
     deadline: Option<Instant>,
     stagger: Duration,
     connect: C,
-) -> Option<Host>
+) -> Option<(Host, T)>
 where
     C: Fn(Host) -> F,
-    F: Future<Output = std::io::Result<()>>,
+    F: Future<Output = std::io::Result<T>>,
 {
     let mut pending = FuturesUnordered::new();
     let mut started: Vec<Host> = Vec::new();
@@ -769,7 +821,10 @@ where
             let attempt = connect(address.clone());
             started.push(address.clone());
             pending.push(async move {
-                let connected = matches!(aerospike_rt::timeout(limit, attempt).await, Ok(Ok(())));
+                let connected = match aerospike_rt::timeout(limit, attempt).await {
+                    Ok(Ok(connected)) => Some(connected),
+                    _ => None,
+                };
                 (address, connected)
             });
             start_at = now + stagger;
@@ -799,8 +854,8 @@ where
 
         if let Some((address, connected)) = completed {
             addresses.retain(|a| *a != address);
-            if connected {
-                return Some(address);
+            if let Some(connected) = connected {
+                return Some((address, connected));
             }
             debug!("Address {address} failed to connect");
             // A failed connect lets the next one start at once.
@@ -988,8 +1043,37 @@ mod connect_first_tests {
             let took = begin.elapsed();
             let left = list.into_iter().map(|h| h.name).collect();
             let started = started.lock().unwrap().clone();
-            (first.map(|h| h.name), left, started, took)
+            (first.map(|(h, ())| h.name), left, started, took)
         })
+    }
+
+    /// A peer's addresses are the time it has over their number apart,
+    /// between 100 and 250 ms. The time is the tend interval, or a connect
+    /// timeout that is set and shorter.
+    #[test]
+    fn a_peers_addresses_are_its_budget_over_their_number_apart() {
+        use super::peer_stagger;
+        let ms = |addresses, connect_timeout, tend_interval| {
+            peer_stagger(addresses, connect_timeout, tend_interval).as_millis()
+        };
+        // Tend interval 1 s, no connect timeout: 250 ms up to four
+        // addresses, then the interval shared out, never under 100 ms.
+        assert_eq!(ms(2, 0, 1000), 250);
+        assert_eq!(ms(4, 0, 1000), 250);
+        assert_eq!(ms(5, 0, 1000), 200);
+        assert_eq!(ms(8, 0, 1000), 125);
+        assert_eq!(ms(10, 0, 1000), 100);
+        assert_eq!(ms(50, 0, 1000), 100);
+        // A connect timeout that is shorter than the tend interval is the
+        // budget; a longer one is not.
+        assert_eq!(ms(3, 600, 1000), 200);
+        assert_eq!(ms(3, 5000, 1000), 250);
+        assert_eq!(ms(5, 5000, 1000), 200);
+        assert_eq!(ms(2, 150, 1000), 100);
+        // A long tend interval does not stretch the step.
+        assert_eq!(ms(3, 0, 10_000), 250);
+        assert_eq!(ms(1, 0, 1000), 250);
+        assert_eq!(ms(0, 0, 1000), 250);
     }
 
     #[test]

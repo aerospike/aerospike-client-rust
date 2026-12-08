@@ -1739,6 +1739,64 @@ async fn a_name_whose_first_address_is_dead_validates_on_the_next() {
     }
 }
 
+/// Whether `localhost` is a name with several addresses here: the cases
+/// about such a name have nothing to show on a host where it has one.
+async fn localhost_has_several_addresses() -> bool {
+    let count = tokio::net::lookup_host("localhost:3000").await.map_or(0, Iterator::count);
+    if count < 2 {
+        eprintln!("skipped: localhost has {count} address here");
+    }
+    count > 1
+}
+
+// A node reached through a name with several addresses is validated on the
+// connection that completed first: it is not closed and opened again, so
+// the node sees as many connections as one reached by its address does.
+#[aerospike_macro::test]
+async fn a_name_with_several_addresses_costs_no_second_connect() {
+    if !localhost_has_several_addresses().await {
+        return;
+    }
+    let by_address = FakeNode::start("BB9A").await;
+    let client = connect(&policy(), &[&by_address]).await;
+    client.close().await.unwrap();
+
+    let by_name = FakeNode::start("BB9B").await;
+    let client = Client::new(&policy(), &vec![Host::new("localhost", by_name.port())])
+        .await
+        .expect("the name connects");
+    assert_eq!(node_names(&client), vec!["BB9B"]);
+    client.close().await.unwrap();
+
+    assert_eq!(by_name.accepted(), by_address.accepted());
+}
+
+// A peer behind a name with several addresses that takes the connection and
+// then says nothing holds the tend for the tend interval and no longer: the
+// whole validation ends by it, not the connects alone.
+#[aerospike_macro::test]
+async fn a_peer_that_connects_and_stalls_holds_the_tend_for_one_interval() {
+    if !localhost_has_several_addresses().await {
+        return;
+    }
+    let a = FakeNode::start("BB9A").await;
+    let stuck = StuckListener::start().await;
+    let client = Client::new_untended(&policy(), &[a.host()]).expect("the policy validates");
+    client.tend_once().await.expect("the tend returns");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    a.change_peers(&format!("[[BB9B,,[localhost:{}]]]", stuck.port()), 6);
+    let started = tokio::time::Instant::now();
+    client.tend_once().await.expect("the tend returns");
+    let took = started.elapsed();
+    assert!(stuck.accepted() > 0, "the peer was connected");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+    // The tend interval is 250 ms and the timeout of the login and the info
+    // request 1 s.
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    client.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Alternate addresses
 // ---------------------------------------------------------------------------

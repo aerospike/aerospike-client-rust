@@ -455,6 +455,7 @@ impl Queue {
                 &login.tls_host,
                 &self.0.policy,
                 self.0.password_hash.login().as_ref(),
+                None,
             ),
         )
         .await

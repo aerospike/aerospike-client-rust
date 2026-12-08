@@ -291,9 +291,13 @@ pub struct ClientPolicy {
     ///
     /// A hostname that resolves to several addresses does not cost one
     /// connect timeout per unreachable address: its addresses are connected
-    /// 250 ms apart, the one that last validated first, and the first to
-    /// connect is used. Each of those connects has this timeout; for a peer
-    /// found on the tend they also end by the tend interval. A node that
+    /// a step apart, the one that last validated first, and the node is
+    /// validated on the first connection to complete. The step is 250 ms
+    /// for a seed. For a peer found on the tend it is the tend interval,
+    /// or this timeout when it is set and shorter, over the number of
+    /// addresses, between 100 and 250 ms. Each of those connects has this
+    /// timeout; for a peer the connects and the validation after them also
+    /// end by the tend interval. A node that
     /// fails three tends running is tried on another address of its
     /// hostname, one address per tend, within the smaller of this timeout and
     /// half the tend interval.
