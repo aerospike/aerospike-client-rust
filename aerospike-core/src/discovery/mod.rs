@@ -296,9 +296,10 @@ pub trait SeedCandidateProvider: Send + Sync {
 
     /// Releases the provider's resources. Called once after
     /// [`Client::close`](crate::Client::close), from the tend task as it
-    /// exits, after the last refresh has returned. An error is logged at
-    /// warning level. A provider shared by several clients is closed by each
-    /// of them. The default does nothing.
+    /// exits, after the last refresh has returned, and once when the client
+    /// could not be constructed, before the error is returned. An error is
+    /// logged at warning level. A provider shared by several clients is
+    /// closed by each of them. The default does nothing.
     async fn close(&self) -> Result<()> {
         Ok(())
     }

@@ -74,7 +74,8 @@
     later is used by later re-seeds. A tend that finds no active node asks the task for a refresh at
     once, without waiting for it: at most once per refresh interval, never while a refresh is
     running, and never in tend mode. `Client::close` waits for a refresh in flight for at most the
-    refresh timeout, then cancels it, and the provider is closed once. Construction fails when the
+    refresh timeout, then cancels it, and the provider is closed once. A client that could not be
+    constructed closes its provider too, once, before the error is returned. Construction fails when the
     refresh timeout is 0 in thread mode, and when a built-in provider's timeout exceeds the refresh
     timeout (thread mode) or the tend refresh deadline (tend mode). The YAML keys `execution_mode`
     and `refresh_timeout_ms` used to be refused, so a file written for another client did not load.

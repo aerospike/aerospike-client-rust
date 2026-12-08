@@ -865,6 +865,47 @@ async fn a_slow_first_refresh_with_no_other_seed_fails_construction() {
     assert_eq!(provider.calls(), 1);
 }
 
+// A client that could not be constructed closes its provider once, as a
+// closed client does: the caller has no client to close it through. That
+// holds for a provider that left no seed and for one whose seeds could not
+// be connected to.
+#[aerospike_macro::test]
+async fn a_failed_construction_closes_the_provider_once() {
+    // A port nothing listens on.
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Host::new("127.0.0.1", listener.local_addr().unwrap().port())
+    };
+    for mode in MODES {
+        for periodic in [false, true] {
+            let provider = Scripted::new(vec![Ok(vec![])], periodic);
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(provider.clone()),
+                discovery_execution_mode: mode,
+                ..policy()
+            };
+            let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+            assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{mode} {err}");
+            wait_for("provider close", || provider.closed.load(Ordering::SeqCst) >= 1).await;
+
+            let unreachable = Scripted::new(vec![Ok(vec![dead.clone()])], periodic);
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(unreachable.clone()),
+                discovery_execution_mode: mode,
+                fail_if_not_connected: true,
+                ..policy()
+            };
+            let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+            assert!(!matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{mode} {err}");
+            wait_for("provider close", || unreachable.closed.load(Ordering::SeqCst) >= 1).await;
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(provider.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+            assert_eq!(unreachable.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+        }
+    }
+}
+
 // A client with no active node asks for a refresh at once instead of
 // waiting out the refresh interval, and reaches the cluster through the
 // seed it brings. One such request is made per refresh interval. In tend

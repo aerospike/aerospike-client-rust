@@ -448,16 +448,46 @@ impl Cluster {
                 || "returned no hosts and no seed host is left".to_string(),
                 |error| format!("failed and no seed host is left: {error}"),
             );
-            return Err(Error::seed_discovery_failed(format!(
+            let error = Error::seed_discovery_failed(format!(
                 "Seed candidate provider {} {reason}. Merge policy: {}, configured seeds: {}",
                 refresher.provider_name(),
                 policy.discovery_merge_policy.as_str(),
                 hosts.len()
-            )));
+            ));
+            // No client is returned to close the provider through.
+            refresher.close().await;
+            return Err(error);
         }
         Self::default_tls_names(&policy, &mut seeds);
 
-        let cluster = Self::assemble(policy, seeds, refresher, tx)?;
+        // Hashed before the cluster takes the provider: a failure here
+        // still has it to close.
+        let hashed_pass = match PasswordHash::of(&policy) {
+            Ok(hash) => hash,
+            Err(error) => {
+                refresher.close().await;
+                return Err(error);
+            }
+        };
+        let cluster = Self::assemble(policy, seeds, refresher, tx, hashed_pass);
+        // A construction that fails from here on has no tend task and
+        // returns no client: the cluster is closed here, and its provider
+        // with it, as `Client::close` would.
+        if let Err(error) = Self::connect(&cluster).await {
+            let _ = cluster.close().await;
+            return Err(error);
+        }
+
+        // The tend does not keep the cluster alive: a client that is dropped
+        // without `close` ends it.
+        let handle = aerospike_rt::spawn(Cluster::tend_thread(Arc::downgrade(&cluster), rx));
+        *lock(&cluster.tend_task) = Some(handle);
+        debug!("New cluster initialized and ready to be used...");
+        Ok(cluster)
+    }
+
+    /// Seeds the cluster and applies the policy's rules to what it found.
+    async fn connect(cluster: &Arc<Self>) -> Result<()> {
         // Seed the cluster and tend until the partition table is fully
         // formed and stable, so the returned client can route its very
         // first command.
@@ -521,13 +551,7 @@ impl Cluster {
         // iterate nodes, add any whose host isn't already in the seed list.
         let discovered: Vec<Host> = cluster.nodes().iter().map(|n| n.host()).collect();
         cluster.merge_seeds(&discovered);
-
-        // The tend does not keep the cluster alive: a client that is dropped
-        // without `close` ends it.
-        let handle = aerospike_rt::spawn(Cluster::tend_thread(Arc::downgrade(&cluster), rx));
-        *lock(&cluster.tend_task) = Some(handle);
-        debug!("New cluster initialized and ready to be used...");
-        Ok(cluster)
+        Ok(())
     }
 
     /// Gives every seed a TLS name when TLS is on: the cluster name when
@@ -554,14 +578,15 @@ impl Cluster {
         seeds: Vec<Host>,
         seed_refresher: SeedRefresher,
         tx: Sender<()>,
-    ) -> Result<Arc<Self>> {
+        hashed_pass: PasswordHash,
+    ) -> Arc<Self> {
         let buffer_pool = crate::net::buffer_pool::TieredBufferPool::from_policy(&policy);
         let address_translator: Arc<dyn AddressTranslator> = policy
             .address_translator
             .clone()
             .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())));
-        Ok(Arc::new(Cluster {
-            hashed_pass: PasswordHash::of(&policy)?,
+        Arc::new(Cluster {
+            hashed_pass,
             seed_refresher,
             address_translator,
             translation_on_miss: policy.translation_on_miss,
@@ -609,7 +634,7 @@ impl Cluster {
 
             #[cfg(feature = "dynamic-config")]
             dyn_config: std::sync::OnceLock::new(),
-        }))
+        })
     }
 
     /// A cluster that has never tended: no nodes and an empty partition map.
@@ -641,7 +666,8 @@ impl Cluster {
             &policy,
             seeds.clone(),
         );
-        Self::assemble(policy, seeds, refresher, tx)
+        let hashed_pass = PasswordHash::of(&policy)?;
+        Ok(Self::assemble(policy, seeds, refresher, tx, hashed_pass))
     }
 
     /// The tend task. It holds the cluster only while a tend runs, so the
