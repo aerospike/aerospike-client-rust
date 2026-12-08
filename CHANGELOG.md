@@ -566,6 +566,13 @@
     cluster with metrics off and with the policy of before, and nothing of it was counted until
     the next `enable_metrics`; one that joined across a `disable_metrics` went on recording. A
     node now takes the metrics policy of the moment it joins.
+  * [CLIENT-6249] A command that found a node's pool empty failed at once whenever the node's last
+    background open of a connection had failed, also on a healthy node that held many connections:
+    an open that fails on the client's own limit of open files says nothing of the node. Under a
+    burst every command that missed the pool then failed, the node's error rate tripped the
+    circuit breaker, and the node was locked out. Such a command now fails at once only when the
+    node holds no open connection; while it holds any, the command waits for one to come back to
+    the pool. A node that refuses connections still fails its commands at once.
   * [CLIENT-6197] A background open of a connection that began while a node was down and failed
     after the node had answered again left its failure with the node. The next command that found
     the pool empty then failed at once with "Could not open network connection", although the node

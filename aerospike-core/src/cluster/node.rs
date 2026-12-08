@@ -161,9 +161,13 @@ pub struct Node {
     error_rate_count: AtomicUsize,
     node_max_error_rate: AtomicUsize,
     /// Why the last background connection open failed, until an open or a
-    /// refresh succeeds. While it is set, a command that finds the pool
-    /// empty fails with it instead of waiting for a connection.
+    /// refresh succeeds. While it is set and the node holds no open
+    /// connection, a command that finds the pool empty fails with it
+    /// instead of waiting for a connection.
     conn_fill_error: Arc<OpenVerdict>,
+    /// Background opens under way for this node. Each holds a pool slot
+    /// without being a connection yet.
+    fills_in_flight: Arc<OpeningCount>,
     /// Cached hostname that resolves to this node's IP. Populated by
     /// `Cluster::peer_exists` on the first successful DNS-aware match, so
     /// subsequent tends can short-circuit the lookup.
@@ -213,6 +217,26 @@ impl Drop for OpeningPlace {
         if let Some(opening) = &self.0 {
             opening.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// One background open in a node's count of them. It leaves the count when
+/// this is dropped, so an open that panics or is dropped with its task is
+/// not counted for good: the count would then say that the node's
+/// connections are opens under way, and a healthy node would fail commands
+/// that should wait.
+struct FillInFlight(Arc<OpeningCount>);
+
+impl FillInFlight {
+    fn begin(count: &Arc<OpeningCount>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for FillInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -303,6 +327,7 @@ impl Node {
             error_rate_count: AtomicUsize::new(0),
             node_max_error_rate: AtomicUsize::new(client_policy.max_error_rate),
             conn_fill_error: Arc::new(OpenVerdict::default()),
+            fills_in_flight: Arc::new(OpeningCount::new(0)),
             partition_generation: AtomicIsize::new(-1),
             peers_generation: AtomicIsize::new(-1),
             peers_count: AtomicUsize::new(0),
@@ -936,13 +961,26 @@ impl Node {
         // command's latency. Mirrors the Go client's `makeConnectionForPool`.
         self.metrics.incr_connections_pool_empty();
         self.spawn_background_conn_fill(hint);
-        // The last open failed and none has succeeded since, so no
-        // connection is on its way: fail like a direct connect would. The
-        // open spawned above still runs, and clears this once it succeeds.
-        if let Some(err) = self.conn_fill_error() {
-            return Err(err);
+        // The last open failed, none has succeeded since and the node holds
+        // no open connection, so no connection is on its way: fail like a
+        // direct connect would. The open spawned above still runs, and
+        // clears this once it succeeds. While the node does hold
+        // connections, one failed open says nothing of the node (the open
+        // may have failed here, on the limit of open files), and a
+        // connection in use will come back to the pool: wait for it.
+        match self.conn_fill_error() {
+            Some(err) if !self.holds_connections() => Err(err),
+            _ => Err(Error::pool_empty()),
         }
-        Err(Error::pool_empty())
+    }
+
+    /// Whether a pool slot of the node is more than a background open under
+    /// way: a connection, idle, in use or being recovered. An open leaves
+    /// the count before it gives up or fills its slot, so the count is never
+    /// more than the slots that opens hold, and a wrong answer is "yes": the
+    /// command waits.
+    fn holds_connections(&self) -> bool {
+        self.connection_pool.total_reserved() > self.fills_in_flight.load(Ordering::Relaxed)
     }
 
     fn conn_fill_error(&self) -> Option<Error> {
@@ -969,13 +1007,21 @@ impl Node {
 
         let fill_error = self.conn_fill_error.clone();
         let began = fill_error.begin();
+        let counted = FillInFlight::begin(&self.fills_in_flight);
         aerospike_rt::spawn(async move {
             // Held until the open is over, however it ends.
             let _place = place;
             // The slot was reserved above; it goes back to its queue unless
             // a connection is parked on it. `make_conn` records the
             // attempt/success/failure connection metrics itself.
-            match slot.queue().make_conn().await {
+            let slot = slot;
+            // Declared after the slot, so that a task that is dropped
+            // leaves the count before it gives the slot back.
+            let counted = counted;
+            let opened = slot.queue().make_conn().await;
+            // The open is over: out of the count before its slot is settled.
+            drop(counted);
+            match opened {
                 Ok(conn) => {
                     slot.park(conn);
                     fill_error.answered();
@@ -1730,6 +1776,53 @@ mod node_tests {
         );
     }
 
+    /// A failed background open does not fail a pool miss while the node
+    /// still holds an open connection: one failed open says nothing of a
+    /// node that has connections, and the command waits for one to come
+    /// back. Once the node holds none, the miss fails with the open's
+    /// failure.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pool_miss_after_a_failed_open_waits_while_the_node_holds_a_connection() {
+        let refused = || crate::errors::Error::connection("Could not open network connection".to_string());
+        let node = test_node();
+        assert!(node.get_connection(0).unwrap_err().is_pool_empty());
+        let mut held = None;
+        for _ in 0..20 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if let Ok(conn) = node.get_connection(0) {
+                held = Some(conn);
+                break;
+            }
+        }
+        let mut held = held.expect("the opened connection is in the pool");
+
+        node.conn_fill_error.failed(node.conn_fill_error.begin(), refused());
+        let err = node.get_connection(0).unwrap_err();
+        assert!(err.is_pool_empty(), "expected ConnectionPoolEmpty, got {err:?}");
+
+        // The connection fails in use and is closed, and the opens the
+        // misses started are over: the node holds none.
+        held.invalidate();
+        drop(held);
+        for _ in 0..20 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if node.fills_in_flight.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                break;
+            }
+        }
+        while let Ok(mut conn) = node.connection_pool.get(0) {
+            conn.invalidate();
+        }
+        assert_eq!(node.connection_pool.total_reserved(), 0);
+        node.conn_fill_error.failed(node.conn_fill_error.begin(), refused());
+        let err = node.get_connection(0).unwrap_err();
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::Connection),
+            "expected the open's failure, got {err:?}"
+        );
+    }
+
     /// An open that began while the node was down and fails after the node
     /// has answered again is no word on the node: the next command waits
     /// for a connection.
@@ -1851,7 +1944,8 @@ mod node_tests {
     /// A background open that never gets to finish (its task is dropped with
     /// the runtime, or it panics) used to keep its place in the cluster-wide
     /// count of opens for good: with a threshold of 1, no node of the cluster
-    /// would open a connection in the background again.
+    /// would open a connection in the background again. It leaves the node's
+    /// own count of opens under way the same way.
     #[cfg(feature = "rt-tokio")]
     #[test]
     fn a_background_open_that_never_finishes_gives_up_its_slot_and_its_place() {
@@ -1872,10 +1966,13 @@ mod node_tests {
         });
         assert_eq!(opening.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(node.connection_pool.total_reserved(), 1);
+        assert_eq!(node.fills_in_flight.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!node.holds_connections(), "an open under way is no connection");
 
         drop(runtime);
         assert_eq!(node.connection_pool.total_reserved(), 0, "the slot");
         assert_eq!(opening.load(std::sync::atomic::Ordering::Relaxed), 0, "the place");
+        assert_eq!(node.fills_in_flight.load(std::sync::atomic::Ordering::Relaxed), 0, "the count");
     }
 
     /// "No limit" written as the largest count: the bound on the sweep used
