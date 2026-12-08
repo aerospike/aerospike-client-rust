@@ -28,7 +28,9 @@
     `dns` (`discovery::dns::DnsSeedCandidateProvider`: A/AAAA or SRV records, bounded by its timeout)
     and, with the new `discovery-aws` feature (on by default), `aws-tags`
     (`discovery::aws::AwsEc2TagSeedCandidateProvider`: running EC2 instances by filter, SigV4 signed,
-    with the standard credential chain and a credentials hook). A provider that needs periodic refresh
+    with the standard credential chain and a credentials hook; the log names the source of the
+    credentials only, and neither it nor `Debug` of `Credentials` prints the access key id or the
+    secret). A provider that needs periodic refresh
     is refreshed every `discovery_refresh_interval`, on a background task of the client or on the
     tend task (`discovery_execution_mode`, see CLIENT-5976 below). A provider
     that fails at construction with no seed left fails `Client::new` with
