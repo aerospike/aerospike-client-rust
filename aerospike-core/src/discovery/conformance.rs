@@ -59,30 +59,41 @@ fn translator_of(policy: &ClientPolicy) -> Arc<dyn AddressTranslator> {
 
 /// Runs the cluster's collision check on the peers of one peers reply.
 ///
-/// Each peer is translated as [`translate_with_policy`] does, with no node
-/// known yet. Returns the names of the peers that may become nodes, and one
-/// collision per peer that shares its translated address with another.
+/// A peer is the addresses it advertises, in order, one or several. Each
+/// is translated as [`translate_with_policy`] does, with no node known yet.
+/// Returns the names of the peers that may become nodes, and one collision
+/// per peer that is refused for an address it shares with another, as
+/// `Cluster::collision_before_validation` decides it: on its first shared
+/// address.
 ///
 /// # Errors
 ///
 /// A strict miss, as [`translate`] reports it.
 pub fn collisions_with_policy(
     policy: &ClientPolicy,
-    advertised: &[Endpoint],
+    advertised: &[Vec<Endpoint>],
 ) -> Result<(Vec<String>, Vec<Error>)> {
     let translator = translator_of(policy);
     let mut peers = Vec::with_capacity(advertised.len());
-    for endpoint in advertised {
-        let host = translate(translator.as_ref(), policy.translation_on_miss, endpoint)?;
-        peers.push(Peer::new(endpoint.node_name.clone(), vec![host]));
+    for endpoints in advertised {
+        let Some(first) = endpoints.first() else {
+            continue;
+        };
+        let mut hosts = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            hosts.push(translate(translator.as_ref(), policy.translation_on_miss, endpoint)?);
+        }
+        peers.push(Peer::new(first.node_name.clone(), hosts));
     }
     let name = translator.name();
     let mut nodes = Vec::new();
     let mut collisions = Vec::new();
     for peer in &peers {
-        let host = &peer.hosts[0];
-        match peer_at_host(&peer.node_name, host, &peers) {
-            Some(other) => collisions.push(Error::translation_collision(
+        let shared = peer.hosts.iter().find_map(|host| {
+            peer_at_host(&peer.node_name, host, &peers).map(|other| (host, other))
+        });
+        match shared {
+            Some((host, other)) => collisions.push(Error::translation_collision(
                 &peer.node_name,
                 &other.node_name,
                 host,
