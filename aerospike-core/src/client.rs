@@ -4097,7 +4097,7 @@ impl Client {
         let _ending = txn.wait_to_end(roll_policy.batch_policy.base_policy.total_timeout).await?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
-        match commit_plan(txn.state()) {
+        match commit_plan(txn.state(), txn.end_finished()) {
             CommitPlan::Verify => {
                 tr.verify(verify_policy, roll_policy).await?;
                 tr.commit(roll_policy).await
@@ -4108,7 +4108,7 @@ impl Client {
             CommitPlan::Mark => tr.commit(roll_policy).await,
             // The mark is behind: a commit whose roll failed or was dropped
             // goes on with it.
-            CommitPlan::AlreadyCommitted if !txn.end_finished() => tr.finish_commit(roll_policy).await,
+            CommitPlan::FinishRoll => tr.finish_commit(roll_policy).await,
             CommitPlan::AlreadyCommitted => Ok(CommitStatus::AlreadyCommitted),
             CommitPlan::RefuseAborted => Err(Error::server_error_with_message(
                 ResultCode::MrtAborted,
@@ -4158,7 +4158,7 @@ impl Client {
         let _ending = txn.wait_to_end(roll_policy.batch_policy.base_policy.total_timeout).await?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
-        match abort_plan(txn.state()) {
+        match abort_plan(txn.state(), txn.end_finished()) {
             AbortPlan::RollBack => tr.abort(roll_policy).await,
             // The roll-forward mark may have reached the server: rolling back
             // now could discard writes it is committing. Only a commit retry
@@ -4171,7 +4171,7 @@ impl Client {
                 "Transaction already committed",
             )),
             // An abort whose roll failed or was dropped goes on with it.
-            AbortPlan::AlreadyAborted if !txn.end_finished() => {
+            AbortPlan::FinishRollBack => {
                 Ok(match tr.abort(roll_policy).await? {
                     AbortStatus::Ok => AbortStatus::AlreadyAborted,
                     left => left,

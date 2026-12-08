@@ -385,8 +385,8 @@ tests named `txn::` are in `tests/src/txn.rs` and run against a server
 
 | Property | Harness or test |
 | --- | --- |
-| A transaction that was committed stays committed, one that was aborted stays aborted, and nothing is sent for either, whatever is called and however its steps end | `a_transaction_that_ended_stays_as_it_ended` |
-| No roll back follows a mark that may have been taken: over any four calls of commit and abort, with any outcome of every step, and the transaction is never both committed and rolled back | `no_roll_back_follows_a_commit_that_may_have_been_applied` |
+| A transaction that was committed stays committed, one that was aborted stays aborted, and no mark is sent for either, whatever is called and however its steps end. A call on it goes on with a roll that did not finish, the way the transaction ended and never the other (a commit rolls a committed one forward, an abort rolls an aborted one back); for an end that finished nothing is sent | `a_transaction_that_ended_stays_as_it_ended`, tests `the_plans_are_the_java_clients`, `an_end_that_did_not_finish_is_finished_by_the_same_call` |
+| No roll back follows a mark that may have been taken: over any four calls of commit and abort, with any outcome of every step and any call leaving its roll for the next to finish, nothing is rolled back until the server answers that it aborted, and the transaction is never both committed and rolled back, nor rolled forward after it was rolled back | `no_roll_back_follows_a_commit_that_may_have_been_applied` |
 | After a commit in doubt only a commit goes on, it sends the mark again without a new verify, and the doubt stays until the server answers that it committed or aborted | `a_commit_in_doubt_is_settled_only_by_the_server`, test `txn_steps::a_mark_that_may_have_been_taken_leaves_only_the_commit` |
 | A mark that failed with no doubt leaves the transaction as it was, so that it can be aborted | `a_mark_that_failed_in_doubt_closes_the_way_to_an_abort`, the same test |
 | A command starts only in an open transaction that no commit and no abort is working on; a commit or an abort starts only when none is running, no command is, and no task of a dropped batch is still stopping; the one refusal it waits out is for such tasks, with nothing else in its way | `a_command_and_an_end_start_only_when_they_may` |
@@ -413,8 +413,10 @@ to wait or to give the command up. (The tasks of a batch the caller dropped are 
 command: the caller has nothing to wait for them with, so the commit and the abort do.) A command whose future was dropped after its request was
 sent is no longer counted, and its write is not among the writes of the transaction, as before:
 the server holds that record until the transaction's deadline. And a transaction whose roll
-forward failed is committed; a second commit sends nothing and the server finishes the roll, as
-in the Java client.
+forward failed is committed. A second commit goes on with the roll and closes the monitor
+(`CommitPlan::FinishRoll`, as an abort does with `AbortPlan::FinishRollBack`), where the Java
+client sends nothing and leaves the roll to the server; once the roll is finished a further call
+sends nothing.
 
 ### Query and scan (`aerospike-core/src/query/round_rules.rs`, `partition_tracker.rs`, the executor in `client.rs`)
 

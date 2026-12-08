@@ -31,7 +31,11 @@ pub enum CommitPlan {
     /// The reads were verified by an earlier commit: mark, roll forward and
     /// close. Also the one way on after a commit in doubt.
     Mark,
-    /// Nothing is sent: the transaction is committed.
+    /// The transaction is committed and the commit that marked it did not
+    /// finish (its roll failed, or its future was dropped): roll forward
+    /// what is left and close. No mark is sent.
+    FinishRoll,
+    /// Nothing is sent: the transaction is committed and its commit finished.
     AlreadyCommitted,
     /// Nothing is sent: the transaction was aborted.
     RefuseAborted,
@@ -42,7 +46,10 @@ pub enum CommitPlan {
 pub enum AbortPlan {
     /// Roll back and close.
     RollBack,
-    /// Nothing is sent: the transaction is aborted.
+    /// The transaction is aborted and the abort did not finish (its roll
+    /// failed, or its future was dropped): roll back what is left and close.
+    FinishRollBack,
+    /// Nothing is sent: the transaction is aborted and its abort finished.
     AlreadyAborted,
     /// Nothing is sent: the transaction was committed.
     RefuseCommitted,
@@ -51,21 +58,27 @@ pub enum AbortPlan {
     RefuseCommitFailed,
 }
 
-pub const fn commit_plan(state: TxnState) -> CommitPlan {
+/// `end_finished`: the commit or the abort that ended the transaction did
+/// all of its work, every write rolled and the monitor closed. It says
+/// nothing of a transaction that has not ended.
+pub const fn commit_plan(state: TxnState, end_finished: bool) -> CommitPlan {
     match state {
         TxnState::Open => CommitPlan::Verify,
         TxnState::Verified | TxnState::CommitFailed => CommitPlan::Mark,
-        TxnState::Committed => CommitPlan::AlreadyCommitted,
+        TxnState::Committed if end_finished => CommitPlan::AlreadyCommitted,
+        TxnState::Committed => CommitPlan::FinishRoll,
         TxnState::Aborted => CommitPlan::RefuseAborted,
     }
 }
 
-pub const fn abort_plan(state: TxnState) -> AbortPlan {
+/// `end_finished` as for [`commit_plan`].
+pub const fn abort_plan(state: TxnState, end_finished: bool) -> AbortPlan {
     match state {
         TxnState::Open | TxnState::Verified => AbortPlan::RollBack,
         TxnState::CommitFailed => AbortPlan::RefuseCommitFailed,
         TxnState::Committed => AbortPlan::RefuseCommitted,
-        TxnState::Aborted => AbortPlan::AlreadyAborted,
+        TxnState::Aborted if end_finished => AbortPlan::AlreadyAborted,
+        TxnState::Aborted => AbortPlan::FinishRollBack,
     }
 }
 
@@ -234,8 +247,24 @@ mod tests {
             (Aborted, CommitPlan::RefuseAborted, AbortPlan::AlreadyAborted),
         ];
         for (state, commit, abort) in table {
-            assert_eq!(commit_plan(state), commit, "{state:?}");
-            assert_eq!(abort_plan(state), abort, "{state:?}");
+            assert_eq!(commit_plan(state, true), commit, "{state:?}");
+            assert_eq!(abort_plan(state, true), abort, "{state:?}");
+        }
+    }
+
+    /// Where the Java client stops, this one goes on: the call that ended a
+    /// transaction and did not finish its roll, made again, finishes it. In
+    /// every other state the plan is the same whether the end finished.
+    #[test]
+    fn an_end_that_did_not_finish_is_finished_by_the_same_call() {
+        assert_eq!(commit_plan(Committed, false), CommitPlan::FinishRoll);
+        assert_eq!(abort_plan(Aborted, false), AbortPlan::FinishRollBack);
+        // The other call is refused as it is for an end that finished.
+        assert_eq!(abort_plan(Committed, false), AbortPlan::RefuseCommitted);
+        assert_eq!(commit_plan(Aborted, false), CommitPlan::RefuseAborted);
+        for state in [Open, Verified, CommitFailed] {
+            assert_eq!(commit_plan(state, false), commit_plan(state, true), "{state:?}");
+            assert_eq!(abort_plan(state, false), abort_plan(state, true), "{state:?}");
         }
     }
 
@@ -336,16 +365,31 @@ mod proofs {
         MayBeApplied,
     }
 
+    /// What one call rolled.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Rolled {
+        Nothing,
+        Forward,
+        Back,
+    }
+
     /// One call of `commit` with any outcome of its steps, as `Client::commit`
-    /// and `TxnRoll` compose the rules: the state it leaves, and what became
-    /// of its mark. `was_in_doubt` is the flag an earlier commit left.
-    fn commit(state: TxnState, was_in_doubt: bool) -> (TxnState, Mark) {
-        let state = match commit_plan(state) {
-            CommitPlan::AlreadyCommitted | CommitPlan::RefuseAborted => return (state, Mark::NotSent),
+    /// and `TxnRoll` compose the rules: the state it leaves, what became of
+    /// its mark, and what it rolled. `was_in_doubt` is the flag an earlier
+    /// commit left, and `finished` whether the call that ended the
+    /// transaction did all of its work.
+    fn commit(state: TxnState, finished: bool, was_in_doubt: bool) -> (TxnState, Mark, Rolled) {
+        let state = match commit_plan(state, finished) {
+            CommitPlan::AlreadyCommitted | CommitPlan::RefuseAborted => {
+                return (state, Mark::NotSent, Rolled::Nothing)
+            }
+            // The mark is behind: the roll goes on, and no mark is sent.
+            CommitPlan::FinishRoll => return (state, Mark::NotSent, Rolled::Forward),
             CommitPlan::Verify => {
                 let verified = after_verify(kani::any());
                 if matches!(verified, TxnState::Aborted) {
-                    return (verified, Mark::NotSent);
+                    // A verify that fails rolls back.
+                    return (verified, Mark::NotSent, Rolled::Back);
                 }
                 verified
             }
@@ -353,10 +397,10 @@ mod proofs {
         };
         // A transaction that wrote nothing has no mark to send.
         if kani::any() {
-            return (TxnState::Committed, Mark::NotSent);
+            return (TxnState::Committed, Mark::NotSent, Rolled::Nothing);
         }
         if kani::any() {
-            return (TxnState::Committed, Mark::Settled);
+            return (TxnState::Committed, Mark::Settled, Rolled::Forward);
         }
         let (server_aborted, error_in_doubt): (bool, bool) = (kani::any(), kani::any());
         let left = after_mark_failure(state, server_aborted, was_in_doubt, error_in_doubt);
@@ -367,60 +411,99 @@ mod proofs {
         } else {
             Mark::NotApplied
         };
-        (left.state, mark)
+        // A server that aborted has rolled back itself: this call rolls
+        // what it knows of back too.
+        let rolled = if server_aborted { Rolled::Back } else { Rolled::Nothing };
+        (left.state, mark, rolled)
     }
 
     /// One call of `abort`: the state it leaves, and whether it rolled back.
-    fn abort(state: TxnState) -> (TxnState, bool) {
-        match abort_plan(state) {
+    fn abort(state: TxnState, finished: bool) -> (TxnState, bool) {
+        match abort_plan(state, finished) {
             AbortPlan::RollBack => (TxnState::Aborted, true),
+            // The roll back goes on.
+            AbortPlan::FinishRollBack => (state, true),
             _ => (state, false),
         }
     }
 
     /// A transaction that was committed stays committed and one that was
     /// aborted stays aborted, whatever is called on it and however its steps
-    /// end; nothing is sent for either.
+    /// end, and no mark is sent for either. The one thing a call does on it
+    /// is to go on with a roll that did not finish, the way the transaction
+    /// ended and never the other: a commit rolls a committed transaction
+    /// forward, an abort rolls an aborted one back. For an end that
+    /// finished nothing is sent.
     #[kani::proof]
     fn a_transaction_that_ended_stays_as_it_ended() {
         let state = any_state();
         kani::assume(matches!(state, TxnState::Committed | TxnState::Aborted));
-        let (after, mark) = commit(state, kani::any());
+        let finished: bool = kani::any();
+        let committed = matches!(state, TxnState::Committed);
+
+        let (after, mark, rolled) = commit(state, finished, kani::any());
         assert!(after == state && mark == Mark::NotSent);
-        let (after, rolled_back) = abort(state);
-        assert!(after == state && !rolled_back);
+        assert!((rolled == Rolled::Forward) == (committed && !finished));
+        assert!(rolled != Rolled::Back);
+
+        let (after, rolled_back) = abort(state, finished);
+        assert!(after == state);
+        assert!(rolled_back == (!committed && !finished));
     }
 
     /// No roll back follows a mark that may have landed. Over any four calls
     /// of commit and abort on a new transaction, with any outcome of every
-    /// step: once a mark failed in doubt, no abort rolls back, and the
-    /// transaction is never both committed and rolled back.
+    /// step, and with any call leaving its roll unfinished for the next to
+    /// go on with: once a mark failed in doubt, nothing is rolled back
+    /// until the server has answered that it aborted the transaction, and
+    /// the transaction is never both committed and rolled back, nor rolled
+    /// forward after it was rolled back.
     #[kani::proof]
     #[kani::unwind(5)]
     fn no_roll_back_follows_a_commit_that_may_have_been_applied() {
         let mut state = TxnState::Open;
         let mut in_doubt = false;
         let (mut may_be_committed, mut rolled_back) = (false, false);
+        // Whether the call that ended the transaction did all of its work:
+        // any call that leaves it ended may finish, and none undoes that.
+        let mut finished = false;
         let mut call = 0;
         while call < 4 {
             if kani::any() {
-                let (after, mark) = commit(state, in_doubt);
+                let (after, mark, rolled) = commit(state, finished, in_doubt);
                 match mark {
                     Mark::MayBeApplied => {
                         may_be_committed = true;
                         in_doubt = true;
                     }
-                    Mark::Settled => in_doubt = false,
+                    Mark::Settled => {
+                        in_doubt = false;
+                        // The server settled it: aborted, it kept no mark.
+                        if matches!(after, TxnState::Aborted) {
+                            may_be_committed = false;
+                        }
+                    }
                     Mark::NotSent | Mark::NotApplied => (),
+                }
+                match rolled {
+                    Rolled::Forward => assert!(!rolled_back),
+                    Rolled::Back => {
+                        assert!(!may_be_committed);
+                        rolled_back = true;
+                    }
+                    Rolled::Nothing => (),
                 }
                 state = after;
             } else {
-                let (after, rolled) = abort(state);
+                let (after, rolled) = abort(state, finished);
                 if rolled {
                     assert!(!may_be_committed);
                     rolled_back = true;
                 }
                 state = after;
+            }
+            if matches!(state, TxnState::Committed | TxnState::Aborted) && !finished {
+                finished = kani::any();
             }
             assert!(!(matches!(state, TxnState::Committed) && rolled_back));
             call += 1;
@@ -433,8 +516,9 @@ mod proofs {
     #[kani::proof]
     fn a_commit_in_doubt_is_settled_only_by_the_server() {
         let state = TxnState::CommitFailed;
-        assert!(matches!(commit_plan(state), CommitPlan::Mark));
-        assert!(matches!(abort_plan(state), AbortPlan::RefuseCommitFailed));
+        let finished: bool = kani::any();
+        assert!(matches!(commit_plan(state, finished), CommitPlan::Mark));
+        assert!(matches!(abort_plan(state, finished), AbortPlan::RefuseCommitFailed));
         let server_aborted: bool = kani::any();
         let left = after_mark_failure(state, server_aborted, true, kani::any());
         if server_aborted {
@@ -454,7 +538,7 @@ mod proofs {
         let left = after_mark_failure(state, false, was, error);
         assert!(left.in_doubt == (was || error));
         if left.in_doubt {
-            assert!(matches!(abort_plan(left.state), AbortPlan::RefuseCommitFailed));
+            assert!(matches!(abort_plan(left.state, kani::any()), AbortPlan::RefuseCommitFailed));
         } else {
             assert!(left.state == state);
         }
