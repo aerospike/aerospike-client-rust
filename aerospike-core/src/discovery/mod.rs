@@ -244,8 +244,10 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// [`SeedMergePolicy::Replace`] an empty refresh leaves the client with
     /// no seed until a later one returns hosts. An empty list at
     /// initialization that leaves no seed after the merge fails
-    /// construction, as an error does. A host with port 0 is
-    /// dropped with a warning (a port is 1 to 65535) and the others are used.
+    /// construction, as an error does. A host with an empty name
+    /// or with port 0 (a port is 1 to 65535) fails the whole answer the way
+    /// an error does, unless its name and port are those of a configured
+    /// seed.
     async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>>;
 
     /// Whether the candidates can change and must be refreshed periodically.

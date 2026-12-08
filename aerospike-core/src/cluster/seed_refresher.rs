@@ -404,27 +404,38 @@ impl Shared {
             tend_count,
         );
         let hosts = self.provider.refresh_seed_candidates(&ctx).await?;
-        Ok(self.usable(hosts))
+        self.checked(hosts)
     }
 
-    /// The hosts of a provider's answer that can be connected to. A port is
-    /// 1 to 65535, and a `Host` holds any `u16`, so 0 is the one value to
-    /// refuse: the host is dropped with a warning, and the rest are used.
-    fn usable(&self, hosts: Vec<Host>) -> Vec<Host> {
-        hosts
-            .into_iter()
-            .filter(|host| {
-                if host.port == 0 {
-                    warn!(
-                        "Seed candidate provider {} returned host {} with port 0, outside \
-                         1-65535. Host dropped",
-                        self.provider.name(),
-                        host.name
-                    );
-                }
-                host.port != 0
-            })
-            .collect()
+    /// A provider's answer, refused whole when one of its hosts cannot be
+    /// connected to: an empty name, or port 0 (a port is 1 to 65535, and a
+    /// `Host` holds any `u16`). The error names the host by its place in
+    /// the answer. A host that is a configured seed is taken as it is.
+    fn checked(&self, hosts: Vec<Host>) -> Result<Vec<Host>> {
+        for (index, host) in hosts.iter().enumerate() {
+            let configured = self
+                .static_seeds
+                .iter()
+                .any(|seed| seed.name == host.name && seed.port == host.port);
+            if configured {
+                continue;
+            }
+            let reason = if host.name.is_empty() {
+                "an empty name".to_string()
+            } else if host.port == 0 {
+                "port 0 outside 1-65535".to_string()
+            } else {
+                continue;
+            };
+            return Err(Error::client_error(format!(
+                "Seed candidate provider {} returned invalid host at index {index}: host {}:{} \
+                 has {reason}",
+                self.provider.name(),
+                host.name,
+                host.port
+            )));
+        }
+        Ok(hosts)
     }
 
     /// The discovery task: the first refresh, then one per refresh interval
@@ -701,21 +712,30 @@ mod tests {
         }
     }
 
-    /// A host with port 0 cannot be connected to: it is dropped, at
-    /// construction and on a refresh, and the other hosts are used.
+    /// A host that cannot be connected to, with an empty name or port 0,
+    /// fails the whole answer and is named by its place in it, at
+    /// construction and on a refresh. A host that is a configured seed is
+    /// taken as it is.
     #[aerospike_macro::test]
-    async fn a_host_with_port_zero_is_dropped() {
-        let zero = Host::new("d0", 0);
+    async fn an_invalid_host_fails_the_refresh() {
+        let seed = Host::new("s0", 0);
         let provider = scripted(vec![
-            Step::Hosts(vec![zero.clone(), h("d1")]),
-            Step::Hosts(vec![h("d2"), zero]),
+            Step::Hosts(vec![h("d1"), Host::new("d0", 0)]),
+            Step::Hosts(vec![Host::new("", 3000), h("d2")]),
+            Step::Hosts(vec![seed.clone(), h("d3")]),
         ]);
-        let r = SeedRefresher::new(provider, &policy(1000, 100), vec![h("s1")]);
+        let r = SeedRefresher::new(provider, &policy(1000, 100), vec![h("s1"), seed.clone()]);
 
         let (hosts, error) = r.initial().await;
-        assert!(error.is_none());
-        assert_eq!(hosts, vec![h("d1")]);
-        assert_eq!(r.tend(1, 1000).await, Refresh::Publish(vec![h("s1"), h("d2")]));
+        assert!(hosts.is_empty(), "{hosts:?}");
+        let message = error.expect("the first answer is refused").to_string();
+        for part in ["returned invalid host at index 1", "d0", "port 0 outside 1-65535"] {
+            assert!(message.contains(part), "{part} not in: {message}");
+        }
+        // A refused refresh publishes nothing: the list before it is kept.
+        assert_eq!(r.tend(1, 1000).await, Refresh::Keep);
+        assert_eq!(r.tend(2, 1000).await, Refresh::Publish(vec![h("s1"), seed, h("d3")]));
+        r.close().await;
     }
 
     /// The tend deadline is measured, not enforced: the tend waits for a

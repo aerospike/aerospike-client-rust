@@ -152,10 +152,12 @@
     `dns::DEFAULT_TEND_TIMEOUT_MS` 80).
   * [CLIENT-5975] `SeedCandidateProvider::supports_deadline` is optional and defaults to `false`.
     Only a provider that is refreshed on the tend task (tend mode) must return `true`.
-  * [CLIENT-5975] A host with port 0 from a seed candidate provider is dropped with a warning and
-    the provider's other hosts are used; an address translator's answer with port 0 counts as a
-    miss, so `translation_on_miss` decides what follows. A port is 1 to 65535. The built-in `dns`
-    and `aws-tags` providers already refused port 0 when built.
+  * [CLIENT-5975] A host with an empty name or with port 0 from a seed candidate provider fails
+    the whole refresh, as an error from the provider does: the list before it is kept, and the
+    error names the provider and the host's place in the answer. A host that is a configured seed
+    is taken as it is. An address translator's answer with port 0 counts as a miss, so
+    `translation_on_miss` decides what follows. A port is 1 to 65535. The built-in `dns` and
+    `aws-tags` providers already refused port 0 when built.
   * [CLIENT-5862] `max_retries = 0` on a query or scan now means one attempt and no retry, as it
     does for a single-record command and a batch, and in the Java and Go clients. It used to switch
     the retry limit off: such a query retried until its total timeout, and without one (the query
