@@ -100,16 +100,19 @@
     resolves to one per zone) is no longer validated one address after another with a full connect
     timeout each, which let one unreachable address hold a new node back, and the tend with it. The
     addresses are connected a step apart: the one that last validated first, the next after 250 ms
-    or at once when one fails, and the first to connect is validated. A peer's connects end by the
-    tend interval; a seed's are bounded by the connect timeout only.
+    or at once when one fails, and the first to connect is validated. A peer's connects in the
+    tend end by the tend interval; a seed's are bounded by the connect timeout only.
   * [CLIENT-6068] A peer hostname with several addresses has them connected the peer's time over
     their number apart, no less than 100 ms and no more than 250 ms, where the time is the tend
     interval, or the connect timeout when one is set and is shorter: with five addresses or more
     the last ones used to be started too late, or never. The node is validated on the connection
     that completed first, where it used to be closed and a second one opened. A peer's whole
-    validation (TLS, login and the info request) now ends by the tend interval, as its connects
-    do, so a peer that takes the connection and then stalls no longer holds the tend for the
-    login timeout. A seed's addresses stay 250 ms apart.
+    validation in the tend (TLS, login and the info request) now ends by the tend interval, as
+    its connects do, so a peer that takes the connection and then stalls no longer holds the tend
+    for the login timeout. That holds for a peer listed by one address as well. A peer retried
+    off the tend, or found through a seed while the cluster is seeded, keeps the connect and login
+    timeouts, so a peer that needs longer than the tend interval still joins. A seed's addresses
+    stay 250 ms apart.
   * [CLIENT-5963] A node reached through a hostname that fails three tends running is tried on
     another address of that name: one address per tend, within the smaller of the connect timeout
     and half the tend interval, and only an address that answers with the node's own name and

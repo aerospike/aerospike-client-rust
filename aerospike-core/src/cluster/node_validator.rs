@@ -169,13 +169,22 @@ impl NodeValidator {
     /// long, and the tend with it. The addresses are connected in turn a
     /// short step apart ([`connect_first`]), the one that validated last
     /// time first, and the first that connects is validated on that
-    /// connection. For a peer the connects and the validation after them
-    /// end by the tend interval, so one host cannot hold the tend for
-    /// longer, and the step between its addresses is [`peer_stagger`]; a
-    /// seed has no such bound, since nothing waits behind it but the
-    /// caller, and its addresses are [`STAGGER_DELAY`] apart. Mirrors the
-    /// Java client's `validateNode` and `seedNode`.
-    pub async fn validate_node(&mut self, cluster: &Cluster, host: &Host) -> Result<()> {
+    /// connection. A peer's addresses are [`peer_stagger`] apart, a seed's
+    /// [`STAGGER_DELAY`].
+    ///
+    /// `in_tend` says the tend waits on this call: the connects and the
+    /// validation after them then end by the tend interval, with one address
+    /// as with several, so one host cannot hold the tend for longer. A seed,
+    /// a peer found while seeding and a peer retried off the tend have no
+    /// such bound: nothing waits behind them but the caller or a background
+    /// task, and a peer that needs longer than the tend interval still
+    /// joins. Mirrors the Java client's `validateNode` and `seedNode`.
+    pub async fn validate_node(
+        &mut self,
+        cluster: &Cluster,
+        host: &Host,
+        in_tend: bool,
+    ) -> Result<()> {
         self.resolve_aliases(host)
             .await
             .map_err(|e| e.chain_error("Failed to resolve host aliases"))?;
@@ -186,7 +195,7 @@ impl NodeValidator {
         let staggered = count > 1;
         let timeout = self.client_policy.connect_timeout();
         let tend_interval = Duration::from_millis(u64::from(self.client_policy.tend_interval));
-        let deadline = (staggered && !self.seed).then(|| Instant::now() + tend_interval);
+        let deadline = in_tend.then(|| Instant::now() + tend_interval);
         let stagger = if self.seed {
             STAGGER_DELAY
         } else {
@@ -211,8 +220,9 @@ impl NodeValidator {
             };
 
             // The connect that completed is the connection the node is
-            // validated on. A peer's validation has what is left of the
-            // tend interval, as its connects had.
+            // validated on. In the tend, the validation has what is left of
+            // the tend interval, as the connects had; at a single address,
+            // the connect is part of the validation and has that time too.
             let validation = self.validate_alias(cluster, &alias, connected);
             let validated = match deadline {
                 Some(deadline) => {

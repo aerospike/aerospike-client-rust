@@ -48,6 +48,8 @@ struct FakeNode {
     requests: Arc<Mutex<Vec<Vec<String>>>>,
     /// Data (non-info) messages received; never answered.
     data_messages: Arc<AtomicUsize>,
+    /// How long each info reply is held back.
+    reply_delay: Arc<Mutex<Duration>>,
     /// One accept task per listening address, with the tasks of the
     /// connections it accepted, so an address can be cut on its own.
     listeners: Mutex<Vec<Listener>>,
@@ -102,6 +104,7 @@ impl FakeNode {
             accepted,
             requests,
             data_messages: Arc::new(AtomicUsize::new(0)),
+            reply_delay: Arc::new(Mutex::new(Duration::ZERO)),
             listeners: Mutex::new(Vec::new()),
         };
         node.serve(listener);
@@ -143,13 +146,15 @@ impl FakeNode {
             connections.clone(),
         );
         let data = self.data_messages.clone();
+        let delay = self.reply_delay.clone();
         let accept = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 acc.fetch_add(1, Ordering::SeqCst);
-                let (resp, reqs, data) = (resp.clone(), reqs.clone(), data.clone());
+                let (resp, reqs, data, delay) =
+                    (resp.clone(), reqs.clone(), data.clone(), delay.clone());
                 let connection = tokio::spawn(async move {
                     loop {
                         let mut header = [0u8; 8];
@@ -187,6 +192,10 @@ impl FakeNode {
                         out.push(1);
                         out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
                         out.extend_from_slice(body.as_bytes());
+                        let wait = *delay.lock().unwrap();
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
                         if sock.write_all(&out).await.is_err() {
                             return;
                         }
@@ -232,6 +241,12 @@ impl FakeNode {
     /// `use_services_alternate`.
     fn with_alternate(&self) -> &Self {
         self.set("service-clear-alt", &format!("127.0.0.1:{}", self.port()))
+    }
+
+    /// Hold back every info reply by `delay`.
+    fn answers_after(&self, delay: Duration) -> &Self {
+        *self.reply_delay.lock().unwrap() = delay;
+        self
     }
 
     /// Claim no partition, so the seed keeps every master.
@@ -1794,6 +1809,48 @@ async fn a_peer_that_connects_and_stalls_holds_the_tend_for_one_interval() {
     // The tend interval is 250 ms and the timeout of the login and the info
     // request 1 s.
     assert!(took < Duration::from_millis(600), "{took:?}");
+    client.close().await.unwrap();
+}
+
+// The same holds for a peer listed by one address: the tend interval bounds
+// its validation too.
+#[aerospike_macro::test]
+async fn a_peer_at_one_address_that_connects_and_stalls_holds_the_tend_for_one_interval() {
+    let a = FakeNode::start("BB9A").await;
+    let stuck = StuckListener::start().await;
+    let client = Client::new_untended(&policy(), &[a.host()]).expect("the policy validates");
+    client.tend_once().await.expect("the tend returns");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", stuck.port()), 6);
+    let started = tokio::time::Instant::now();
+    client.tend_once().await.expect("the tend returns");
+    let took = started.elapsed();
+    assert!(stuck.accepted() > 0, "the peer was connected");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+    // The tend interval is 250 ms and the timeout of the login and the info
+    // request 1 s.
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    client.close().await.unwrap();
+}
+
+// A peer that answers, but more slowly than the tend interval allows, fails
+// its validation in the tend and joins through a retry off the tend, which
+// has the login timeout.
+#[aerospike_macro::test]
+async fn a_peer_slower_than_the_tend_interval_joins_off_the_tend() {
+    let a = FakeNode::start("BB9A").await;
+    let client = connect(&policy(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    let b = FakeNode::start("BB9B").await;
+    // Over the tend interval of 250 ms, within the login timeout of 1 s.
+    b.claims_no_partitions().answers_after(Duration::from_millis(400));
+    a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()), 6);
+    wait_for("node B added", || {
+        node_names(&client) == vec!["BB9A", "BB9B"]
+    })
+    .await;
     client.close().await.unwrap();
 }
 

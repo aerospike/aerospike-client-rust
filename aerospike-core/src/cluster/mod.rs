@@ -1591,19 +1591,22 @@ impl Cluster {
     /// Validates `hosts` in order until one answers. In the tend and in the
     /// seed pass, `peers` skips a host another peer already failed on and
     /// records each failure; the seed pass (`seeding`) also keeps the error
-    /// for the caller of a construction that fails.
+    /// for the caller of a construction that fails. Only a validation the
+    /// tend waits on is bounded by the tend interval: a background retry
+    /// has no `peers`.
     async fn validate_peer(
         &self,
         hosts: &[Host],
         peers: Option<&Peers>,
         seeding: bool,
     ) -> Option<Found> {
+        let in_tend = peers.is_some() && !seeding;
         for host in hosts {
             if peers.is_some_and(|peers| peers.has_failed(host)) {
                 continue;
             }
             let mut nv = NodeValidator::new(self.client_policy());
-            match nv.validate_node(self, host).await {
+            match nv.validate_node(self, host, in_tend).await {
                 Ok(()) => return Some((host.clone(), nv)),
                 Err(err) => {
                     if seeding {
@@ -2043,7 +2046,7 @@ impl Cluster {
             }
 
             let mut seed_node_validator = NodeValidator::new_for_seed(self.client_policy());
-            if let Err(err) = seed_node_validator.validate_node(self, seed).await {
+            if let Err(err) = seed_node_validator.validate_node(self, seed, false).await {
                 self.record_seed_error(seed.clone(), &err);
                 if seed_rejected(&err) {
                     warn!("Seed {seed} failed: {err}");
