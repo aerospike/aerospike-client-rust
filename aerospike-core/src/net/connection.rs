@@ -366,6 +366,7 @@ impl Connection {
         host: &Host,
         policy: &ClientPolicy,
         use_tls: bool,
+        left: Duration,
     ) -> Result<Netsocket> {
         if !use_tls {
             return Ok(Netsocket::Tcp(stream));
@@ -379,16 +380,16 @@ impl Connection {
             let domain = ServerName::try_from(server_name.as_str())
                 .map_err(|e| Error::client_error(e.to_string()))?
                 .to_owned();
-            // The handshake has the connect timeout of its own: a peer that
-            // takes the connection and never answers the hello would hold
-            // its caller for good, and the tend with it when that is a seed
-            // or the node's own tend connection.
-            let limit = policy.connect_timeout();
-            match aerospike_rt::timeout(limit, connector.connect(domain, stream)).await {
+            // The handshake ends with the connect timeout, of which it has
+            // what the TCP connect left: a peer that takes the connection
+            // and never answers the hello would hold its caller for good,
+            // and the tend with it when that is a seed or the node's own
+            // tend connection.
+            match aerospike_rt::timeout(left, connector.connect(domain, stream)).await {
                 Ok(tls) => Ok(Netsocket::Tls(tls?)),
                 Err(_) => Err(Error::connection(format!(
                     "TLS handshake with {host} did not finish within connect timeout {}ms",
-                    limit.as_millis()
+                    policy.connect_timeout().as_millis()
                 ))),
             }
         } else {
@@ -403,6 +404,7 @@ impl Connection {
         _host: &Host,
         _policy: &ClientPolicy,
         _use_tls: bool,
+        _left: Duration,
     ) -> Result<Netsocket> {
         Ok(Netsocket::Tcp(stream))
     }
@@ -506,11 +508,16 @@ impl Connection {
         ConnectError,
     > {
         let addr = host.address();
+        // One connect timeout for the TCP connect and the TLS handshake
+        // together. A stream that was handed in is connected already, and
+        // its handshake has the whole of it.
+        let limit = policy.connect_timeout();
+        let opening = Instant::now();
         let stream = if let Some(stream) = connected {
             stream
         } else {
             let connect = TcpStream::connect(addr.clone());
-            match aerospike_rt::timeout(policy.connect_timeout(), connect).await {
+            match aerospike_rt::timeout(limit, connect).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(io)) => return Err(ConnectError::new(ConnectPhase::Tcp, Error::from(io))),
                 Err(_) => {
@@ -524,7 +531,8 @@ impl Connection {
 
         Self::set_nodelay(&stream);
 
-        let stream = Self::get_netsocket(stream, host, policy, use_tls)
+        let left = limit.saturating_sub(opening.elapsed());
+        let stream = Self::get_netsocket(stream, host, policy, use_tls, left)
             .await
             .map_err(|err| ConnectError::new(ConnectPhase::Tls, err))?;
 

@@ -119,7 +119,8 @@
     off the tend, or found through a seed while the cluster is seeded, keeps the connect and login
     timeouts, so a peer that needs longer than the tend interval still joins. A seed's addresses
     stay 250 ms apart.
-  * A TLS handshake now ends by the connect timeout. It had no bound of its own: a seed, or a node
+  * A TLS handshake now ends by the connect timeout, which the TCP connect and the handshake
+    share: the handshake has what the connect left. It had no bound of its own: a seed, or a node
     on its tend connection, that took the connection and never answered the hello held the tend,
     and `Client::close` with it, for as long as the connection stayed open. A connection opened
     for the pool was bounded already.
