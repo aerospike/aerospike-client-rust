@@ -106,6 +106,10 @@
     used to copy and compare the expression 500 times per request.
 
 * **Changes**
+  * [CLIENT-6049] Pluggable discovery follows PRD v35 and tech spec v25, as the Java client does
+    since CLIENT-6033:
+    * `static.client.discovery.dns.record_type` is read in any case. `A` and `SRV` were refused,
+      and only `a` and `srv` taken.
   * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
     like any other, as the tech spec requires: the merge policy is applied to it, so under
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and

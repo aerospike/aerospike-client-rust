@@ -643,7 +643,7 @@ fn dns_builder(value: &ConfigValue) -> Result<crate::discovery::dns::Builder> {
         .ok_or_else(|| Error::invalid_argument(format!("{path}.names is required")))?;
     let mut builder = DnsSeedCandidateProvider::builder().names(string_list(&format!("{path}.names"), names)?);
     if let Some(value) = map.get("record_type") {
-        let name = enum_value(&format!("{path}.record_type"), value, &RecordType::VALUES)?;
+        let name = enum_value_ignore_case(&format!("{path}.record_type"), value, &RecordType::VALUES)?;
         builder = builder.record_type(name.parse()?);
     }
     if let Some(value) = map.get("port") {
@@ -794,6 +794,19 @@ fn enum_value<'a>(path: &str, value: &'a ConfigValue, values: &[&str]) -> Result
     match value.as_str() {
         Some(s) if values.contains(&s) => Ok(s),
         _ => Err(invalid(path, value, &format!("valid values: {}", values.join(", ")))),
+    }
+}
+
+/// As [`enum_value`] for a value that is written in either case (`A`,
+/// `SRV`): the spelling of `values` it stands for. One that is no value in
+/// any case is refused as it was written.
+fn enum_value_ignore_case(path: &str, value: &ConfigValue, values: &[&'static str]) -> Result<&'static str> {
+    let known = value
+        .as_str()
+        .and_then(|s| values.iter().find(|known| known.eq_ignore_ascii_case(s)));
+    match known {
+        Some(known) => Ok(known),
+        None => Err(invalid(path, value, &format!("valid values: {}", values.join(", ")))),
     }
 }
 
@@ -950,6 +963,27 @@ static:
         assert_eq!(provider.name(), "dns");
         assert_eq!(provider.refresh_timeout(), Some(std::time::Duration::from_millis(50)));
         assert_eq!(policy.discovery_merge_policy, SeedMergePolicy::Replace);
+    }
+
+    /// DNS record types are written in capitals where DNS is spoken of, so
+    /// `record_type` is read in any case. Other values are refused as before,
+    /// and named as they were written.
+    #[test]
+    fn the_dns_record_type_is_read_in_any_case() {
+        let yaml = |record_type: &str| {
+            format!(
+                "static:\n  client:\n    discovery:\n      provider: dns\n      dns:\n        names: [seeds.example.com]\n        record_type: {record_type}\n        servers: [127.0.0.1]\n"
+            )
+        };
+        for record_type in ["a", "A", "srv", "SRV", "Srv"] {
+            let policy = resolve(&yaml(record_type)).unwrap_or_else(|e| panic!("{record_type}: {e}"));
+            assert_eq!(policy.seed_candidate_provider.unwrap().name(), "dns");
+        }
+        let err = resolve(&yaml("MX")).expect_err("MX is no record type of the provider");
+        assert!(
+            err.to_string().contains("Invalid static.client.discovery.dns.record_type value 'MX': valid values: a, srv"),
+            "{err}"
+        );
     }
 
     #[cfg(feature = "discovery-aws")]
