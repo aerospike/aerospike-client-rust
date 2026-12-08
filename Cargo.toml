@@ -114,7 +114,7 @@ required-features = ["async", "rt-tokio", "tls"]
 
 [workspace]
 resolver = "3"
-members = ["tools/benchmark", "aerospike-core", "aerospike-rt", "aerospike-sync", "aerospike-macro"]
+members = ["tools/benchmark", "tools/l5-driver", "aerospike-core", "aerospike-rt", "aerospike-sync", "aerospike-macro"]
 
 # The in-tree crates depend on each other by path for development and by exact
 # version once published; both are spelled here once. The version must match

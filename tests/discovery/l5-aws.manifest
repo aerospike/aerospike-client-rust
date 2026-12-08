@@ -1,0 +1,7 @@
+# Manifest for the l5-aws, l3-kind and l2-proxy harnesses of aerospike-client-conformance
+# (l5-aws/README.md there). Each command runs with bash on the runner (Amazon Linux 2023)
+# from the repository root.
+L5_SETUP='sudo dnf install -y -q gcc && { command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ] || curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.87; }'
+L5_BUILD='export PATH="$HOME/.cargo/bin:$PATH" && cargo build --release -p aerospike-client-rust-l5-driver'
+# The driver, to contract version 5 of l5-aws/DRIVER.md: tools/l5-driver.
+L5_DRIVER='target/release/l5-driver'
