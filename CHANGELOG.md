@@ -104,9 +104,10 @@
   * [CLIENT-5963] A seed or peer hostname that resolves to several addresses (a PrivateLink endpoint
     resolves to one per zone) is no longer validated one address after another with a full connect
     timeout each, which let one unreachable address hold a new node back, and the tend with it. The
-    addresses are connected a step apart: the one that last validated first, the next after 250 ms
-    or at once when one fails, and the first to connect is validated. A peer's connects in the
-    tend end by the tend interval; a seed's are bounded by the connect timeout only.
+    addresses are connected a step apart: the one that last validated first, the next a step later
+    (250 ms for a seed, 100 to 250 ms for a peer) or at once when one fails, and the first to
+    connect is validated. A peer's connects in the tend end by the tend interval; a seed's are
+    bounded by the connect timeout only.
   * [CLIENT-6068] A peer hostname with several addresses has them connected the peer's time over
     their number apart, no less than 100 ms and no more than 250 ms, where the time is the tend
     interval, or the connect timeout when one is set and is shorter: with five addresses or more
