@@ -379,7 +379,18 @@ impl Connection {
             let domain = ServerName::try_from(server_name.as_str())
                 .map_err(|e| Error::client_error(e.to_string()))?
                 .to_owned();
-            Ok(Netsocket::Tls(connector.connect(domain, stream).await?))
+            // The handshake has the connect timeout of its own: a peer that
+            // takes the connection and never answers the hello would hold
+            // its caller for good, and the tend with it when that is a seed
+            // or the node's own tend connection.
+            let limit = policy.connect_timeout();
+            match aerospike_rt::timeout(limit, connector.connect(domain, stream)).await {
+                Ok(tls) => Ok(Netsocket::Tls(tls?)),
+                Err(_) => Err(Error::connection(format!(
+                    "TLS handshake with {host} did not finish within connect timeout {}ms",
+                    limit.as_millis()
+                ))),
+            }
         } else {
             Ok(Netsocket::Tcp(stream))
         }

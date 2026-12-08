@@ -1812,6 +1812,35 @@ async fn a_peer_that_connects_and_stalls_holds_the_tend_for_one_interval() {
     client.close().await.unwrap();
 }
 
+// A seed that takes the connection and never answers the TLS hello fails
+// the client within the connect timeout: the handshake does not wait for
+// good.
+#[cfg(feature = "tls")]
+#[aerospike_macro::test]
+async fn a_tls_handshake_that_is_never_answered_ends_at_the_connect_timeout() {
+    let stuck = StuckListener::start().await;
+    let tls = tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let policy = ClientPolicy {
+        fail_if_not_connected: true,
+        connect_timeout: 300,
+        tls_policy: Some(aerospike::TlsPolicy::new(tls)),
+        ..policy()
+    };
+    let seed = Host::new_tls("127.0.0.1", "localhost", stuck.port());
+
+    let started = tokio::time::Instant::now();
+    let made = tokio::time::timeout(Duration::from_secs(5), Client::new(&policy, &vec![seed]))
+        .await
+        .expect("the client does not wait for the handshake for good");
+    let took = started.elapsed();
+    assert!(stuck.accepted() > 0, "the seed was connected");
+    let err = expect_err(made);
+    assert!(err.to_string().contains("TLS handshake"), "{err}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
 // The same holds for a peer listed by one address: the tend interval bounds
 // its validation too.
 #[aerospike_macro::test]
