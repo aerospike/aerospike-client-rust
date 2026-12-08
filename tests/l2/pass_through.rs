@@ -89,11 +89,11 @@ async fn start(options: &str) -> String {
 
 /// The warnings that `node_name` collided with another node.
 fn collisions(node_name: &str) -> Vec<String> {
-    capture::messages_containing(&["to the same address", node_name])
+    capture::messages_containing(&["with no address of its own", node_name])
 }
 
 fn assert_collision(message: &str, node_a: &str, node_b: &str, host: &Host, translator: &str) {
-    for part in [node_a, node_b, &format!("{}:{}", host.name, host.port), translator, "to the same address"] {
+    for part in [node_a, node_b, &format!("{}:{}", host.name, host.port), translator, "with no address of its own"] {
         assert!(message.contains(part), "{part} not in: {message}");
     }
 }
@@ -315,7 +315,7 @@ fn n18_custom_translator_colliding_nodes_create_no_node() {
                 others.iter().any(|o| message.contains(o)),
                 "none of {others:?} in: {message}"
             );
-            for part in [peer.name.as_str(), &format!("{}:{}", target.name, target.port), &translator_name, "to the same address"] {
+            for part in [peer.name.as_str(), &format!("{}:{}", target.name, target.port), &translator_name, "with no address of its own"] {
                 assert!(message.contains(part), "{part} not in: {message}");
             }
         }

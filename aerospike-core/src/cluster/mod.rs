@@ -237,31 +237,138 @@ fn node_address_is_loopback(node: &Node) -> bool {
     matches!(name.as_str(), "localhost" | "::1")
 }
 
-/// A peer that connected during one tend: the node it reached, kept aside
-/// until the collision checks say it may join the cluster.
-struct Validated {
-    peer_name: String,
-    sources: Vec<String>,
-    host: Host,
-    replace_node: Option<Arc<Node>>,
-    node: Arc<Node>,
+/// What is already known of a peer's addresses when the peer is settled.
+enum Tried {
+    /// No address was connected: each one is validated as it is reached.
+    Nothing,
+    /// The peer's own addresses were validated ahead, in order: the one
+    /// that answered, if any. Those before it failed.
+    Ahead(Option<Box<Found>>),
 }
 
-/// Host equality as Java's `Host.equals`: name and port, not the TLS name.
+/// Whether two hosts are one address: the same port, and the same name
+/// without regard to case. Names are not resolved, and the TLS name is no
+/// part of an address.
 fn same_address(a: &Host, b: &Host) -> bool {
-    a.name == b.name && a.port == b.port
+    a.port == b.port && a.name.eq_ignore_ascii_case(&b.name)
 }
 
-/// The first of `all_peers`, other than the peer named `node_name`, that
-/// translates to `host`.
-pub fn peer_at_host<'a>(
-    node_name: &str,
+/// The name of another node that has `host` as well: a peer of the same
+/// reply other than `peer`, or a live node of another name (Java's
+/// `findSharedOwner`).
+pub fn shared_owner(
+    peer: &Peer,
     host: &Host,
-    all_peers: &'a [Peer],
-) -> Option<&'a Peer> {
-    all_peers.iter().find(|other| {
-        other.node_name != node_name && other.hosts.iter().any(|h| same_address(h, host))
-    })
+    all_peers: &[Peer],
+    known: &[Arc<Node>],
+) -> Option<String> {
+    let other = all_peers.iter().find(|other| {
+        other.node_name != peer.node_name && other.hosts.iter().any(|h| same_address(h, host))
+    });
+    if let Some(other) = other {
+        return Some(other.node_name.clone());
+    }
+    known
+        .iter()
+        .find(|node| {
+            node.is_active()
+                && node.failures() == 0
+                && node.name() != peer.node_name
+                && same_address(&node.host(), host)
+        })
+        .map(|node| node.name().to_string())
+}
+
+/// The name of a live node, other than the peer, that is already on the
+/// socket a peer's address answered at: two names on one socket, as behind
+/// a load balancer (Java's `findSocketOwner`).
+fn socket_owner(peer_name: &str, address: &str, known: &[Arc<Node>]) -> Option<String> {
+    known
+        .iter()
+        .find(|node| {
+            node.name() != peer_name
+                && node.is_active()
+                && node.failures() == 0
+                && node.address() == address
+        })
+        .map(|node| node.name().to_string())
+}
+
+/// `answered` when a peer's address answered under the name of another
+/// node the client knows: a node of the cluster, one added in this tend,
+/// or a peer of the same reply (Java's `findKnownName`).
+fn known_name(
+    peer_name: &str,
+    answered: &str,
+    all_peers: &[Peer],
+    known: &[Arc<Node>],
+) -> Option<String> {
+    if peer_name == answered {
+        return None;
+    }
+    let is_known = known.iter().any(|node| node.name() == answered)
+        || all_peers.iter().any(|peer| peer.node_name == answered);
+    is_known.then(|| answered.to_string())
+}
+
+/// The line logged for an address of `peer` that is skipped because
+/// `owner` has it as well, and its level: a warning when the address
+/// translator produced the address, information when it is the address
+/// the server advertised.
+#[must_use]
+pub fn skip_line(peer: &Peer, host: &Host, owner: &str, translator: &str) -> (log::Level, String) {
+    let translated = peer
+        .translated
+        .iter()
+        .any(|t| t.name == host.name && t.port == host.port);
+    let level = if translated {
+        log::Level::Warn
+    } else {
+        log::Level::Info
+    };
+    let line = format!(
+        "Skip address {}:{} of node {} because node {owner} also has it. Address translator \
+         {translator}",
+        host.name, host.port, peer.node_name
+    );
+    (level, line)
+}
+
+/// The addresses of one peer that another node has as well, gathered while
+/// the peer's addresses are walked in order.
+#[derive(Debug, Default)]
+pub struct SharedAddresses {
+    /// Each shared address with the node that also has it.
+    shared: Vec<(Host, String)>,
+    /// The addresses after the one the peer stopped on.
+    not_tried: Vec<Host>,
+    stopped: bool,
+}
+
+impl SharedAddresses {
+    /// Records an address that is skipped: the peer goes on to its next.
+    pub fn add(&mut self, host: &Host, owner: String) {
+        self.shared.push((host.clone(), owner));
+    }
+
+    /// Records the address the peer stops on, another node being on its
+    /// socket already, and the addresses that are left untried for it.
+    fn stop(&mut self, host: &Host, owner: String, not_tried: &[Host]) {
+        self.add(host, owner);
+        self.not_tried = not_tried.to_vec();
+        self.stopped = true;
+    }
+
+    /// The collision to report for `peer`: it stopped on another node's
+    /// socket, or every one of its addresses is shared. A peer that still
+    /// has an address of its own is no collision.
+    #[must_use]
+    pub fn collision(&self, peer: &Peer, translator: &str) -> Option<Error> {
+        let every = !self.shared.is_empty() && self.shared.len() == peer.hosts.len();
+        (self.stopped || every).then(|| {
+            Error::translation_collisions(&peer.node_name, &self.shared, &self.not_tried, translator)
+        })
+    }
 }
 
 /// The parts of the cluster view that must stop changing for initial
@@ -1184,9 +1291,9 @@ impl Cluster {
     /// next tend will re-parse and retry.
     ///
     /// A peer without an alternate address (under `use_services_alternate`)
-    /// and a peer whose translated address collides with another peer's or
-    /// a live node's are logged and skipped the same way: no node, and the
-    /// parsing node's generation stays pending, so the next tend retries.
+    /// and a peer left with no address of its own (`settle_peer`) are
+    /// logged and skipped the same way: no node, and the parsing node's
+    /// generation stays pending, so the next tend retries.
     ///
     /// Only a peer's first validation is awaited here. A peer that failed is
     /// retried in the background, a fresh attempt each tend, and joins on the
@@ -1218,6 +1325,11 @@ impl Cluster {
                         rep.hosts.push(host);
                     }
                 }
+                for host in peer.translated {
+                    if !rep.translated.contains(&host) {
+                        rep.translated.push(host);
+                    }
+                }
                 rep.alternate_missing |= peer.alternate_missing;
             } else {
                 index_by_name.insert(peer.node_name.clone(), groups.len());
@@ -1228,22 +1340,19 @@ impl Cluster {
 
         let known: Vec<Arc<Node>> = self.nodes().into_iter().chain(peers.new_nodes()).collect();
         let all_peers: Vec<Peer> = groups.iter().map(|(p, _)| p.clone()).collect();
-        let peer_names: Vec<String> = all_peers.iter().map(|p| p.node_name.clone()).collect();
 
         // Validate/connect the distinct peers concurrently (Go's `ParDo`
-        // over `peers.peers()`). Tasks only append to the internally-synced
-        // `peers` accumulator; actual cluster membership is still committed
-        // afterwards by the tend task (add/remove stays single-flow).
-        let (all_peers, known) = (&all_peers, &known);
+        // over `peers.peers()`). Nothing joins here: what each peer found
+        // is settled afterwards, one peer at a time and in the order of the
+        // reply, as the collision rule needs.
+        let (all_peers, known_before) = (&all_peers, &known);
         let interval = Duration::from_millis(u64::from(self.client_policy.load().tend_interval));
         let materialize_tasks = groups.into_iter().map(|(mut peer, sources)| async move {
             if self.peer_exists(peers, &mut peer).await {
                 return None;
             }
 
-            // Before connecting: a peer with no alternate address, or one
-            // whose translated address another peer or a live node already
-            // answers at, never becomes a node.
+            // A peer with no alternate address never becomes a node.
             if peer.alternate_missing {
                 // A warning: the cluster goes on with its other nodes. When
                 // it leaves none, the caller is given the error itself.
@@ -1253,41 +1362,63 @@ impl Cluster {
                 }
                 return None;
             }
-            if let Some(collision) = self.collision_before_validation(&peer, all_peers, known) {
-                warn!("{collision}");
-                for source in &sources {
-                    peers.invalidate_pending_generation(source);
-                }
-                return None;
+
+            // An address another peer or a live node has as well is never
+            // connected: only the peer's own addresses are.
+            let own: Vec<Host> = peer
+                .hosts
+                .iter()
+                .filter(|host| shared_owner(&peer, host, all_peers, known_before).is_none())
+                .cloned()
+                .collect();
+            if own.is_empty() {
+                return Some((peer, sources, Tried::Ahead(None)));
             }
 
             let retry = self
                 .peer_retries
                 .next(&peer.node_name, interval, |attempt| {
-                    self.retry_peer(peer.hosts.clone(), attempt);
+                    self.retry_peer(own.clone(), attempt);
                 });
             let found = match retry {
                 Retry::First => {
-                    let found = self.validate_peer(&peer.hosts, Some(peers)).await;
+                    let found = self.validate_peer(&own, Some(peers), false).await;
                     if found.is_none() {
                         self.peer_retries.failed(&peer.node_name);
                     }
-                    found
+                    found.map(Box::new)
                 }
                 // A result for an address the peer no longer advertises is
                 // dropped; the peer starts over on the next tend.
-                Retry::Found(found) => Some(*found).filter(|(host, _)| peer.hosts.contains(host)),
+                Retry::Found(found) => Some(found).filter(|found| own.contains(&found.0)),
                 Retry::Pending => None,
             };
+            Some((peer, sources, Tried::Ahead(found)))
+        });
+        let connected: Vec<(Peer, Vec<String>, Tried)> =
+            futures::future::join_all(materialize_tasks)
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
 
-            // If none of the peer's hosts validated, invalidate every
+        // After connecting: an address that is the socket of a node already
+        // here, or that answers as one, is not the peer's. The nodes this
+        // pass adds count as it goes.
+        let mut known: Vec<Arc<Node>> =
+            self.nodes().into_iter().chain(peers.new_nodes()).collect();
+        for (peer, sources, ahead) in connected {
+            let settled = self
+                .settle_peer(&peer, all_peers, &known, ahead, peers, false)
+                .await;
+            // If the peer joined on none of its hosts, invalidate every
             // parsing node's pending generation so none of them commit at
             // the end of the tend. The peer will be re-parsed next tend.
-            let Some((host, nv)) = found else {
+            let Some((host, nv)) = settled else {
                 for source in &sources {
                     peers.invalidate_pending_generation(source);
                 }
-                return None;
+                continue;
             };
 
             if peer.node_name != nv.name {
@@ -1299,54 +1430,99 @@ impl Cluster {
 
             let node = Arc::new(self.create_node(nv));
             node.update_advertised(peer.advertised.clone());
-            Some(Validated {
-                peer_name: peer.node_name.clone(),
-                sources,
-                host,
-                replace_node: peer.replace_node.clone(),
-                node,
-            })
-        });
-        let validated: Vec<Validated> = futures::future::join_all(materialize_tasks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-
-        // After connecting: two peers that validated as the same node, or a
-        // peer that validated as a node already in the cluster under another
-        // name, are collisions too. Neither becomes a node.
-        let known: Vec<Arc<Node>> = self.nodes().into_iter().chain(peers.new_nodes()).collect();
-        for v in &validated {
-            if let Some(other) = self.collision_after_validation(v, &validated, &known, &peer_names) {
-                warn!(
-                    "{}",
-                    Error::translation_collision(
-                        &v.peer_name,
-                        &other,
-                        &v.host,
-                        &self.translator_name()
-                    )
-                );
-                v.node.close();
-                for source in &v.sources {
-                    peers.invalidate_pending_generation(source);
-                }
-            } else {
-                peers.add_node(v.node.name().to_string(), v.node.clone());
-                if let Some(ref replace_node) = v.replace_node {
-                    if !peers.contains_node_to_remove(replace_node) {
-                        peers.add_node_to_remove(replace_node.clone());
-                    }
+            peers.add_node(node.name().to_string(), node.clone());
+            if let Some(ref replace_node) = peer.replace_node {
+                if !peers.contains_node_to_remove(replace_node) {
+                    peers.add_node_to_remove(replace_node.clone());
                 }
             }
+            known.push(node);
         }
     }
 
-    /// Validates `hosts` in order until one answers. In the tend, `peers`
-    /// skips a host another peer already failed on this tend and records
-    /// each failure.
-    async fn validate_peer(&self, hosts: &[Host], peers: Option<&Peers>) -> Option<Found> {
+    /// Walks the addresses of one peer in order, as Java's
+    /// `Node.refreshPeers` does, and returns the one the peer joins on.
+    ///
+    /// An address another node has as well is skipped and the next one is
+    /// tried: before connecting when a peer of the same reply or a live
+    /// node has the same host and port, after connecting when the address
+    /// answers under the name of a node the client knows. An address that
+    /// is the socket of another live node stops the peer: two names on one
+    /// socket, and the addresses after it are not tried. The peer is
+    /// reported as a collision only when it stopped, or when every one of
+    /// its addresses is shared.
+    async fn settle_peer(
+        &self,
+        peer: &Peer,
+        all_peers: &[Peer],
+        known: &[Arc<Node>],
+        ahead: Tried,
+        peers: &Peers,
+        seeding: bool,
+    ) -> Option<Found> {
+        let translator = self.translator_name();
+        let mut shared = SharedAddresses::default();
+        let mut ahead = match ahead {
+            Tried::Nothing => None,
+            Tried::Ahead(found) => Some(found),
+        };
+        let mut joined = None;
+        for (i, host) in peer.hosts.iter().enumerate() {
+            if let Some(owner) = shared_owner(peer, host, all_peers, known) {
+                let (level, line) = skip_line(peer, host, &owner, &translator);
+                log::log!(level, "{line}");
+                shared.add(host, owner);
+                continue;
+            }
+
+            let nv = match ahead.take() {
+                // Validated ahead, and this is the address that answered:
+                // the ones after it are validated here.
+                Some(Some(found)) if found.0 == *host => found.1,
+                // Validated ahead, and this address failed or none answered.
+                found @ Some(_) => {
+                    ahead = found;
+                    continue;
+                }
+                None => {
+                    let one = std::slice::from_ref(host);
+                    match self.validate_peer(one, Some(peers), seeding).await {
+                        Some((_, nv)) => nv,
+                        None => continue,
+                    }
+                }
+            };
+
+            if let Some(owner) = socket_owner(&peer.node_name, &nv.address, known) {
+                shared.stop(host, owner, &peer.hosts[i + 1..]);
+                break;
+            }
+            if let Some(owner) = known_name(&peer.node_name, &nv.name, all_peers, known) {
+                let (level, line) = skip_line(peer, host, &owner, &translator);
+                log::log!(level, "{line}");
+                shared.add(host, owner);
+                continue;
+            }
+            joined = Some((host.clone(), nv));
+            break;
+        }
+
+        if let Some(collision) = shared.collision(peer, &translator) {
+            warn!("{collision}");
+        }
+        joined
+    }
+
+    /// Validates `hosts` in order until one answers. In the tend and in the
+    /// seed pass, `peers` skips a host another peer already failed on and
+    /// records each failure; the seed pass (`seeding`) also keeps the error
+    /// for the caller of a construction that fails.
+    async fn validate_peer(
+        &self,
+        hosts: &[Host],
+        peers: Option<&Peers>,
+        seeding: bool,
+    ) -> Option<Found> {
         for host in hosts {
             if peers.is_some_and(|peers| peers.has_failed(host)) {
                 continue;
@@ -1355,12 +1531,21 @@ impl Cluster {
             match nv.validate_node(self, host).await {
                 Ok(()) => return Some((host.clone(), nv)),
                 Err(err) => {
+                    if seeding {
+                        self.record_seed_error(host.clone(), &err);
+                    }
                     if let Some(peers) = peers {
                         peers.fail(host.clone());
                     }
                     self.incr_node_invalid();
                     if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                        warn!("Add peer node `{host}` failed: {err}");
+                        if seeding {
+                            warn!("Add node {host} failed: {err}");
+                        } else {
+                            warn!("Add peer node `{host}` failed: {err}");
+                        }
+                    } else if seeding {
+                        log_error_chain!(err, "Seeding peer host {} failed", host);
                     } else {
                         warn!("Add peer node `{host}` failed: `{err}`");
                     }
@@ -1375,7 +1560,7 @@ impl Cluster {
     fn retry_peer(self: &Arc<Self>, hosts: Vec<Host>, attempt: Attempt) {
         let cluster = self.clone();
         drop(aerospike_rt::spawn(async move {
-            if attempt.run(cluster.validate_peer(&hosts, None)).await {
+            if attempt.run(cluster.validate_peer(&hosts, None, false)).await {
                 cluster.wake_tend().await;
             }
         }));
@@ -1385,76 +1570,6 @@ impl Cluster {
     /// a wake, and a closed one means the cluster is closing.
     async fn wake_tend(&self) {
         let _ = self.tend_channel.lock().await.try_send(());
-    }
-
-    /// Java `findCollision(peers, peer)`: before `peer` is connected, one of
-    /// its translated hosts is also a host of another peer in this tend, or
-    /// the host of a live node with a different name.
-    fn collision_before_validation(
-        &self,
-        peer: &Peer,
-        all_peers: &[Peer],
-        known: &[Arc<Node>],
-    ) -> Option<Error> {
-        for host in &peer.hosts {
-            if let Some(other) = peer_at_host(&peer.node_name, host, all_peers) {
-                return Some(Error::translation_collision(
-                    &peer.node_name,
-                    &other.node_name,
-                    host,
-                    &self.translator_name(),
-                ));
-            }
-            for node in known {
-                if node.is_active()
-                    && node.failures() == 0
-                    && node.name() != peer.node_name
-                    && same_address(&node.host(), host)
-                {
-                    return Some(Error::translation_collision(
-                        &peer.node_name,
-                        node.name(),
-                        host,
-                        &self.translator_name(),
-                    ));
-                }
-            }
-        }
-        None
-    }
-
-    /// Java `findCollision(peers, peer, host, nv)`: after `v` connected, the
-    /// node it reached is already in the cluster under another peer's name,
-    /// another peer of this tend reached the same node, or the reply names
-    /// that node as a different peer. Returns the other node's name.
-    fn collision_after_validation(
-        &self,
-        v: &Validated,
-        validated: &[Validated],
-        known: &[Arc<Node>],
-        peer_names: &[String],
-    ) -> Option<String> {
-        let nv_name = v.node.name();
-        let nv_address = v.node.address();
-        for node in known {
-            if node.name() != v.peer_name
-                && (node.name() == nv_name
-                    || (node.is_active() && node.failures() == 0 && node.address() == nv_address))
-            {
-                return Some(node.name().to_string());
-            }
-        }
-        for other in validated {
-            if other.peer_name != v.peer_name
-                && (other.node.name() == nv_name || other.node.address() == nv_address)
-            {
-                return Some(other.peer_name.clone());
-            }
-        }
-        if v.peer_name != nv_name && peer_names.iter().any(|n| n == nv_name) {
-            return Some(nv_name.to_string());
-        }
-        None
     }
 
     /// Checks if a peer represents an already-known node.
@@ -1919,112 +2034,52 @@ impl Cluster {
                 list.push(seed_node);
             }
 
-            // Materialize each peer once. Java's `Node.refreshPeers` tries
-            // every `peer.hosts` entry until one connects — we do the same,
+            // Materialize each peer once, as Java's `Node.refreshPeers`
+            // does: its addresses are tried in order until one is its own,
             // skipping hosts already proven unreachable in this seed pass
             // (Java's `peers.hasFailed(host)` short-circuit).
             let all_peers = harvest.peers_list();
-            let peer_names: Vec<String> = all_peers.iter().map(|p| p.node_name.clone()).collect();
-            // Peers that joined `list` in this seed pass, by node name: a
-            // later peer that reaches the same node knocks both out.
-            let mut peers_added: Vec<String> = Vec::new();
             for peer in &all_peers {
                 if self.find_node_name(&list, &peer.node_name) {
                     continue;
                 }
 
                 if peer.alternate_missing {
-                    // A warning: the cluster goes on with its other nodes. When
-                // it leaves none, the caller is given the error itself.
-                warn!("{}", Error::alternate_address_missing(&peer.node_name, None));
-                    if let Some(ref source) = peer.from_node_name {
-                        harvest.invalidate_pending_generation(source);
-                    }
-                    continue;
-                }
-                if let Some(collision) = self.collision_before_validation(peer, &all_peers, &list) {
-                    warn!("{collision}");
+                    // A warning: the cluster goes on with its other nodes.
+                    // When it leaves none, the caller is given the error
+                    // itself.
+                    warn!("{}", Error::alternate_address_missing(&peer.node_name, None));
                     if let Some(ref source) = peer.from_node_name {
                         harvest.invalidate_pending_generation(source);
                     }
                     continue;
                 }
 
-                let mut peer_validated = false;
-                for host in &peer.hosts {
-                    if harvest.has_failed(host) {
-                        continue;
-                    }
-
-                    let mut peer_nv = NodeValidator::new(self.client_policy());
-                    if let Err(err) = peer_nv.validate_node(self, host).await {
-                        self.record_seed_error(host.clone(), &err);
-                        harvest.fail(host.clone());
-                        self.incr_node_invalid();
-                        if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                            warn!("Add node {host} failed: {err}");
-                        } else {
-                            log_error_chain!(err, "Seeding peer host {} failed", host);
-                        }
-                        continue;
-                    }
-
-                    if peer.node_name != peer_nv.name {
-                        warn!(
-                            "Peer node `{}` is different than actual node `{}` for host `{}`",
-                            peer.node_name, peer_nv.name, host
-                        );
-                    }
-
-                    let node = Arc::new(self.create_node(peer_nv));
-                    node.update_advertised(peer.advertised.clone());
-                    let v = Validated {
-                        peer_name: peer.node_name.clone(),
-                        sources: peer.from_node_name.clone().into_iter().collect(),
-                        host: host.clone(),
-                        replace_node: None,
-                        node,
-                    };
-                    if let Some(other) = self.collision_after_validation(&v, &[], &list, &peer_names) {
-                        warn!(
-                            "{}",
-                            Error::translation_collision(
-                                &v.peer_name,
-                                &other,
-                                &v.host,
-                                &self.translator_name()
-                            )
-                        );
-                        v.node.close();
-                        // Neither peer becomes a node when both validate as
-                        // the same node in this pass.
-                        if peers_added.contains(&other) {
-                            if let Some(pos) = list.iter().position(|n| n.name() == other) {
-                                list.remove(pos).close();
-                            }
-                        }
-                        break;
-                    }
-
-                    peers_added.push(v.node.name().to_string());
-                    list.push(v.node);
-                    peer_validated = true;
-                    break; // first reachable host wins
-                }
-
-                if !peer_validated {
-                    // A peer that fails on every host invalidates its
+                let settled = self
+                    .settle_peer(peer, &all_peers, &list, Tried::Nothing, &harvest, true)
+                    .await;
+                let Some((host, peer_nv)) = settled else {
+                    // A peer that joins on none of its hosts invalidates its
                     // parsing source's pending generation, mirroring Java's
                     // `peersValidated = false` rule. We'll re-parse this
-                    // node's peers next tend and retry the unreachable host.
+                    // node's peers next tend and retry.
                     if let Some(ref source) = peer.from_node_name {
                         harvest.invalidate_pending_generation(source);
                     }
-                    debug!(
-                        "Peer {} unreachable on every advertised host",
-                        peer.node_name
+                    debug!("Peer {} joined on none of its advertised hosts", peer.node_name);
+                    continue;
+                };
+
+                if peer.node_name != peer_nv.name {
+                    warn!(
+                        "Peer node `{}` is different than actual node `{}` for host `{}`",
+                        peer.node_name, peer_nv.name, host
                     );
                 }
+
+                let node = Arc::new(self.create_node(peer_nv));
+                node.update_advertised(peer.advertised.clone());
+                list.push(node);
             }
 
             // Commit the seed's `peers-generation` if every peer it parsed

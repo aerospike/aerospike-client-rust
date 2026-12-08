@@ -139,7 +139,9 @@ pub enum ErrorKind {
     /// is [`Strict`](crate::discovery::TranslationMissMode::Strict). Carries
     /// [`ClientResultCode::TranslationMiss`].
     TranslationMiss,
-    /// The address translator mapped two nodes to the same `host:port`.
+    /// A node was left with no address of its own: every address it has
+    /// after translation is another node's `host:port` as well, or one
+    /// of them is the socket of another live node.
     /// Carries [`ClientResultCode::TranslationCollision`].
     TranslationCollision,
     /// The seed candidate provider failed at client construction and the
@@ -522,7 +524,9 @@ impl Error {
         )
     }
 
-    /// Two nodes translated to the same address (`TRANSLATION_COLLISION`, -26).
+    /// A node's address is another node's as well (`TRANSLATION_COLLISION`,
+    /// -26): [`translation_collisions`](Self::translation_collisions) for
+    /// one shared address.
     #[must_use]
     pub(crate) fn translation_collision(
         node_name: &str,
@@ -530,15 +534,55 @@ impl Error {
         host: &crate::Host,
         translator: &str,
     ) -> Error {
+        Self::translation_collisions(
+            node_name,
+            &[(host.clone(), other_node_name.to_string())],
+            &[],
+            translator,
+        )
+    }
+
+    /// A node is left with no address of its own (`TRANSLATION_COLLISION`,
+    /// -26). `shared` is each address of the node that another node has as
+    /// well, in the node's address order, with that other node's name: the
+    /// first three are listed. `not_tried` is the addresses left untried
+    /// when the node stopped on one that another node already answers at.
+    #[must_use]
+    pub(crate) fn translation_collisions(
+        node_name: &str,
+        shared: &[(crate::Host, String)],
+        not_tried: &[crate::Host],
+        translator: &str,
+    ) -> Error {
+        const MAX_LISTED: usize = 3;
+        let listed: Vec<String> = shared
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(host, owner)| format!("{}:{} is used by {owner}", host.name, host.port))
+            .collect();
+        let more = if shared.len() > MAX_LISTED {
+            format!(" and {} more", shared.len() - MAX_LISTED)
+        } else {
+            String::new()
+        };
+        let untried = if not_tried.is_empty() {
+            String::new()
+        } else {
+            let hosts: Vec<String> = not_tried
+                .iter()
+                .map(|host| format!("{}:{}", host.name, host.port))
+                .collect();
+            format!(". Not tried: {}", hosts.join(", "))
+        };
+        let message = format!(
+            "Address translator {translator} left node {node_name} with no address of its \
+             own: {}{more}{untried}. Give each node its own reachable address or mapping",
+            listed.join(", ")
+        );
         Error::new(
             ErrorKind::TranslationCollision,
             ClientResultCode::TranslationCollision.into(),
-            Some(format!(
-                "Address translator {translator} translated nodes {node_name} and \
-                 {other_node_name} to the same address {}:{}. Give each node its own \
-                 reachable address or mapping",
-                host.name, host.port
-            )),
+            Some(message),
         )
     }
 

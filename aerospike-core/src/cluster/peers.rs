@@ -31,6 +31,9 @@ pub struct Peer {
     /// The hosts as the server advertised them, before translation. Compared
     /// across tends to tell the address translator the view changed.
     pub advertised: Vec<Host>,
+    /// The entries of `hosts` that the address translator changed: the
+    /// others are the server's own advertised addresses.
+    pub translated: Vec<Host>,
     /// The peer is listed in the standard peers list but not in the alternate
     /// one, or with no hosts there: it has no alternate access address while
     /// `use_services_alternate` is set. Logged, never connected.
@@ -52,6 +55,7 @@ impl Peer {
             node_name: node_name.into(),
             advertised: hosts.clone(),
             hosts,
+            translated: Vec::new(),
             alternate_missing: false,
             replace_node: None,
             from_node_name: None,

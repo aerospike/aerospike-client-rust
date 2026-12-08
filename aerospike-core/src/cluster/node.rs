@@ -683,7 +683,12 @@ impl Node {
                     source_list,
                 );
                 match cluster.translate_endpoint(&endpoint) {
-                    Ok(host) => translated.push(host),
+                    Ok(to) => {
+                        if to.name != host.name || to.port != host.port {
+                            peer.translated.push(to.clone());
+                        }
+                        translated.push(to);
+                    }
                     Err(e) => warn!("{e}"),
                 }
             }

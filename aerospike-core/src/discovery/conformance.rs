@@ -24,7 +24,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::cluster::peer_at_host;
+use crate::cluster::{shared_owner, SharedAddresses};
 use crate::cluster::peers::Peer;
 use crate::cluster::seed_refresher::{Refresh, SeedRefresher};
 use crate::discovery::{
@@ -57,14 +57,14 @@ fn translator_of(policy: &ClientPolicy) -> Arc<dyn AddressTranslator> {
         .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())))
 }
 
-/// Runs the cluster's collision check on the peers of one peers reply.
+/// Runs the cluster's collision rule on the peers of one peers reply.
 ///
 /// A peer is the addresses it advertises, in order, one or several. Each
-/// is translated as [`translate_with_policy`] does, with no node known yet.
-/// Returns the names of the peers that may become nodes, and one collision
-/// per peer that is refused for an address it shares with another, as
-/// `Cluster::collision_before_validation` decides it: on its first shared
-/// address.
+/// is translated as [`translate_with_policy`] does, with no node known yet
+/// and nothing connected. Returns the names of the peers that may become
+/// nodes, and one collision per peer left with no address of its own: an
+/// address another peer of the reply has as well is used by neither, as
+/// `Cluster::settle_peer` decides it before it connects.
 ///
 /// # Errors
 ///
@@ -89,16 +89,14 @@ pub fn collisions_with_policy(
     let mut nodes = Vec::new();
     let mut collisions = Vec::new();
     for peer in &peers {
-        let shared = peer.hosts.iter().find_map(|host| {
-            peer_at_host(&peer.node_name, host, &peers).map(|other| (host, other))
-        });
-        match shared {
-            Some((host, other)) => collisions.push(Error::translation_collision(
-                &peer.node_name,
-                &other.node_name,
-                host,
-                &name,
-            )),
+        let mut shared = SharedAddresses::default();
+        for host in &peer.hosts {
+            if let Some(owner) = shared_owner(peer, host, &peers, &[]) {
+                shared.add(host, owner);
+            }
+        }
+        match shared.collision(peer, &name) {
+            Some(collision) => collisions.push(collision),
             None => nodes.push(peer.node_name.clone()),
         }
     }

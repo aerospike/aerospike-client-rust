@@ -1103,22 +1103,112 @@ async fn distinct_ports_on_a_shared_host_create_every_peer() {
     client.close().await.unwrap();
 }
 
+/// The host each node of `client` is connected at, by node name.
+fn node_hosts(client: &Client) -> HashMap<String, Host> {
+    client.nodes().iter().map(|n| (n.name().to_string(), n.host())).collect()
+}
+
+fn pass_through() -> ClientPolicy {
+    ClientPolicy {
+        address_translator: Some(Arc::new(PassThroughAddressTranslator)),
+        ..policy()
+    }
+}
+
 #[aerospike_macro::test]
-async fn pass_through_peers_reaching_one_node_create_neither() {
+async fn an_address_answering_as_a_listed_peer_is_skipped_and_the_listed_peer_joins() {
     let a = FakeNode::start("BB9A").await;
     let b = FakeNode::start("BB9B").await;
     b.claims_no_partitions();
-    // Two advertised addresses, one node behind them: neither becomes a node.
+    // Two names, one node behind them. N's only address answers as B, a
+    // peer of the same reply: N becomes no node and B joins, in either
+    // order of the reply.
+    for peers in [
+        format!("[[BB9B,,[127.0.0.1:{0}]],[BB9N,,[0.0.0.0:{0}]]]", b.port()),
+        format!("[[BB9N,,[0.0.0.0:{0}]],[BB9B,,[127.0.0.1:{0}]]]", b.port()),
+    ] {
+        a.peers(&peers);
+        let client = connect(&pass_through(), &[&a]).await;
+        assert_eq!(node_names(&client), vec!["BB9A", "BB9B"], "{peers}");
+        client.close().await.unwrap();
+    }
+}
+
+#[aerospike_macro::test]
+async fn a_peer_sharing_one_address_joins_on_its_own_address() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    let c = FakeNode::start("BB9C").await;
+    c.claims_no_partitions();
+    // C's first address is B's only one. That address is used by neither:
+    // B has no address left and becomes no node, C joins on its own.
     a.peers(&format!(
-        "[[BB9B,,[127.0.0.1:{0}]],[BB9N,,[0.0.0.0:{0}]]]",
-        b.port()
+        "[[BB9B,,[127.0.0.1:{0}]],[BB9C,,[127.0.0.1:{0},127.0.0.1:{1}]]]",
+        b.port(),
+        c.port()
     ));
-    let p = ClientPolicy {
-        address_translator: Some(Arc::new(PassThroughAddressTranslator)),
-        ..policy()
-    };
-    let client = connect(&p, &[&a]).await;
+    let client = connect(&pass_through(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9C"]);
+    assert_eq!(node_hosts(&client)["BB9C"], c.host());
+    assert_eq!(b.accepted(), 0, "a shared address is never connected");
+    client.close().await.unwrap();
+}
+
+#[aerospike_macro::test]
+async fn hostnames_differing_only_in_case_are_one_address() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    b.claims_no_partitions();
+    // One address spelled in two cases is one address: both peers have no
+    // other, so neither becomes a node and the address is never connected.
+    a.peers(&format!("[[BB9N,,[LocalHost:{0}]],[BB9B,,[localhost:{0}]]]", b.port()));
+    let client = connect(&pass_through(), &[&a]).await;
     assert_eq!(node_names(&client), vec!["BB9A"]);
+    assert_eq!(b.accepted(), 0, "a shared address is never connected");
+    client.close().await.unwrap();
+}
+
+#[aerospike_macro::test]
+async fn a_peer_whose_address_is_another_nodes_socket_stops_there() {
+    let a = FakeNode::start("BB9A").await;
+    let l = FakeNode::start("BB9L").await;
+    let p = FakeNode::start("BB9P").await;
+    l.claims_no_partitions();
+    // P's first address is L's socket under another spelling, as two names
+    // behind one load balancer are. P stops there: its second address is
+    // not tried, and L is kept.
+    a.peers(&format!(
+        "[[BB9L,,[127.0.0.1:{0}]],[BB9P,,[localhost:{0},127.0.0.1:{1}]]]",
+        l.port(),
+        p.port()
+    ));
+    let client = connect(&pass_through(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9L"]);
+    assert_eq!(p.accepted(), 0, "the addresses after the collision are not tried");
+    client.close().await.unwrap();
+}
+
+#[aerospike_macro::test]
+async fn an_address_answering_as_a_known_node_on_another_socket_is_skipped() {
+    let a = FakeNode::start("BB9A").await;
+    let l = FakeNode::start("BB9L").await;
+    let alias = FakeNode::start("BB9L").await;
+    let p = FakeNode::start("BB9P").await;
+    l.claims_no_partitions();
+    p.claims_no_partitions();
+    // P's first address answers as L, on a socket that is not L's. Only
+    // that address is skipped: P joins on its second one and L is kept.
+    a.peers(&format!(
+        "[[BB9L,,[127.0.0.1:{0}]],[BB9P,,[127.0.0.1:{1},127.0.0.1:{2}]]]",
+        l.port(),
+        alias.port(),
+        p.port()
+    ));
+    let client = connect(&pass_through(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9L", "BB9P"]);
+    let hosts = node_hosts(&client);
+    assert_eq!(hosts["BB9L"], l.host());
+    assert_eq!(hosts["BB9P"], p.host());
     client.close().await.unwrap();
 }
 

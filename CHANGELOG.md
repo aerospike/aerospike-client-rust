@@ -38,9 +38,16 @@
     name, host, port and the standard or alternate source list). Built in: `static-map` (the default,
     over `ip_map`), `port-map` (`host:port` or node name to `host:port`) and `pass-through`.
     `translation_on_miss` decides a miss: `PassThrough` (the default) or `Strict`
-    (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). Two nodes translated to
-    the same address collide (`ClientResultCode::TranslationCollision`, -26): neither is connected and
-    a live node is kept. The translator is told about cluster view changes.
+    (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two
+    nodes have after translation is used by neither: each goes on to its next address, and a live
+    node is kept. Two addresses are one when the port is the same and the host name is, whatever
+    its case; names are not resolved. An address that answers under the name of a node the client
+    already has is skipped the same way, and one that is the socket of another live node stops the
+    peer there. A node left with no address of its own is reported as a warning
+    (`ClientResultCode::TranslationCollision`, -26) that lists its shared addresses with the node
+    that has each, the first three, and the addresses it did not try. Each skipped address is
+    logged: a warning when the translator produced it, information when the server advertised it.
+    The translator is told about cluster view changes.
   * [CLIENT-5737] YAML configuration (`dynamic-config`): `static.client.ip_map`,
     `static.client.use_services_alternate`, `static.client.discovery` (`provider`, `merge_policy`,
     `execution_mode`, `refresh_interval_ms`, `refresh_timeout_ms`, `tend_refresh_deadline_ms`, `dns`,

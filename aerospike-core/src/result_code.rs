@@ -632,7 +632,9 @@ pub enum ClientResultCode {
     /// merge policy left no seed host to try.
     SeedDiscoveryFailed,
 
-    /// The address translator mapped two nodes to the same `host:port`.
+    /// A node was left with no address of its own: every address it has
+    /// after translation is another node's `host:port` as well, or one
+    /// of them is the socket of another live node.
     TranslationCollision,
 
     /// The address translator has no mapping for an advertised endpoint and

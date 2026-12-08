@@ -43,9 +43,10 @@ jobs:
           repository: aerospike/aerospike-client-conformance
           # main at VERSION 1.1.0, the version tests/conformance.rs pins, with
           # the merge-policy rows of CLIENT-5946 (an empty refresh under
-          # replace publishes an empty list); repin to the v1.1.0 tag once the
-          # fixture set is tagged.
-          ref: a30c0787dede434f15be3622e7007dc57b55209d
+          # replace publishes an empty list) and the collision rows for peers
+          # with several addresses; repin to the v1.1.0 tag once the fixture
+          # set is tagged.
+          ref: 723d82c72c729f6a936426c4c72f189e4849d7e6
           path: conformance
 
       - name: Install Rust 1.87 (MSRV)

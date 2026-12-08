@@ -1241,14 +1241,92 @@ mod tests {
     }
 
     #[test]
+    fn collision_error_lists_three_shared_addresses_and_those_not_tried() {
+        let shared: Vec<(Host, String)> = (1..=5)
+            .map(|i| (h(&format!("h{i}"), 3000), format!("BB9{i}")))
+            .collect();
+        let err = Error::translation_collisions("BB9A", &shared[..2], &[], "port-map");
+        assert!(
+            err.to_string().ends_with(
+                "Address translator port-map left node BB9A with no address of its own: \
+                 h1:3000 is used by BB91, h2:3000 is used by BB92. Give each node its own \
+                 reachable address or mapping"
+            ),
+            "{err}"
+        );
+        let err = Error::translation_collisions("BB9A", &shared, &[], "port-map");
+        assert!(
+            err.to_string().contains(
+                ": h1:3000 is used by BB91, h2:3000 is used by BB92, h3:3000 is used by BB93 \
+                 and 2 more. Give each node"
+            ),
+            "{err}"
+        );
+        let not_tried = [h("own.example.com", 3000), h("10.0.0.9", 3000)];
+        let err = Error::translation_collisions("BB9A", &shared[..1], &not_tried, "static-map");
+        assert!(
+            err.to_string().ends_with(
+                "Address translator static-map left node BB9A with no address of its own: \
+                 h1:3000 is used by BB91. Not tried: own.example.com:3000, 10.0.0.9:3000. Give \
+                 each node its own reachable address or mapping"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_skipped_address_is_a_warning_only_when_the_translator_produced_it() {
+        use crate::cluster::peers::Peer;
+        use crate::cluster::{shared_owner, skip_line, SharedAddresses};
+
+        // B advertises 10.0.0.2, which the translator turned into C's
+        // address; C advertises that address itself.
+        let mut b = Peer::new("BB9B", vec![h("127.0.0.1", 3000), h("10.0.0.7", 3000)]);
+        b.translated.push(h("127.0.0.1", 3000));
+        let c = Peer::new("BB9C", vec![h("127.0.0.1", 3000)]);
+        let peers = [b.clone(), c.clone()];
+
+        let (level, line) = skip_line(&b, &b.hosts[0], "BB9C", "static-map");
+        assert_eq!(level, log::Level::Warn);
+        assert_eq!(
+            line,
+            "Skip address 127.0.0.1:3000 of node BB9B because node BB9C also has it. Address \
+             translator static-map"
+        );
+        let (level, _) = skip_line(&c, &c.hosts[0], "BB9B", "static-map");
+        assert_eq!(level, log::Level::Info);
+
+        // B keeps an address of its own and is no collision; C has none.
+        let mut shared = SharedAddresses::default();
+        assert_eq!(shared_owner(&b, &b.hosts[0], &peers, &[]).as_deref(), Some("BB9C"));
+        assert_eq!(shared_owner(&b, &b.hosts[1], &peers, &[]), None);
+        shared.add(&b.hosts[0], "BB9C".to_string());
+        assert!(shared.collision(&b, "static-map").is_none());
+        let mut shared = SharedAddresses::default();
+        shared.add(&c.hosts[0], "BB9B".to_string());
+        assert!(shared.collision(&c, "static-map").is_some());
+
+        // The name is compared without regard to case, the port exactly.
+        let upper = Peer::new("BB9D", vec![h("LB.Example.com", 3000)]);
+        let lower = Peer::new("BB9E", vec![h("lb.example.com", 3000), h("lb.example.com", 3001)]);
+        let peers = [upper.clone(), lower.clone()];
+        assert_eq!(shared_owner(&upper, &upper.hosts[0], &peers, &[]).as_deref(), Some("BB9E"));
+        assert_eq!(shared_owner(&lower, &lower.hosts[1], &peers, &[]), None);
+    }
+
+    #[test]
     fn collision_error_names_both_nodes_and_the_translator() {
         let err = Error::translation_collision("BB9B", "BB9C", &h("127.0.0.1", 3000), "static-map");
         assert_eq!(err.result_code(), -26);
         assert!(matches!(err.kind(), crate::ErrorKind::TranslationCollision));
-        let msg = err.to_string();
-        for part in ["BB9B", "BB9C", "127.0.0.1:3000", "static-map"] {
-            assert!(msg.contains(part), "{msg}");
-        }
+        assert!(
+            err.to_string().ends_with(
+                "Address translator static-map left node BB9B with no address of its own: \
+                 127.0.0.1:3000 is used by BB9C. Give each node its own reachable address or \
+                 mapping"
+            ),
+            "{err}"
+        );
         let alt = Error::alternate_address_missing("BB9B", None);
         // Java's `ALTERNATE_ADDRESS_MISSING`.
         assert_eq!(alt.result_code(), -28);
