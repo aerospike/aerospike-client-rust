@@ -358,6 +358,15 @@ pub trait AddressTranslator: Send + Sync {
         let _ = view_change;
     }
 
+    /// Releases the translator's resources. Called once after
+    /// [`Client::close`](crate::Client::close), from the tend task as it
+    /// exits, when no other call to the translator is in progress; `close`
+    /// returns after it. Also called once when the client could not be
+    /// constructed, before the error is returned. A translator shared by
+    /// several clients is closed by each of them. In memory only, as the
+    /// other methods. The default does nothing.
+    fn close(&self) {}
+
     /// The name the client logs for this translator: the YAML name of a
     /// built-in translator, the type name otherwise.
     fn name(&self) -> String {

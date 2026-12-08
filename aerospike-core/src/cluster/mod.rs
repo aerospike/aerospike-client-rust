@@ -118,6 +118,8 @@ pub struct Cluster {
     // The pass-through misses already warned of, kept only when the policy
     // sets a translator: the default one, over `ip_map`, misses by design.
     translation_misses: Option<PassThroughMisses>,
+    // Set by the one call that closes the translator.
+    translator_closed: AtomicBool,
 
     // Cluster view change counter passed to the address translator.
     view_change: AtomicU32,
@@ -454,8 +456,10 @@ impl Cluster {
                 policy.discovery_merge_policy.as_str(),
                 hosts.len()
             ));
-            // No client is returned to close the provider through.
+            // No client is returned to close the provider or the translator
+            // through.
             refresher.close().await;
+            Self::close_unused_translator(&policy);
             return Err(error);
         }
         Self::default_tls_names(&policy, &mut seeds);
@@ -466,13 +470,14 @@ impl Cluster {
             Ok(hash) => hash,
             Err(error) => {
                 refresher.close().await;
+                Self::close_unused_translator(&policy);
                 return Err(error);
             }
         };
         let cluster = Self::assemble(policy, seeds, refresher, tx, hashed_pass);
         // A construction that fails from here on has no tend task and
         // returns no client: the cluster is closed here, and its provider
-        // with it, as `Client::close` would.
+        // and translator with it, as `Client::close` would.
         if let Err(error) = Self::connect(&cluster).await {
             let _ = cluster.close().await;
             return Err(error);
@@ -484,6 +489,21 @@ impl Cluster {
         *lock(&cluster.tend_task) = Some(handle);
         debug!("New cluster initialized and ready to be used...");
         Ok(cluster)
+    }
+
+    /// Closes the translator of a policy that no cluster was made from.
+    fn close_unused_translator(policy: &ClientPolicy) {
+        if let Some(translator) = &policy.address_translator {
+            translator.close();
+        }
+    }
+
+    /// Closes the address translator, once. Called when no tend runs any
+    /// more, so never while the translator is in another call.
+    fn close_translator(&self) {
+        if !self.translator_closed.swap(true, Ordering::SeqCst) {
+            self.address_translator.close();
+        }
     }
 
     /// Seeds the cluster and applies the policy's rules to what it found.
@@ -594,6 +614,7 @@ impl Cluster {
                 .address_translator
                 .as_ref()
                 .map(|_| PassThroughMisses::default()),
+            translator_closed: AtomicBool::new(false),
             view_change: AtomicU32::new(0),
             initialized: AtomicBool::new(false),
             tending: AtomicBool::new(false),
@@ -742,6 +763,7 @@ impl Cluster {
         // The provider is closed here, after the last refresh has returned
         // and never concurrently with one.
         cluster.seed_refresher.close().await;
+        cluster.close_translator();
         cluster.peer_retries.clear();
 
         // Cleanup is performed here — as the last act of the tend thread —
@@ -3305,10 +3327,11 @@ impl Cluster {
 
         // Mark closed first so any in-flight tend cycle bails early.
         if !self.closed.swap(true, Ordering::SeqCst) {
-            // The tend task closes the seed provider as it exits; a cluster that
-            // never started one closes it here.
+            // The tend task closes the seed provider and the translator as
+            // it exits; a cluster that never started one closes them here.
             if lock(&self.tend_task).is_none() {
                 self.seed_refresher.close().await;
+                self.close_translator();
                 self.peer_retries.clear();
             }
 

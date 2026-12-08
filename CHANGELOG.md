@@ -39,6 +39,8 @@
     `discovery::AddressTranslator` applied to every advertised address (`Endpoint`: node name, TLS
     name, host, port and the standard or alternate source list). Built in: `static-map` (the default,
     over `ip_map`), `port-map` (`host:port` or node name to `host:port`) and `pass-through`.
+    A translator's `close` is called once when its client is closed, and once when the client
+    could not be constructed.
     `translation_on_miss` decides a miss: `PassThrough` (the default: the advertised address is
     connected, with one warning for each node and address when the translator is one the policy
     sets) or `Strict` (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two

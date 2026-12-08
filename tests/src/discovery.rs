@@ -433,10 +433,12 @@ impl SeedCandidateProvider for Scripted {
     }
 }
 
-/// A translator that records the view changes it is told about.
+/// A translator that records the view changes it is told about, and how
+/// often it was closed.
 struct Recording {
     inner: PassThroughAddressTranslator,
     changes: Mutex<Vec<u32>>,
+    closed: AtomicUsize,
 }
 
 impl AddressTranslator for Recording {
@@ -445,6 +447,9 @@ impl AddressTranslator for Recording {
     }
     fn on_cluster_view_changed(&self, view_change: u32) {
         self.changes.lock().unwrap().push(view_change);
+    }
+    fn close(&self) {
+        self.closed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1308,10 +1313,7 @@ async fn translator_is_told_about_node_additions_and_address_changes() {
     let a = FakeNode::start("BB9A").await;
     let b = FakeNode::start("BB9B").await;
     b.claims_no_partitions();
-    let translator = Arc::new(Recording {
-        inner: PassThroughAddressTranslator,
-        changes: Mutex::new(Vec::new()),
-    });
+    let translator = recording();
     let p = ClientPolicy {
         address_translator: Some(translator.clone()),
         ..policy()
@@ -1332,6 +1334,62 @@ async fn translator_is_told_about_node_additions_and_address_changes() {
     assert_eq!(translator.changes.lock().unwrap().clone(), vec![1, 2]);
     assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
     client.close().await.unwrap();
+}
+
+fn recording() -> Arc<Recording> {
+    Arc::new(Recording {
+        inner: PassThroughAddressTranslator,
+        changes: Mutex::new(Vec::new()),
+        closed: AtomicUsize::new(0),
+    })
+}
+
+// A translator is closed once when its client is: `close` returns after it,
+// a second `close` does not repeat it, and a client that was never closed
+// has not closed it.
+#[aerospike_macro::test]
+async fn a_closed_client_closes_its_translator_once() {
+    let a = FakeNode::start("BB9A").await;
+    let translator = recording();
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 0);
+    client.close().await.unwrap();
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1, "closed when close returns");
+    client.close().await.unwrap();
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+}
+
+// A client that could not be constructed closes its translator once, before
+// the error is returned: the caller has no client to close it through. That
+// holds when the seed provider left no seed and when no seed answered.
+#[aerospike_macro::test]
+async fn a_failed_construction_closes_the_translator_once() {
+    let translator = recording();
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        seed_candidate_provider: Some(Scripted::new(vec![Ok(vec![])], false)),
+        ..policy()
+    };
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{err}");
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Host::new("127.0.0.1", listener.local_addr().unwrap().port())
+    };
+    let translator = recording();
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        fail_if_not_connected: true,
+        ..policy()
+    };
+    expect_err(Client::new(&p, &vec![dead]).await);
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
 }
 
 // A peer whose listener never answers is retried off the tend: another peer
