@@ -2119,9 +2119,11 @@ mod yaml {
         let b = FakeNode::start("BB9B").await;
         b.claims_no_partitions();
         a.peers(&format!("[[BB9B,,[10.0.0.2:{}]]]", b.port()));
+        // The miss mode is strict, so the table names the seed's own
+        // address too: a seed with no mapping is refused.
         let path = temp_file(
             "registered",
-            "version: 1.2.0\nstatic:\n  client:\n    discovery:\n      provider: consul\n      merge_policy: merge\n      service: aerospike\n    translation:\n      provider: nat-table\n      on_miss: strict\n      table:\n        \"10.0.0.2\": \"127.0.0.1\"\n",
+            "version: 1.2.0\nstatic:\n  client:\n    discovery:\n      provider: consul\n      merge_policy: merge\n      service: aerospike\n    translation:\n      provider: nat-table\n      on_miss: strict\n      table:\n        \"10.0.0.2\": \"127.0.0.1\"\n        \"127.0.0.1\": \"127.0.0.1\"\n",
         );
         let options: Arc<Mutex<Vec<ConfigMap>>> = Arc::new(Mutex::new(Vec::new()));
         let mut p = policy();
@@ -2203,10 +2205,12 @@ mod yaml {
         let b = FakeNode::start("BB9B").await;
         b.claims_no_partitions();
         a.peers("[[BB9B,,[10.0.0.2:3000]]]");
+        // Strict again: the map names the seed as well as its peer.
         let path = temp_file(
             "port-map",
             &format!(
-                "version: 1.2.0\nstatic:\n  client:\n    translation:\n      provider: port-map\n      on_miss: strict\n      port_map:\n        BB9B: \"127.0.0.1:{}\"\n",
+                "version: 1.2.0\nstatic:\n  client:\n    translation:\n      provider: port-map\n      on_miss: strict\n      port_map:\n        BB9A: \"127.0.0.1:{}\"\n        BB9B: \"127.0.0.1:{}\"\n",
+                a.port(),
                 b.port()
             ),
         );
