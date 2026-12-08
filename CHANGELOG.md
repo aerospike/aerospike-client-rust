@@ -114,6 +114,10 @@
       code -28 (`ClientResultCode::AlternateAddressMissing`, Java's `ALTERNATE_ADDRESS_MISSING`),
       where it had the code of any client error (-1). `ErrorKind::AlternateAddressMissing` is the
       same. A peer that is left out for it is logged as a warning, not as an error.
+    * A seed candidate provider whose first answer has no host, when the merge policy leaves no
+      seed either, fails construction with `SeedDiscoveryFailed` (-27), as one that failed does.
+      The client used to be made with no node. The message of both says what the merge had:
+      "Merge policy: replace, configured seeds: 0". The static provider is not concerned.
   * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
     like any other, as the tech spec requires: the merge policy is applied to it, so under
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and

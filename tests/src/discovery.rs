@@ -510,13 +510,55 @@ async fn provider_failure_at_init_keeps_the_static_seeds_or_fails_without_them()
     assert_eq!(err.result_code(), -27);
     assert_eq!(err.client_result_code(), Some(ClientResultCode::SeedDiscoveryFailed));
     assert!(err.to_string().contains("registry down"), "{err}");
+    assert!(err.to_string().contains("Merge policy: merge, configured seeds: 0"), "{err}");
+}
 
-    // An empty result with no static seed is not a discovery failure.
+// A provider that answers with no host leaves the client nothing to connect
+// to when the merge leaves no seed either: construction fails as it does
+// for a provider that failed, and says what the merge had to work with.
+#[aerospike_macro::test]
+async fn a_first_refresh_with_no_hosts_and_no_seed_left_fails_construction() {
+    let a = FakeNode::start("BB9A").await;
+    let empty = || Scripted::new(vec![Ok(vec![])], false);
+
+    // No static seed.
+    let p = ClientPolicy { seed_candidate_provider: Some(empty()), ..policy() };
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{err}");
+    assert_eq!(err.result_code(), -27);
+    assert!(
+        err.to_string().contains(
+            "returned no hosts and no seed host is left. Merge policy: merge, configured seeds: 0"
+        ),
+        "{err}"
+    );
+
+    // The message names the policy that was set.
     let p = ClientPolicy {
-        seed_candidate_provider: Some(Scripted::new(vec![Ok(vec![])], false)),
+        seed_candidate_provider: Some(empty()),
+        discovery_merge_policy: SeedMergePolicy::Replace,
         ..policy()
     };
-    let client = Client::new(&p, &Vec::<Host>::new()).await.expect("no seeds is not a failure");
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    assert_eq!(err.result_code(), -27);
+    assert!(err.to_string().contains("Merge policy: replace, configured seeds: 0"), "{err}");
+
+    // Every merge policy keeps a static seed at initialization when the
+    // provider has none: the client connects to it.
+    for merge in [SeedMergePolicy::Merge, SeedMergePolicy::Replace, SeedMergePolicy::DiscoveryOnly] {
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(empty()),
+            discovery_merge_policy: merge,
+            ..policy()
+        };
+        let client = connect(&p, &[&a]).await;
+        assert_eq!(node_names(&client), vec!["BB9A"], "{merge:?}");
+        client.close().await.unwrap();
+    }
+
+    // The static provider is the seeds themselves: none is no discovery
+    // failure, as before.
+    let client = Client::new(&policy(), &Vec::<Host>::new()).await.expect("no seeds is not a failure");
     assert!(client.nodes().is_empty());
     client.close().await.unwrap();
 }

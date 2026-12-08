@@ -238,10 +238,12 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// An error on a periodic refresh is logged at warning level and the
     /// previous seed list is kept.
     ///
-    /// An empty list is an answer, not a failure: the merge policy is
-    /// applied to it like any other, so under
+    /// An empty list from a periodic refresh is an answer, not a failure:
+    /// the merge policy is applied to it like any other, so under
     /// [`SeedMergePolicy::Replace`] an empty refresh leaves the client with
-    /// no seed until a later one returns hosts. A host with port 0 is
+    /// no seed until a later one returns hosts. An empty list at
+    /// initialization that leaves no seed after the merge fails
+    /// construction, as an error does. A host with port 0 is
     /// dropped with a warning (a port is 1 to 65535) and the others are used.
     async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>>;
 

@@ -55,6 +55,8 @@ pub(crate) struct SeedRefresher {
     shared: Arc<Shared>,
     periodic: bool,
     threaded: bool,
+    /// The provider is the built-in static one.
+    is_static: bool,
     tend_refresh_deadline: u32,
     /// The seed list established at construction, restored when the provider
     /// is disabled.
@@ -146,6 +148,7 @@ impl SeedRefresher {
         static_seeds: Vec<Host>,
     ) -> Self {
         let periodic = provider.needs_periodic_refresh();
+        let is_static = provider.name() == crate::discovery::STATIC_PROVIDER;
         let threaded =
             periodic && policy.discovery_execution_mode == DiscoveryExecutionMode::Thread;
         // A built-in provider's default can depend on the mode.
@@ -171,6 +174,7 @@ impl SeedRefresher {
             }),
             periodic,
             threaded,
+            is_static,
             tend_refresh_deadline: policy.discovery_tend_refresh_deadline,
             init_seeds: Mutex::new(Vec::new()),
             tripped: AtomicBool::new(false),
@@ -182,6 +186,12 @@ impl SeedRefresher {
 
     pub(crate) fn provider_name(&self) -> String {
         self.shared.provider.name()
+    }
+
+    /// Whether the provider is the built-in one that answers with the
+    /// configured seeds.
+    pub(crate) const fn is_static(&self) -> bool {
+        self.is_static
     }
 
     /// Whether a discovery task makes the refreshes.

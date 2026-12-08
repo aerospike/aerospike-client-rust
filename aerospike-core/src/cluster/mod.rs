@@ -319,13 +319,20 @@ impl Cluster {
         let refresher = SeedRefresher::new(provider, &policy, hosts.to_vec());
         let (discovered, discovery_error) = refresher.initial().await;
         let mut seeds = refresher.merge(&discovered, true);
-        if let Some(error) = discovery_error {
-            if seeds.is_empty() {
-                return Err(Error::seed_discovery_failed(format!(
-                    "Seed candidate provider {} failed and no seed host is left: {error}",
-                    refresher.provider_name()
-                )));
-            }
+        // No seed is left to try. That is the provider's doing when it
+        // failed, and also when it answered with no host: only the static
+        // provider, which is the configured seeds themselves, may leave none.
+        if seeds.is_empty() && (discovery_error.is_some() || !refresher.is_static()) {
+            let reason = discovery_error.map_or_else(
+                || "returned no hosts and no seed host is left".to_string(),
+                |error| format!("failed and no seed host is left: {error}"),
+            );
+            return Err(Error::seed_discovery_failed(format!(
+                "Seed candidate provider {} {reason}. Merge policy: {}, configured seeds: {}",
+                refresher.provider_name(),
+                policy.discovery_merge_policy.as_str(),
+                hosts.len()
+            )));
         }
         Self::default_tls_names(&policy, &mut seeds);
         refresher.start(seeds.clone());
