@@ -786,12 +786,31 @@ pub async fn set_listener(proxy: &str, enabled: bool) {
     assert_eq!(200, status, "{proxy}: {body}");
 }
 
-/// Creates a Toxiproxy listener on the first free port above every listener
-/// in use and returns that port.
+/// How many ports [`add_listener`] tries before it gives up.
+const LISTENER_PORT_TRIES: u16 = 16;
+
+/// Creates a Toxiproxy listener on the first port above every listener in
+/// use that Toxiproxy can bind, and returns that port.
+///
+/// The port above the last listener is not always free: with TLS listeners
+/// the ports lie in the range the kernel takes the source ports of outgoing
+/// connections from, and Toxiproxy's own connections to the nodes may hold
+/// one. A port that is in use is passed over for the next.
 pub async fn add_listener(proxy: &str, upstream: &str) -> u16 {
-    let port = next_listener_port().await;
-    add_listener_on(proxy, port, upstream).await;
-    port
+    let first = next_listener_port().await;
+    let mut last = String::new();
+    for port in first..first.saturating_add(LISTENER_PORT_TRIES) {
+        let (status, body) = try_add_listener_on(proxy, port, upstream).await;
+        if status == 201 {
+            return port;
+        }
+        assert!(
+            status == 500 && body.contains("address already in use"),
+            "{proxy}: {status} {body}"
+        );
+        last = body;
+    }
+    panic!("{proxy}: no free port in {LISTENER_PORT_TRIES} above {first}: {last}");
 }
 
 /// The first free port above every Toxiproxy listener in use.
@@ -801,6 +820,12 @@ pub async fn next_listener_port() -> u16 {
 
 /// Creates a Toxiproxy listener on `port`.
 pub async fn add_listener_on(proxy: &str, port: u16, upstream: &str) {
+    let (status, body) = try_add_listener_on(proxy, port, upstream).await;
+    assert_eq!(201, status, "{proxy}: {body}");
+}
+
+/// Asks Toxiproxy for a listener on `port`; the status and body of its answer.
+async fn try_add_listener_on(proxy: &str, port: u16, upstream: &str) -> (u16, String) {
     let (status, body) = toxiproxy(
         "POST",
         "/proxies",
@@ -809,8 +834,8 @@ pub async fn add_listener_on(proxy: &str, port: u16, upstream: &str) {
         )),
     )
     .await;
-    println!("L2-TOXIPROXY add {proxy} status={status} {body}");
-    assert_eq!(201, status, "{proxy}: {body}");
+    println!("L2-TOXIPROXY add {proxy} port={port} status={status} {body}");
+    (status, body)
 }
 
 pub async fn remove_listener(proxy: &str) {
