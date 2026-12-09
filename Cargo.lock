@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aerospike"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "aerospike-core",
  "aerospike-macro",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "aerospike-client-rust-l5-driver"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "aerospike",
  "log",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "aerospike-core"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "aerospike",
  "aerospike-macro",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aerospike-macro"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aerospike-rt"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "async-lock",
  "async-std",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "aerospike-sync"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "aerospike-core",
  "async-channel 2.5.0",

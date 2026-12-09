@@ -201,7 +201,7 @@ impl Client {
         self.async_client.is_connected()
     }
 
-    /// Returns this client library's version string (e.g. `"3.0.0-alpha.1"`).
+    /// Returns this client library's version string (e.g. `"3.1.0"`).
     #[must_use]
     pub const fn client_version() -> &'static str {
         aerospike_core::Client::client_version()
