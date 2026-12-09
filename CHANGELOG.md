@@ -2,6 +2,8 @@
 
 ## [3.1.0]
 
+Upgrading from 3.0: see the [migration guide](https://github.com/aerospike/aerospike-client-rust/blob/v3/MIGRATION.md#30-to-31).
+
 * **New Features**
   * [CLIENT-6006] `PrivilegeCode::BackupAdmin` (`backup-admin`, code 5) and
     `PrivilegeCode::RestoreAdmin` (`restore-admin`, code 6): the global backup and restore
