@@ -108,7 +108,7 @@ async fn txn_end_dropped_in_its_roll_is_finished_by_the_next() {
 
         let cut = std::time::Duration::from_micros(10 * (round as u64 / 2 + 1));
         let expected = if committed {
-            let was_cut = tokio::time::timeout(cut, client.commit(&txn)).await.is_err();
+            let was_cut = aerospike_rt::timeout(cut, client.commit(&txn)).await.is_err();
             cut_calls += u32::from(was_cut);
             cut_in_the_end += u32::from(was_cut && txn.state() == TxnState::Committed);
             // Cut before the mark was answered, the commit is made again;
@@ -120,7 +120,7 @@ async fn txn_end_dropped_in_its_roll_is_finished_by_the_next() {
             );
             2
         } else {
-            let was_cut = tokio::time::timeout(cut, client.abort(&txn)).await.is_err();
+            let was_cut = aerospike_rt::timeout(cut, client.abort(&txn)).await.is_err();
             cut_calls += u32::from(was_cut);
             cut_in_the_end += u32::from(was_cut);
             let status = client.abort(&txn).await.unwrap_or_else(|e| panic!("round {round}: {e}"));
