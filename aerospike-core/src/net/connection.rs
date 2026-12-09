@@ -24,6 +24,8 @@ use std::pin::Pin;
 #[cfg(not(test))]
 use crate::commands::admin_command::AdminCommand;
 use crate::commands::buffer::{self, Buffer, MAX_BUFFER_SIZE};
+#[cfg(feature = "tls")]
+use crate::commands::error_rules;
 use crate::commands::retry_rules::{self, Left};
 use crate::errors::{Error, Result};
 use crate::net::recovery_rules::{self, Reading};
@@ -221,7 +223,8 @@ enum Bounds {
 }
 
 #[derive(Debug)]
-#[allow(clippy::struct_field_names)]
+// The flags are independent facts about the socket, not one state.
+#[allow(clippy::struct_field_names, clippy::struct_excessive_bools)]
 pub struct Connection {
     pub(crate) addr: String,
     socket_timeout: u32,
@@ -252,6 +255,12 @@ pub struct Connection {
     /// bytes-received metrics; reset only when the next command starts
     /// writing.
     bytes_received: usize,
+    /// Whether the peer ever sent a byte of application data on this
+    /// connection, the answer to a login included.
+    answered: bool,
+    /// Set when the first read of the connection ended in a fatal TLS
+    /// alert under TLS 1.3. See [`refused_unread`](Self::refused_unread).
+    refused_unread: bool,
 
     /// Bytes actually accepted by the socket for the current command,
     /// including a partial write before a timeout or I/O error. Reported to
@@ -548,6 +557,8 @@ impl Connection {
             bytes_read: 0,
             reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: stream,
             // Governs the login/authenticate I/O below (the only I/O before a
@@ -595,10 +606,37 @@ impl Connection {
                     ),
                 ));
             }
-            new_session = conn
-                .authenticate(&policy.auth_mode, hashed_pass)
-                .await
-                .map_err(|err| ConnectError::new(ConnectPhase::Auth, err))?;
+            new_session = match conn.authenticate(&policy.auth_mode, hashed_pass).await {
+                Ok(session) => session,
+                // A TLS 1.3 server that refuses the client's certificate
+                // says so on the first read, and with access control on
+                // that read is the login's. It is the handshake that
+                // failed, not the credentials.
+                Err(err) if conn.refused_unread() => {
+                    return Err(ConnectError::new(ConnectPhase::Tls, err));
+                }
+                Err(err) => return Err(ConnectError::new(ConnectPhase::Auth, err)),
+            };
+        }
+        // A TLS 1.3 server looks at the client's certificate after the
+        // client's handshake is over, so the connection is open here before
+        // the server has accepted it. One small exchange settles it now: a
+        // server that refuses the certificate fails this open, as it fails
+        // the handshake under TLS 1.2, and no command is ever written to a
+        // connection the server will not read. A login is such an exchange
+        // already.
+        #[cfg(feature = "tls")]
+        {
+            let presents = policy
+                .tls_policy
+                .as_ref()
+                .is_some_and(|tls| tls.config.client_auth_cert_resolver.has_certs());
+            if conn.needs_confirmation(presents) {
+                if let Err(err) = conn.confirm_accepted().await {
+                    conn.close();
+                    return Err(ConnectError::new(ConnectPhase::Tls, err));
+                }
+            }
         }
         conn.refresh();
         Ok((conn, new_session))
@@ -674,6 +712,8 @@ impl Connection {
             bytes_read: 0,
             reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: stream,
             socket_timeout: policy.login_timeout().as_millis() as u32,
@@ -714,6 +754,8 @@ impl Connection {
             bytes_read: 0,
             reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
             socket_timeout: 5_000,
@@ -1014,10 +1056,14 @@ impl Connection {
         // (`ConnectionRecovery` reads `total - bytes_read` more).
         self.bytes_read += got;
         self.bytes_received += got;
+        self.answered |= got > 0;
 
         match read_result {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => return Err(Error::connection(format!("read: {e}"))),
+            Ok(Err(e)) => {
+                self.note_read_error(&e);
+                return Err(Error::connection(format!("read: {e}")));
+            }
             Err(()) => {
                 return Err(Error::timeout(
                     "Timeout reading from the network connection",
@@ -1066,10 +1112,14 @@ impl Connection {
         let got = std::mem::take(&mut self.reading);
         self.bytes_read += got;
         self.bytes_received += got;
+        self.answered |= got > 0;
 
         match res {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => return Err(Error::connection(format!("read_all: {e}"))),
+            Ok(Err(e)) => {
+                self.note_read_error(&e);
+                return Err(Error::connection(format!("read_all: {e}")));
+            }
             Err(()) => {
                 return Err(Error::timeout(
                     "Timeout reading from the network connection".to_string(),
@@ -1234,6 +1284,69 @@ impl Connection {
         self.bytes_received
     }
 
+    /// Whether the server refused this connection before it read anything
+    /// from it: the first read of the connection ended in a fatal TLS alert
+    /// under TLS 1.3.
+    ///
+    /// A TLS 1.3 handshake is over for the client before the server has
+    /// looked at the client's certificate, so a server that rejects the
+    /// certificate says so only afterwards, and the client learns of it when
+    /// it reads the answer to the first request it wrote. The server sent
+    /// the alert in place of reading: the request was not applied, and the
+    /// try counts as one whose request never left the client.
+    pub(crate) const fn refused_unread(&self) -> bool {
+        self.refused_unread
+    }
+
+    /// Whether the server may still refuse this connection: it negotiated
+    /// TLS 1.3, the client presented a certificate (`presents`), and the
+    /// server has sent nothing on it yet.
+    #[cfg(feature = "tls")]
+    fn needs_confirmation(&self, presents: bool) -> bool {
+        let Netsocket::Tls(ref stream) = self.conn else {
+            return false;
+        };
+        let tls13 = stream.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+        error_rules::needs_confirmation(tls13, presents, self.answered)
+    }
+
+    /// Asks the server for its node name and reads the answer, within the
+    /// timeout of a login. Any answer shows that the server accepted the
+    /// connection; a server that refused it answers with a TLS alert.
+    #[cfg(feature = "tls")]
+    async fn confirm_accepted(&mut self) -> Result<()> {
+        let policy = crate::policy::AdminPolicy { timeout: self.socket_timeout };
+        crate::commands::info_command::Message::info(&policy, self, &["node"])
+            .await
+            .map(|_| ())
+            .map_err(|err| err.chain_error("The server did not accept the TLS connection"))
+    }
+
+    /// Marks the connection as one the server refused before reading from
+    /// it, for tests of the retry loops whose connections have no socket.
+    #[cfg(test)]
+    pub(crate) const fn test_refuse_unread(&mut self) {
+        self.refused_unread = true;
+    }
+
+    /// Records what a failed read says about the connection.
+    #[cfg_attr(not(feature = "tls"), allow(clippy::unused_self, clippy::missing_const_for_fn, clippy::needless_pass_by_ref_mut))]
+    fn note_read_error(&mut self, e: &std::io::Error) {
+        #[cfg(feature = "tls")]
+        if let Netsocket::Tls(ref stream) = self.conn {
+            let tls13 = stream.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+            let alert = matches!(
+                e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::AlertReceived(_))
+            );
+            // A connection that was refused stays refused, whatever a later
+            // read on it fails with.
+            self.refused_unread |= error_rules::refused_unread(tls13, self.answered, alert);
+        }
+        #[cfg(not(feature = "tls"))]
+        let _ = e;
+    }
+
     /// Bytes the socket accepted for the current command so far — the
     /// per-command total the bytes-sent metrics report. Exact on every
     /// outcome: a write cut short by a timeout or I/O error leaves the bytes
@@ -1263,6 +1376,7 @@ impl Connection {
         let got = std::mem::take(&mut self.reading);
         self.bytes_read += got;
         self.bytes_received += got;
+        self.answered |= got > 0;
         match res {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(Error::timeout(format!(
@@ -1425,10 +1539,14 @@ impl<'a> BufferedConn<'a> {
         self.limit -= got;
         self.conn.bytes_read += got;
         self.conn.bytes_received += got;
+        self.conn.answered |= got > 0;
 
         match read_result {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => return Err(Error::connection(format!("buffered_read: {e}"))),
+            Ok(Err(e)) => {
+                self.conn.note_read_error(&e);
+                return Err(Error::connection(format!("buffered_read: {e}")));
+            }
             Err(()) => {
                 return Err(Error::timeout(
                     "Timeout reading from the network connection",
@@ -1469,6 +1587,7 @@ impl<'a> BufferedConn<'a> {
         self.bytes_read += got;
         self.conn.bytes_read += got;
         self.conn.bytes_received += got;
+        self.conn.answered |= got > 0;
         match res {
             Ok(Ok(())) => (),
             Ok(Err(e)) => {
@@ -2162,6 +2281,8 @@ mod liveness_probe_tests {
             bytes_read: 0,
             reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
             socket_timeout: 5_000,
@@ -2257,6 +2378,8 @@ mod tests_eof_loopback {
             bytes_read: 0,
             reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
             socket_timeout: 5_000,
@@ -2668,6 +2791,34 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
         rx
     }
 
+    /// A `Connection` over a TLS stream that is already open.
+    fn over_tls(addr: SocketAddr, tls: TlsStream<TcpStream>) -> Connection {
+        let mut conn = Connection {
+            addr: addr.to_string(),
+            buffer: Buffer::new(0),
+            bytes_read: 0,
+            reading: 0,
+            bytes_received: 0,
+            answered: false,
+            refused_unread: false,
+            bytes_sent: 0,
+            conn: Netsocket::Tls(tls),
+            socket_timeout: 30_000,
+            timeout_delay: 0,
+            deadline: None,
+            deadline_bounds: Bounds::FirstStep,
+            idle_timeout: None,
+            idle_deadline: None,
+            state: ConnectionState::Ready,
+            can_recover_connection: false,
+            response_decompressed: false,
+            compressed_stream_body: false,
+            sleep: Box::pin(aerospike_rt::tokio::time::sleep(Duration::from_secs(3600))),
+        };
+        conn.refresh();
+        conn
+    }
+
     /// A `Connection` over a real TLS stream to a slow-reading peer.
     async fn tls_pair() -> (Connection, oneshot::Receiver<usize>) {
         let (server_config, roots) = self_signed();
@@ -2688,28 +2839,7 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             .await
             .unwrap();
 
-        let mut conn = Connection {
-            addr: addr.to_string(),
-            buffer: Buffer::new(0),
-            bytes_read: 0,
-            reading: 0,
-            bytes_received: 0,
-            bytes_sent: 0,
-            conn: Netsocket::Tls(tls),
-            socket_timeout: 30_000,
-            timeout_delay: 0,
-            deadline: None,
-            deadline_bounds: Bounds::FirstStep,
-            idle_timeout: None,
-            idle_deadline: None,
-            state: ConnectionState::Ready,
-            can_recover_connection: false,
-            response_decompressed: false,
-            compressed_stream_body: false,
-            sleep: Box::pin(aerospike_rt::tokio::time::sleep(Duration::from_secs(3600))),
-        };
-        conn.refresh();
-        (conn, reader)
+        (over_tls(addr, tls), reader)
     }
 
     /// The invariant the flush exists for: nothing the peer still needs may be
@@ -2783,6 +2913,210 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             usize::from(buffer::MSG_TOTAL_HEADER_SIZE),
             "a full response header must have been read"
         );
+    }
+
+    /// A verifier that asks every client for a certificate and refuses the
+    /// one it is shown, as a server does for a certificate on its blacklist.
+    #[derive(Debug)]
+    struct RefuseEveryClient(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::server::danger::ClientCertVerifier for RefuseEveryClient {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked))
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// Connects, with a client certificate, to a peer that refuses every
+    /// client certificate and speaks `version` only. `Err` is a handshake
+    /// that failed.
+    async fn connect_to_a_peer_that_refuses_the_client(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> std::io::Result<Connection> {
+        let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM).expect("test certificate");
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_client_cert_verifier(Arc::new(RefuseEveryClient(provider)))
+            .with_single_cert(vec![cert.clone()], PrivateKeyDer::from_pem_slice(TEST_KEY_PEM).expect("test key"))
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        aerospike_rt::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            // The handshake fails on the client's certificate, and the
+            // alert that says so is written before this returns. Nothing
+            // the client wrote after its handshake is read.
+            let refused = acceptor.accept(sock).await;
+            assert!(refused.is_err(), "the peer accepted the client");
+            aerospike_rt::sleep(READ_STALL).await;
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert], PrivateKeyDer::from_pem_slice(TEST_KEY_PEM).expect("test key"))
+            .unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await?;
+        Ok(over_tls(addr, tls))
+    }
+
+    /// Under TLS 1.3 the client's handshake is over before the server has
+    /// looked at the client's certificate. A server that refuses it reads
+    /// nothing: the request is written with no error, and the alert comes
+    /// back in place of the answer. The connection says the request was
+    /// never read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tls13_alert_on_the_first_read_says_the_request_was_never_read() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("a TLS 1.3 handshake is over for the client before the server refuses it");
+        assert!(!conn.refused_unread());
+
+        conn.write_all(&[0xAB; 64]).await.expect("the request is written with no error");
+        conn.set_socket_timeout(None, 2_000);
+        let err = conn.read_header().await.expect_err("no answer comes back");
+
+        assert!(err.to_string().contains("alert"), "not an alert: {err}");
+        assert!(conn.refused_unread(), "the connection does not say it was refused: {err}");
+    }
+
+    /// The same holds for a reply read through a `BufferedConn`, as a batch
+    /// reads its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tls13_alert_on_the_first_buffered_read_says_the_same() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("handshake");
+        conn.write_all(&[0xAB; 64]).await.expect("write");
+        conn.set_socket_timeout(None, 2_000);
+        {
+            let mut reply = BufferedConn::new(&mut conn);
+            reply.set_limit_header(8).expect("limit");
+            reply.read_buffer(8).await.expect_err("no answer comes back");
+        }
+        assert!(conn.refused_unread());
+    }
+
+    /// Only the first read of a connection can show the refusal: a server
+    /// that answered before has accepted the client, and an alert after
+    /// that says nothing about the request before it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_alert_after_an_answer_is_not_a_refusal() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("handshake");
+        // As if the server had answered a request on this connection.
+        conn.answered = true;
+
+        conn.write_all(&[0xAB; 64]).await.expect("write");
+        conn.set_socket_timeout(None, 2_000);
+        conn.read_header().await.expect_err("no answer comes back");
+
+        assert!(!conn.refused_unread());
+    }
+
+    /// The exchange that confirms a new connection meets the refusal
+    /// itself: the open fails, and no command is given the connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_confirmation_of_a_refused_connection_fails() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("handshake");
+        assert!(conn.needs_confirmation(true));
+        assert!(!conn.needs_confirmation(false), "a client with no certificate has none to refuse");
+
+        conn.set_socket_timeout(None, 2_000);
+        let err = conn.confirm_accepted().await.expect_err("the server refused the connection");
+        assert!(err.to_string().contains("did not accept"), "{err}");
+    }
+
+    /// A server that accepts the connection answers, and from then on the
+    /// connection needs no confirmation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_confirmation_of_an_accepted_connection_succeeds() {
+        let (server_config, roots) = self_signed();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        aerospike_rt::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            // The request: an info header and the name `node`.
+            let mut request = [0_u8; 13];
+            tls.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[8..], b"node\n");
+            let answer = b"node\tA1\n";
+            let mut reply = vec![2, 1, 0, 0, 0, 0, 0, answer.len() as u8];
+            reply.extend_from_slice(answer);
+            tls.write_all(&reply).await.unwrap();
+            tls.flush().await.unwrap();
+            aerospike_rt::sleep(READ_STALL).await;
+        });
+
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap();
+        let mut conn = over_tls(addr, tls);
+        assert!(conn.needs_confirmation(true), "TLS 1.3 is what the two ends pick");
+
+        conn.set_socket_timeout(None, 2_000);
+        conn.confirm_accepted().await.expect("the server answered");
+        assert!(!conn.needs_confirmation(true));
+        assert!(!conn.refused_unread());
+    }
+
+    /// Under TLS 1.2 the server refuses the certificate inside the
+    /// handshake, so the connection never opens and no request is written
+    /// to it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tls12_peer_refuses_the_client_inside_the_handshake() {
+        let refused = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS12).await;
+        assert!(refused.is_err(), "the TLS 1.2 handshake did not fail");
     }
 }
 

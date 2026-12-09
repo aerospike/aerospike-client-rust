@@ -469,6 +469,30 @@ impl<'a> SingleCommand<'a> {
                 }
             }
             if let Err(err) = parse_result {
+                if conn.refused_unread() {
+                    // The server refused the connection in place of reading
+                    // from it: the request was not applied, and the try
+                    // ends as one whose request did not leave.
+                    commands_sent -= 1;
+                    *doubt = before;
+                    conn.invalidate();
+                    debug!("Node {node}: {err}");
+                    last_err = Some(err);
+                    // Under TLS 1.2 the same refusal ends the handshake, and
+                    // the command waits for a connection that opens. It
+                    // does the same here: the try is given back, so a write
+                    // with `max_retries == 0` can still go out on a
+                    // connection the server accepts.
+                    if budget.wait_for_connection() {
+                        sleep(commands::POOL_EMPTY_WAIT).await;
+                        continue;
+                    }
+                    node.incr_error_rate();
+                    if metrics_on {
+                        node.metrics().incr_transaction_retry();
+                    }
+                    continue;
+                }
                 *doubt =
                     error_rules::dropped_in_doubt(is_write, commands_sent, false, err.answer());
                 // close the connection if the error is not safe to pool
@@ -617,6 +641,9 @@ mod give_up_tests {
         cluster: Arc<Cluster>,
         fails: Fails,
         after: u32,
+        /// The requests the server refuses to read: the connections of the
+        /// first so many are refused before anything is read from them.
+        refused: u32,
         sent: u32,
         doubts: AtomicU32,
     }
@@ -667,7 +694,11 @@ mod give_up_tests {
             Ok(self.node.clone())
         }
 
-        async fn parse_result(&mut self, _conn: &mut Connection) -> Result<()> {
+        async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
+            if self.sent <= self.refused {
+                conn.test_refuse_unread();
+                return Err(Error::connection("refused"));
+            }
             Err(Error::timeout("no answer"))
         }
 
@@ -703,7 +734,7 @@ mod give_up_tests {
     async fn call(fails: Fails, after: u32) -> (Error, u32, u32, (u64, u64)) {
         let node = Arc::new(Node::test_node("A"));
         let cluster = Cluster::new_unconnected_of(&[node.clone()]);
-        let mut cmd = Scripted { node: node.clone(), cluster, fails, after, sent: 0, doubts: AtomicU32::new(0) };
+        let mut cmd = Scripted { node: node.clone(), cluster, fails, after, refused: 0, sent: 0, doubts: AtomicU32::new(0) };
         let mut policy = WritePolicy::default();
         policy.base_policy.max_retries = 5;
         policy.base_policy.sleep_between_retries = 0;
@@ -765,5 +796,60 @@ mod give_up_tests {
             assert_eq!(doubts, 0, "{fails:?}: the times the command was told");
             idle(fails, conns);
         }
+    }
+
+    /// The call of a write that is not retried, whose first `refused`
+    /// requests go out on connections the server refuses before it reads
+    /// from them, and whose later requests are never answered. Gives the
+    /// error, the requests written, and the times the command was told of a
+    /// doubt.
+    async fn call_refused(refused: u32, total_timeout: u32) -> (Error, u32, u32) {
+        let node = Arc::new(Node::test_node("A"));
+        let cluster = Cluster::new_unconnected_of(&[node.clone()]);
+        let mut cmd = Scripted {
+            node,
+            cluster,
+            fails: Fails::Node,
+            after: u32::MAX,
+            refused,
+            sent: 0,
+            doubts: AtomicU32::new(0),
+        };
+        let mut policy = WritePolicy::default();
+        policy.base_policy.max_retries = 0;
+        policy.base_policy.total_timeout = total_timeout;
+        let err = SingleCommand::execute(&policy, &mut cmd).await.expect_err("the call fails");
+        (err, cmd.sent, cmd.doubts.load(Ordering::Relaxed))
+    }
+
+    /// A server that refuses a TLS 1.3 connection reads nothing from it,
+    /// and the client learns of it when it reads the answer. A write whose
+    /// every request went out on such a connection reached no server: it is
+    /// not in doubt, and the error names the refusal.
+    #[aerospike_macro::test]
+    async fn a_write_on_connections_the_server_refused_is_not_in_doubt() {
+        let (err, sent, doubts) = call_refused(u32::MAX, 200).await;
+        assert!(sent > 1, "the try was not given back: {sent} requests written: {err}");
+        assert!(!err.in_doubt(), "a write no server read is in doubt: {err}");
+        assert_eq!(doubts, 0, "the times the command was told");
+        assert!(matches!(err.kind(), ErrorKind::Timeout), "{err}");
+        let mut chain = err.to_string();
+        let mut cause = err.cause();
+        while let Some(e) = cause {
+            chain.push_str(&e.to_string());
+            cause = e.cause();
+        }
+        assert!(chain.contains("refused"), "the error does not name the refusal: {chain}");
+    }
+
+    /// A refused connection spends no try: a write that is not retried
+    /// still goes out on the next connection. That request is one the
+    /// server may have read, and with no answer the write is in doubt.
+    #[aerospike_macro::test]
+    async fn a_refused_connection_spends_no_try_and_the_next_request_counts() {
+        let (err, sent, doubts) = call_refused(3, 10_000).await;
+        assert_eq!(sent, 4, "{err}");
+        assert!(err.in_doubt(), "a write that was sent and not answered is not in doubt: {err}");
+        assert_eq!(doubts, 1, "the times the command was told");
     }
 }

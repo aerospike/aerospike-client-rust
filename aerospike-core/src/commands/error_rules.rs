@@ -67,6 +67,46 @@ pub const fn dropped_in_doubt(is_write: bool, sent: u32, on_the_wire: bool, last
     }
 }
 
+/// Whether a failed read shows that the server refused the connection
+/// before it read anything from it. `tls13`: the connection negotiated TLS
+/// 1.3. `answered`: the server sent application data on the connection
+/// before, the answer to a login included. `alert`: the read ended in a
+/// fatal TLS alert from the server.
+///
+/// Under TLS 1.3 the client has finished its handshake, and may have written
+/// a request, before the server has checked the client's certificate. A
+/// server that rejects it answers the first read with an alert and has read
+/// no request. That holds for the first read only: once the server has
+/// answered, it has accepted the client, and an alert after that says
+/// nothing about the request before it. Under TLS 1.2 the handshake itself
+/// fails, so an alert on a connection that is open is not this refusal.
+///
+/// A try that ends this way is counted as one whose request was never
+/// written: it adds no doubt to the call.
+// Only TLS connections ask; the proofs build without the feature.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+#[must_use]
+pub const fn refused_unread(tls13: bool, answered: bool, alert: bool) -> bool {
+    tls13 && alert && !answered
+}
+
+/// Whether a connection that has just been opened is confirmed with one
+/// exchange before a command may use it. `tls13`: it negotiated TLS 1.3.
+/// `presents`: the client presented a certificate. `answered`: the server
+/// has sent application data on it, as it does to a login.
+///
+/// These are the connections a server may still refuse after the client's
+/// handshake is over. Once one is confirmed, [`refused_unread`] can no
+/// longer hold for it, so no command meets the refusal: not as an alert,
+/// and not as a reset or a timeout, which say nothing of what the server
+/// read and would leave a write in doubt.
+// Only TLS connections ask; the proofs build without the feature.
+#[cfg_attr(not(feature = "tls"), allow(dead_code))]
+#[must_use]
+pub const fn needs_confirmation(tls13: bool, presents: bool, answered: bool) -> bool {
+    tls13 && presents && !answered
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -76,6 +116,42 @@ mod proofs {
             Answer::Code
         } else {
             Answer::Nothing
+        }
+    }
+
+    /// Only the first read of a TLS 1.3 connection can show a refusal, and
+    /// only by an alert. A call whose only try was refused is not in doubt,
+    /// and a refused try leaves a call as much in doubt as it was.
+    #[kani::proof]
+    fn a_refused_connection_adds_no_doubt() {
+        let (tls13, answered, alert): (bool, bool, bool) = (kani::any(), kani::any(), kani::any());
+        let refused = refused_unread(tls13, answered, alert);
+        assert_eq!(refused, tls13 && alert && !answered);
+
+        // A connection that needed no confirmation, or was confirmed (the
+        // server answered), is never one a command finds refused when the
+        // client presents a certificate.
+        let presents: bool = kani::any();
+        if presents && !needs_confirmation(tls13, presents, answered) {
+            assert!(!refused);
+        }
+        assert!(!refused_unread(tls13, true, alert));
+        assert!(!needs_confirmation(tls13, presents, true));
+
+        // What the retry loop does: the try is counted when its request is
+        // written, and taken back when the connection turns out refused.
+        let (is_write, sent): (bool, u32) = (kani::any(), kani::any());
+        kani::assume(sent < u32::MAX);
+        let last = any_answer();
+        let counted = sent + 1;
+        let after = if refused { counted - 1 } else { counted };
+        if refused {
+            assert_eq!(in_doubt(is_write, after, last), in_doubt(is_write, sent, last));
+            if sent == 0 {
+                assert!(!in_doubt(is_write, after, Answer::Nothing));
+            }
+        } else {
+            assert_eq!(after, counted);
         }
     }
 

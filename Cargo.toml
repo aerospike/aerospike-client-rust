@@ -112,6 +112,12 @@ required-features = ["async", "rt-tokio"]
 name = "tls_matching"
 required-features = ["async", "rt-tokio", "tls"]
 
+# TLS 1.3 beside TLS 1.2, one server setting per run of
+# tests/tls/run_tls13.sh.
+[[test]]
+name = "tls13"
+required-features = ["async", "rt-tokio", "tls"]
+
 [workspace]
 resolver = "3"
 members = ["tools/benchmark", "tools/l5-driver", "aerospike-core", "aerospike-rt", "aerospike-sync", "aerospike-macro"]

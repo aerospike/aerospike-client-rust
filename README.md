@@ -272,6 +272,20 @@ policy.tls_policy =
 
 The login rides TLS; the client then reads the node's non-TLS address, closes the TLS connection and reconnects there, authenticating every later connection with the session token. Credentials never cross a cleartext socket. **This trades away data-plane encryption**: records, bin values and query results travel unencrypted. It requires an `auth_mode` other than `AuthMode::None`.
 
+#### TLS protocol versions
+
+The client offers TLS 1.3 and TLS 1.2, and the server picks the newest version it allows: a configuration that sets only the CA and the client certificate, like the ones above, uses TLS 1.3 against a server that allows it (`protocols TLSv1.3` in the server's `tls` block; server 8.2.1 or later) and TLS 1.2 against a server that does not. To limit the client to one version, name it when building the `rustls` configuration:
+
+```rust
+let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+```
+
+A client limited to a version the server does not allow fails to connect with a TLS protocol error (`received fatal alert: ProtocolVersion`). The client never offers TLS 1.0 or 1.1, which are deprecated on the server and removed in Database 9.0.0.
+
+Under TLS 1.3 a server checks the client's certificate after the client's handshake is over, so a certificate the server refuses (one on its `cert-blacklist`, say) is reported only on the first read of the connection. The client makes that first read itself: when it presents a certificate over TLS 1.3 and no login follows, it confirms each new connection with one small info request before any command uses it. A refused certificate therefore fails the connection, as it does under TLS 1.2, and never a command: no write is reported in doubt for it.
+
 **Note**: To use TLS features, enable the `tls` feature in your `Cargo.toml`:
 
 ```toml

@@ -799,6 +799,16 @@ impl BatchOperateCommand {
             }
         }
         if let Err(err) = parse_outcome {
+            if conn.refused_unread() {
+                // The server refused the connection in place of reading
+                // from it: no row was applied. The try ends as one whose
+                // request did not leave.
+                *commands_sent -= 1;
+                conn.invalidate();
+                debug!("Node {node}: {err}");
+                node.incr_error_rate();
+                return Ok(Some(err));
+            }
             // close the connection
             // cancelling/closing the batch/multi commands will return an error, which will
             // close the connection to throw away its data and signal the server about the

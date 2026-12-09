@@ -97,6 +97,21 @@ impl std::fmt::Debug for AuthMode {
 /// CN is not an identifier, and there is no legacy fallback to it: a CN-only
 /// certificate, or an IP address present only as a `dNSName`, is rejected.
 ///
+/// # Protocol versions
+///
+/// `rustls` offers TLS 1.3 and TLS 1.2 unless the [`ClientConfig`] is built
+/// with `ClientConfig::builder_with_protocol_versions`, and the server
+/// picks the newest version it allows. A client limited to a version the
+/// server does not allow fails to connect with a TLS protocol error.
+///
+/// Under TLS 1.3 a server checks the client's certificate after the
+/// client's handshake is over, and reports a certificate it refuses on the
+/// first read of the connection. When the client presents a certificate
+/// over TLS 1.3 and no login follows, it confirms each new connection with
+/// one info request before a command uses it, so that a refused
+/// certificate fails the connection, as under TLS 1.2, and leaves no write
+/// in doubt.
+///
 /// # Examples
 ///
 /// Using cert files to allow for client authentication.

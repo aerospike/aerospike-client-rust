@@ -217,6 +217,16 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-6096] Over TLS 1.3, a write on a connection whose client certificate the server refused
+    (one on its `cert-blacklist`, say) was reported in doubt though the server never read it. A TLS
+    1.3 server checks the certificate after the client's handshake is over, so the client took the
+    connection for open, wrote the request, and met the refusal as a failed read. When the client
+    presents a certificate over TLS 1.3 and no login follows, it now confirms each new connection
+    with one info request before a command uses it: the refusal fails the open, as under TLS 1.2.
+    A command that still reads a fatal TLS alert as the first thing on a TLS 1.3 connection counts
+    its request as never sent, waits for another connection without spending a retry, and is not
+    in doubt. `tests/tls/run_tls13.sh` runs the TLS 1.3 checks against an Enterprise server whose
+    `protocols` is `TLSv1.3`, `TLSv1.2` and both.
   * [CLIENT-6075] `Client::new` panicked with a division by zero when
     `ClientPolicy::buffer_pool_max_size` was above `1 << 62`: the size classes were counted by
     doubling past the top of `usize`. The largest class is now built without the overflow.
