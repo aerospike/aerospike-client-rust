@@ -31,6 +31,9 @@ pub struct Peer {
     /// The hosts as the server advertised them, before translation. Compared
     /// across tends to tell the address translator the view changed.
     pub advertised: Vec<Host>,
+    /// The entries of `hosts` that the address translator changed: the
+    /// others are the server's own advertised addresses.
+    pub translated: Vec<Host>,
     /// The peer is listed in the standard peers list but not in the alternate
     /// one, or with no hosts there: it has no alternate access address while
     /// `use_services_alternate` is set. Logged, never connected.
@@ -52,6 +55,7 @@ impl Peer {
             node_name: node_name.into(),
             advertised: hosts.clone(),
             hosts,
+            translated: Vec::new(),
             alternate_missing: false,
             replace_node: None,
             from_node_name: None,
@@ -96,7 +100,12 @@ pub struct Peers {
 
 impl Peers {
     /// Creates a new Peers instance for a tend cycle.
-    /// `gen_changed` starts as `true` to force initial peer discovery.
+    ///
+    /// `gen_changed` starts as `false` and is only ever raised: by a node
+    /// whose peers generation differs from the one stored, or whose refresh
+    /// failed. A tend in which no node raises it reads no peers list. A new
+    /// node needs no forcing: its stored generation is -1, which differs
+    /// from whatever it reports.
     pub fn new(peer_capacity: usize, add_capacity: usize) -> Self {
         Peers {
             peers: Mutex::new(Vec::with_capacity(peer_capacity)),
@@ -105,7 +114,7 @@ impl Peers {
             invalid_hosts: Mutex::new(HashSet::with_capacity(8)),
             pending_generations: Mutex::new(HashMap::with_capacity(add_capacity)),
             refresh_count: AtomicUsize::new(0),
-            gen_changed: AtomicBool::new(true),
+            gen_changed: AtomicBool::new(false),
             address_changed: AtomicBool::new(false),
         }
     }
@@ -242,10 +251,10 @@ impl Peers {
         self.gen_changed.load(Ordering::Relaxed)
     }
 
-    /// Sets `gen_changed` to true if `changed` is true (OR semantics).
-    pub fn set_gen_changed(&self, changed: bool) {
-        if changed {
-            self.gen_changed.store(true, Ordering::Relaxed);
-        }
+    /// Records that the peers lists must be read in this tend. The nodes
+    /// are refreshed concurrently and any one of them may raise the flag;
+    /// nothing lowers it within a tend.
+    pub fn raise_gen_changed(&self) {
+        self.gen_changed.store(true, Ordering::Relaxed);
     }
 }

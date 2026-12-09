@@ -19,15 +19,17 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use aerospike_rt::time::Instant;
 use futures::channel::{mpsc, oneshot};
 use futures::future::{select, Either};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 
 use crate::discovery::{
-    DiscoveryExecutionMode, SeedCandidateContext, SeedCandidateProvider, SeedMergePolicy,
+    panic_text, DiscoveryExecutionMode, SeedCandidateContext, SeedCandidateProvider,
+    SeedMergePolicy,
 };
 use crate::errors::{Error, Result};
 use crate::locks::lock;
@@ -49,16 +51,15 @@ pub(crate) const MAX_OVERRUNS: u32 = 3;
 ///   published list up and never calls the provider. A refresh is measured
 ///   against the refresh timeout, not cut short by it.
 /// * tend: the first refresh runs in the constructor and later ones on the
-///   tend task, each cancelled at the tend refresh deadline; three
-///   consecutive overruns disable the provider.
+///   tend task, each measured against the tend refresh deadline and not cut
+///   short by it either; three consecutive overruns disable the provider.
 pub(crate) struct SeedRefresher {
     shared: Arc<Shared>,
     periodic: bool,
     threaded: bool,
+    /// The provider is the built-in static one.
+    is_static: bool,
     tend_refresh_deadline: u32,
-    /// The seed list established at construction, restored when the provider
-    /// is disabled.
-    init_seeds: Mutex<Vec<Host>>,
     tripped: AtomicBool,
     /// Wakes the discovery task: an urgent refresh, a stop, a cancel.
     /// Dropping it stops the task, so a refresher that is dropped without
@@ -146,6 +147,7 @@ impl SeedRefresher {
         static_seeds: Vec<Host>,
     ) -> Self {
         let periodic = provider.needs_periodic_refresh();
+        let is_static = provider.name() == crate::discovery::STATIC_PROVIDER;
         let threaded =
             periodic && policy.discovery_execution_mode == DiscoveryExecutionMode::Thread;
         // A built-in provider's default can depend on the mode.
@@ -171,8 +173,8 @@ impl SeedRefresher {
             }),
             periodic,
             threaded,
+            is_static,
             tend_refresh_deadline: policy.discovery_tend_refresh_deadline,
-            init_seeds: Mutex::new(Vec::new()),
             tripped: AtomicBool::new(false),
             wake,
             wake_rx: Mutex::new(Some(wake_rx)),
@@ -184,6 +186,12 @@ impl SeedRefresher {
         self.shared.provider.name()
     }
 
+    /// Whether the provider is the built-in one that answers with the
+    /// configured seeds.
+    pub(crate) const fn is_static(&self) -> bool {
+        self.is_static
+    }
+
     /// Whether a discovery task makes the refreshes.
     pub(crate) const fn is_threaded(&self) -> bool {
         self.threaded
@@ -192,11 +200,6 @@ impl SeedRefresher {
     /// Combines the static seeds with `discovered` per the merge policy.
     pub(crate) fn merge(&self, discovered: &[Host], init: bool) -> Vec<Host> {
         self.shared.merge(discovered, init)
-    }
-
-    /// Records the seed list established at construction.
-    pub(crate) fn start(&self, init_seeds: Vec<Host>) {
-        *lock(&self.init_seeds) = init_seeds;
     }
 
     /// The provider's answer at construction: its hosts, or an empty list
@@ -288,6 +291,12 @@ impl SeedRefresher {
     /// One tend iteration. In thread mode, takes the list the discovery
     /// task published since the last tend, if any. In tend mode, refreshes
     /// when due and merges the result.
+    ///
+    /// The tend refresh deadline is measured, not enforced: a refresh that
+    /// runs past it holds the tend until it returns, and its answer is
+    /// published like one in time. Only a provider that promised to honour
+    /// a deadline is refreshed here, and the third overrun running is the
+    /// last call it gets.
     pub(crate) async fn tend(&self, tend_count: u64, tend_interval: u32) -> Refresh {
         if self.threaded {
             self.shared
@@ -306,29 +315,10 @@ impl SeedRefresher {
 
         let deadline = Duration::from_millis(u64::from(self.tend_refresh_deadline));
         let begin = Instant::now();
-        let result = aerospike_rt::timeout(deadline, self.shared.candidates(tend_count)).await;
+        let result = self.shared.candidates(tend_count).await;
         let elapsed = begin.elapsed();
 
-        if result.is_err() || elapsed > deadline {
-            let count = self.shared.overrun_count.fetch_add(1, Ordering::Relaxed) + 1;
-            warn!(
-                "Seed candidate refresh took {}ms, exceeding tend deadline {}ms. Consecutive overruns: {count}",
-                elapsed.as_millis(),
-                self.tend_refresh_deadline
-            );
-            if count >= MAX_OVERRUNS {
-                self.tripped.store(true, Ordering::Relaxed);
-                error!(
-                    "Seed candidate provider exceeded tend deadline {count} consecutive times. \
-                     Provider disabled for this client and initial seeds restored"
-                );
-                return Refresh::Publish(lock(&self.init_seeds).clone());
-            }
-            return Refresh::Keep;
-        }
-        self.shared.overrun_count.store(0, Ordering::Relaxed);
-
-        match result.expect("checked above") {
+        let refresh = match result {
             // Whatever the merge leaves is published, an empty list too. An
             // empty answer says there is no candidate now, which is not the
             // same as no answer; keeping the previous list in its place
@@ -339,7 +329,26 @@ impl SeedRefresher {
                 warn!("Seed candidate refresh failed: {e}");
                 Refresh::Keep
             }
+        };
+
+        if elapsed <= deadline {
+            self.shared.overrun_count.store(0, Ordering::Relaxed);
+            return refresh;
         }
+        let count = self.shared.overrun_count.fetch_add(1, Ordering::Relaxed) + 1;
+        warn!(
+            "Seed candidate refresh took {}ms, exceeding tend deadline {}ms. Consecutive overruns: {count}",
+            elapsed.as_millis(),
+            self.tend_refresh_deadline
+        );
+        if count >= MAX_OVERRUNS {
+            self.tripped.store(true, Ordering::Relaxed);
+            error!(
+                "Seed candidate provider exceeded tend deadline {count} consecutive times. \
+                 Provider disabled for this client and the last published seeds kept"
+            );
+        }
+        refresh
     }
 
     /// Closes the provider, once. Call after the last `tend` has returned.
@@ -396,28 +405,51 @@ impl Shared {
             self.static_seeds.clone(),
             tend_count,
         );
-        let hosts = self.provider.refresh_seed_candidates(&ctx).await?;
-        Ok(self.usable(hosts))
+        // A provider is the application's code. One that panics has failed
+        // this refresh, as one that returned an error has: the task or the
+        // tend that called it goes on to the next.
+        let answer = AssertUnwindSafe(self.provider.refresh_seed_candidates(&ctx))
+            .catch_unwind()
+            .await
+            .map_err(|panic| {
+                Error::client_error(format!(
+                    "Seed candidate provider {} panicked: {}",
+                    self.provider.name(),
+                    panic_text(&*panic)
+                ))
+            })?;
+        self.checked(answer?)
     }
 
-    /// The hosts of a provider's answer that can be connected to. A port is
-    /// 1 to 65535, and a `Host` holds any `u16`, so 0 is the one value to
-    /// refuse: the host is dropped with a warning, and the rest are used.
-    fn usable(&self, hosts: Vec<Host>) -> Vec<Host> {
-        hosts
-            .into_iter()
-            .filter(|host| {
-                if host.port == 0 {
-                    warn!(
-                        "Seed candidate provider {} returned host {} with port 0, outside \
-                         1-65535. Host dropped",
-                        self.provider.name(),
-                        host.name
-                    );
-                }
-                host.port != 0
-            })
-            .collect()
+    /// A provider's answer, refused whole when one of its hosts cannot be
+    /// connected to: an empty name, or port 0 (a port is 1 to 65535, and a
+    /// `Host` holds any `u16`). The error names the host by its place in
+    /// the answer. A host that is a configured seed is taken as it is.
+    fn checked(&self, hosts: Vec<Host>) -> Result<Vec<Host>> {
+        for (index, host) in hosts.iter().enumerate() {
+            let configured = self
+                .static_seeds
+                .iter()
+                .any(|seed| seed.name == host.name && seed.port == host.port);
+            if configured {
+                continue;
+            }
+            let reason = if host.name.is_empty() {
+                "an empty name".to_string()
+            } else if host.port == 0 {
+                "port 0 outside 1-65535".to_string()
+            } else {
+                continue;
+            };
+            return Err(Error::client_error(format!(
+                "Seed candidate provider {} returned invalid host at index {index}: host {}:{} \
+                 has {reason}",
+                self.provider.name(),
+                host.name,
+                host.port
+            )));
+        }
+        Ok(hosts)
     }
 
     /// The discovery task: the first refresh, then one per refresh interval
@@ -538,12 +570,21 @@ impl Shared {
         if self.provider_closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Err(e) = self.provider.close().await {
-            warn!(
-                "Seed candidate provider {} close failed: {e}",
-                self.provider.name()
-            );
-        }
+        close_provider_guarded(&*self.provider).await;
+    }
+}
+
+/// A provider's `close`. Its error and its panic are warnings: the client
+/// closes, or fails its construction, all the same.
+pub(crate) async fn close_provider_guarded(provider: &dyn SeedCandidateProvider) {
+    match AssertUnwindSafe(provider.close()).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!("Seed candidate provider {} close failed: {e}", provider.name()),
+        Err(panic) => warn!(
+            "Seed candidate provider {} close panicked: {}",
+            provider.name(),
+            panic_text(&*panic)
+        ),
     }
 }
 
@@ -575,7 +616,6 @@ mod tests {
     enum Step {
         Hosts(Vec<Host>),
         Fail,
-        Slow(u64),
         /// These hosts, after so many milliseconds.
         SlowHosts(u64, Vec<Host>),
         /// A failure, after so many milliseconds.
@@ -592,10 +632,6 @@ mod tests {
             let result = match self.script.get(n).cloned().unwrap_or(Step::Hosts(vec![])) {
                 Step::Hosts(hosts) => Ok(hosts),
                 Step::Fail => Err(Error::client_error("scripted failure")),
-                Step::Slow(ms) => {
-                    aerospike_rt::sleep(Duration::from_millis(ms)).await;
-                    Ok(vec![h("late")])
-                }
                 Step::SlowHosts(ms, hosts) => {
                     aerospike_rt::sleep(Duration::from_millis(ms)).await;
                     Ok(hosts)
@@ -652,7 +688,6 @@ mod tests {
     async fn calls_provider_once_per_refresh_interval_in_tends() {
         let provider = scripted(vec![Step::Hosts(vec![h("d1")]), Step::Hosts(vec![h("d2")]), Step::Hosts(vec![h("d3")])]);
         let r = SeedRefresher::new(provider.clone(), &policy(30_000, 100), vec![h("s1")]);
-        r.start(vec![h("s1")]);
         for tend in 1..30 {
             assert_eq!(r.tend(tend, 1000).await, Refresh::Keep, "tend {tend}");
         }
@@ -674,7 +709,6 @@ mod tests {
             ..policy(1000, 100)
         };
         let r = SeedRefresher::new(provider.clone(), &p, vec![h("s1")]);
-        r.start(vec![h("s1")]);
         assert_eq!(r.tend(1, 1000).await, Refresh::Keep);
         assert_eq!(r.overrun_count(), 0);
         // REPLACE after init with an empty result: an empty list is a valid
@@ -697,57 +731,74 @@ mod tests {
                 ..policy(1000, 100)
             };
             let r = SeedRefresher::new(provider, &p, vec![h("s1")]);
-            r.start(vec![h("s1")]);
             assert_eq!(r.tend(1, 1000).await, Refresh::Publish(left), "{merge:?}");
         }
     }
 
-    /// A host with port 0 cannot be connected to: it is dropped, at
-    /// construction and on a refresh, and the other hosts are used.
+    /// A host that cannot be connected to, with an empty name or port 0,
+    /// fails the whole answer and is named by its place in it, at
+    /// construction and on a refresh. A host that is a configured seed is
+    /// taken as it is.
     #[aerospike_macro::test]
-    async fn a_host_with_port_zero_is_dropped() {
-        let zero = Host::new("d0", 0);
+    async fn an_invalid_host_fails_the_refresh() {
+        let seed = Host::new("s0", 0);
         let provider = scripted(vec![
-            Step::Hosts(vec![zero.clone(), h("d1")]),
-            Step::Hosts(vec![h("d2"), zero]),
+            Step::Hosts(vec![h("d1"), Host::new("d0", 0)]),
+            Step::Hosts(vec![Host::new("", 3000), h("d2")]),
+            Step::Hosts(vec![seed.clone(), h("d3")]),
         ]);
-        let r = SeedRefresher::new(provider, &policy(1000, 100), vec![h("s1")]);
+        let r = SeedRefresher::new(provider, &policy(1000, 100), vec![h("s1"), seed.clone()]);
 
         let (hosts, error) = r.initial().await;
-        assert!(error.is_none());
-        assert_eq!(hosts, vec![h("d1")]);
-        r.start(vec![h("s1"), h("d1")]);
-        assert_eq!(r.tend(1, 1000).await, Refresh::Publish(vec![h("s1"), h("d2")]));
+        assert!(hosts.is_empty(), "{hosts:?}");
+        let message = error.expect("the first answer is refused").to_string();
+        for part in ["returned invalid host at index 1", "d0", "port 0 outside 1-65535"] {
+            assert!(message.contains(part), "{part} not in: {message}");
+        }
+        // A refused refresh publishes nothing: the list before it is kept.
+        assert_eq!(r.tend(1, 1000).await, Refresh::Keep);
+        assert_eq!(r.tend(2, 1000).await, Refresh::Publish(vec![h("s1"), seed, h("d3")]));
+        r.close().await;
     }
 
+    /// The tend deadline is measured, not enforced: the tend waits for a
+    /// late answer and publishes it, a late failure keeps the list, and the
+    /// third overrun running disables the provider on the list it published
+    /// last.
     #[aerospike_macro::test]
-    async fn an_overrun_discards_the_result_and_three_trip_the_provider() {
+    async fn a_late_refresh_is_published_and_three_overruns_keep_the_last_list() {
         let provider = scripted(vec![
-            Step::Slow(300),
-            Step::Hosts(vec![h("d1")]),
-            Step::Slow(300),
-            Step::Slow(300),
-            Step::Slow(300),
+            Step::SlowHosts(150, vec![h("d1")]),
+            Step::Hosts(vec![h("d2")]),
+            Step::SlowFail(150),
+            Step::SlowHosts(150, vec![h("d3")]),
+            Step::SlowHosts(150, vec![h("d4")]),
             Step::Hosts(vec![h("never")]),
         ]);
         let r = SeedRefresher::new(provider.clone(), &policy(1000, 100), vec![h("s1")]);
-        r.start(vec![h("s1"), h("init")]);
         let started = Instant::now();
-        assert_eq!(r.tend(1, 1000).await, Refresh::Keep);
-        // The refresh is cancelled at the deadline, not waited out.
-        assert!(started.elapsed() < Duration::from_millis(250), "{:?}", started.elapsed());
+        assert_eq!(r.tend(1, 1000).await, Refresh::Publish(vec![h("s1"), h("d1")]));
+        // The refresh is waited out, not cancelled at the deadline.
+        assert!(started.elapsed() >= Duration::from_millis(150), "{:?}", started.elapsed());
+        assert_eq!(returned(&provider), 1);
         assert_eq!(r.overrun_count(), 1);
-        // A good refresh resets the count.
-        assert_eq!(r.tend(2, 1000).await, Refresh::Publish(vec![h("s1"), h("d1")]));
+        // A refresh in time resets the count.
+        assert_eq!(r.tend(2, 1000).await, Refresh::Publish(vec![h("s1"), h("d2")]));
         assert_eq!(r.overrun_count(), 0);
+        // A late failure is an overrun that publishes nothing.
         assert_eq!(r.tend(3, 1000).await, Refresh::Keep);
-        assert_eq!(r.tend(4, 1000).await, Refresh::Keep);
+        assert_eq!(r.overrun_count(), 1);
+        assert_eq!(r.tend(4, 1000).await, Refresh::Publish(vec![h("s1"), h("d3")]));
         assert!(!r.is_tripped());
-        // The third consecutive overrun trips: the init list comes back.
-        assert_eq!(r.tend(5, 1000).await, Refresh::Publish(vec![h("s1"), h("init")]));
+        // The third consecutive overrun trips, and its answer is published
+        // like the others: the list is the last one the provider gave.
+        assert_eq!(r.tend(5, 1000).await, Refresh::Publish(vec![h("s1"), h("d4")]));
+        assert_eq!(r.overrun_count(), 3);
         assert!(r.is_tripped());
         // Disabled for good: the provider is not called again.
-        assert_eq!(r.tend(6, 1000).await, Refresh::Keep);
+        for tend_count in 6..20 {
+            assert_eq!(r.tend(tend_count, 1000).await, Refresh::Keep);
+        }
         assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
         r.close().await;
         assert_eq!(provider.closed.load(Ordering::SeqCst), 1);
@@ -766,7 +817,6 @@ mod tests {
                 ..policy(1000, 100)
             };
             let r = SeedRefresher::new(provider, &p, vec![h("s1")]);
-            r.start(vec![h("s1")]);
             assert_eq!(r.tend(1, 1000).await, Refresh::Publish(expected), "{policy_kind:?}");
         }
     }
@@ -814,9 +864,7 @@ mod tests {
     /// The constructor's part: the first refresh and the list it leaves.
     async fn start(r: &SeedRefresher) -> Vec<Host> {
         let (hosts, _) = r.initial().await;
-        let seeds = r.merge(&hosts, true);
-        r.start(seeds.clone());
-        seeds
+        r.merge(&hosts, true)
     }
 
     async fn until(what: &str, condition: impl Fn() -> bool) {
@@ -916,7 +964,6 @@ mod tests {
         );
         let seeds = r.merge(&hosts, true);
         assert_eq!(seeds, vec![h("s1")]);
-        r.start(seeds);
 
         assert_eq!(next_published(&r).await, vec![h("s1"), h("d1")]);
         assert_eq!(r.overrun_count(), 1);
@@ -1095,6 +1142,15 @@ mod tests {
     }
 
     /// A refresher that was never started closes the provider itself.
+    #[aerospike_macro::test]
+    async fn a_refresher_closed_twice_closes_the_provider_once() {
+        let provider = scripted(vec![]);
+        let r = SeedRefresher::new(provider.clone(), &policy(1000, 100), vec![]);
+        r.close().await;
+        r.close().await;
+        assert_eq!(closed(&provider), 1);
+    }
+
     #[aerospike_macro::test]
     async fn close_without_a_first_refresh_closes_the_provider() {
         let provider = scripted(vec![]);

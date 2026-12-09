@@ -615,7 +615,8 @@ impl Filter {
         }
         // bin name size(1) + particle type size(1)
         //     + begin particle size(4) + end particle size(4) = 10
-        Ok(self.bin_name.len() + self.begin.estimate_size()? + self.end.estimate_size()? + 10)
+        let name = usize::from(Buffer::bin_name_len(&self.bin_name)?);
+        Ok(name + self.begin.estimate_size()? + self.end.estimate_size()? + 10)
     }
 
     pub(crate) fn index_range_field_body_size(&self) -> Result<usize> {

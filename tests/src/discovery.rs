@@ -48,6 +48,8 @@ struct FakeNode {
     requests: Arc<Mutex<Vec<Vec<String>>>>,
     /// Data (non-info) messages received; never answered.
     data_messages: Arc<AtomicUsize>,
+    /// How long each info reply is held back.
+    reply_delay: Arc<Mutex<Duration>>,
     /// One accept task per listening address, with the tasks of the
     /// connections it accepted, so an address can be cut on its own.
     listeners: Mutex<Vec<Listener>>,
@@ -102,6 +104,7 @@ impl FakeNode {
             accepted,
             requests,
             data_messages: Arc::new(AtomicUsize::new(0)),
+            reply_delay: Arc::new(Mutex::new(Duration::ZERO)),
             listeners: Mutex::new(Vec::new()),
         };
         node.serve(listener);
@@ -143,13 +146,15 @@ impl FakeNode {
             connections.clone(),
         );
         let data = self.data_messages.clone();
+        let delay = self.reply_delay.clone();
         let accept = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 acc.fetch_add(1, Ordering::SeqCst);
-                let (resp, reqs, data) = (resp.clone(), reqs.clone(), data.clone());
+                let (resp, reqs, data, delay) =
+                    (resp.clone(), reqs.clone(), data.clone(), delay.clone());
                 let connection = tokio::spawn(async move {
                     loop {
                         let mut header = [0u8; 8];
@@ -187,6 +192,10 @@ impl FakeNode {
                         out.push(1);
                         out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
                         out.extend_from_slice(body.as_bytes());
+                        let wait = *delay.lock().unwrap();
+                        if !wait.is_zero() {
+                            tokio::time::sleep(wait).await;
+                        }
                         if sock.write_all(&out).await.is_err() {
                             return;
                         }
@@ -232,6 +241,12 @@ impl FakeNode {
     /// `use_services_alternate`.
     fn with_alternate(&self) -> &Self {
         self.set("service-clear-alt", &format!("127.0.0.1:{}", self.port()))
+    }
+
+    /// Hold back every info reply by `delay`.
+    fn answers_after(&self, delay: Duration) -> &Self {
+        *self.reply_delay.lock().unwrap() = delay;
+        self
     }
 
     /// Claim no partition, so the seed keeps every master.
@@ -433,10 +448,12 @@ impl SeedCandidateProvider for Scripted {
     }
 }
 
-/// A translator that records the view changes it is told about.
+/// A translator that records the view changes it is told about, and how
+/// often it was closed.
 struct Recording {
     inner: PassThroughAddressTranslator,
     changes: Mutex<Vec<u32>>,
+    closed: AtomicUsize,
 }
 
 impl AddressTranslator for Recording {
@@ -445,6 +462,9 @@ impl AddressTranslator for Recording {
     }
     fn on_cluster_view_changed(&self, view_change: u32) {
         self.changes.lock().unwrap().push(view_change);
+    }
+    fn close(&self) {
+        self.closed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -510,13 +530,55 @@ async fn provider_failure_at_init_keeps_the_static_seeds_or_fails_without_them()
     assert_eq!(err.result_code(), -27);
     assert_eq!(err.client_result_code(), Some(ClientResultCode::SeedDiscoveryFailed));
     assert!(err.to_string().contains("registry down"), "{err}");
+    assert!(err.to_string().contains("Merge policy: merge, configured seeds: 0"), "{err}");
+}
 
-    // An empty result with no static seed is not a discovery failure.
+// A provider that answers with no host leaves the client nothing to connect
+// to when the merge leaves no seed either: construction fails as it does
+// for a provider that failed, and says what the merge had to work with.
+#[aerospike_macro::test]
+async fn a_first_refresh_with_no_hosts_and_no_seed_left_fails_construction() {
+    let a = FakeNode::start("BB9A").await;
+    let empty = || Scripted::new(vec![Ok(vec![])], false);
+
+    // No static seed.
+    let p = ClientPolicy { seed_candidate_provider: Some(empty()), ..policy() };
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{err}");
+    assert_eq!(err.result_code(), -27);
+    assert!(
+        err.to_string().contains(
+            "returned no hosts and no seed host is left. Merge policy: merge, configured seeds: 0"
+        ),
+        "{err}"
+    );
+
+    // The message names the policy that was set.
     let p = ClientPolicy {
-        seed_candidate_provider: Some(Scripted::new(vec![Ok(vec![])], false)),
+        seed_candidate_provider: Some(empty()),
+        discovery_merge_policy: SeedMergePolicy::Replace,
         ..policy()
     };
-    let client = Client::new(&p, &Vec::<Host>::new()).await.expect("no seeds is not a failure");
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    assert_eq!(err.result_code(), -27);
+    assert!(err.to_string().contains("Merge policy: replace, configured seeds: 0"), "{err}");
+
+    // Every merge policy keeps a static seed at initialization when the
+    // provider has none: the client connects to it.
+    for merge in [SeedMergePolicy::Merge, SeedMergePolicy::Replace, SeedMergePolicy::DiscoveryOnly] {
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(empty()),
+            discovery_merge_policy: merge,
+            ..policy()
+        };
+        let client = connect(&p, &[&a]).await;
+        assert_eq!(node_names(&client), vec!["BB9A"], "{merge:?}");
+        client.close().await.unwrap();
+    }
+
+    // The static provider is the seeds themselves: none is no discovery
+    // failure, as before.
+    let client = Client::new(&policy(), &Vec::<Host>::new()).await.expect("no seeds is not a failure");
     assert!(client.nodes().is_empty());
     client.close().await.unwrap();
 }
@@ -565,7 +627,7 @@ async fn periodic_refresh_applies_the_merge_policy_in_either_mode() {
 // An empty refresh is an answer. Under replace it leaves the client with no
 // seed, where it used to keep the list of the refresh before; the node the
 // client is on stays, since a seed list is only what a re-seed starts from.
-// A host with port 0 in an answer is dropped and the rest are used.
+// An answer with a host on port 0 is refused whole: the list before it stays.
 #[aerospike_macro::test]
 async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
     let a = FakeNode::start("BB9A").await;
@@ -573,8 +635,9 @@ async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
     for mode in MODES {
         let provider = Scripted::new(
             vec![
-                Ok(vec![Host::new("192.0.2.8", 0), a.host()]),
-                Ok(vec![c.clone(), Host::new("192.0.2.7", 0)]),
+                Ok(vec![a.host()]),
+                Ok(vec![Host::new("192.0.2.7", 3000), Host::new("192.0.2.8", 0)]),
+                Ok(vec![c.clone()]),
                 Ok(vec![]),
             ],
             true,
@@ -590,9 +653,15 @@ async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
             ..policy()
         };
         let client = connect(&p, &[&a]).await;
-        assert_eq!(client.seeds(), vec![a.host()], "the host with port 0 is not a seed");
-        wait_for("the second answer, less its port-0 host", || client.seeds() == vec![c.clone()])
-            .await;
+        assert_eq!(client.seeds(), vec![a.host()]);
+        // The second answer is refused for its port-0 host, so none of its
+        // hosts is ever a seed: the next list seen is the third answer.
+        wait_for("the third answer", || {
+            let seeds = client.seeds();
+            assert!(seeds == vec![a.host()] || seeds == vec![c.clone()], "{seeds:?}");
+            seeds == vec![c.clone()]
+        })
+        .await;
         wait_for("the empty answer", || client.seeds().is_empty()).await;
         assert_eq!(node_names(&client), vec!["BB9A"], "the cluster is still served");
         client.close().await.unwrap();
@@ -600,11 +669,13 @@ async fn an_empty_refresh_under_replace_publishes_an_empty_seed_list() {
 }
 
 #[aerospike_macro::test]
-async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds() {
+async fn three_consecutive_overruns_disable_the_provider_on_its_last_seeds() {
     let a = FakeNode::start("BB9A").await;
     let b = Host::new("192.0.2.2", 3000);
     let c = Host::new("192.0.2.3", 3000);
-    let mut scripted = Scripted::new(vec![Ok(vec![b.clone()]), Ok(vec![c.clone()])], true);
+    let d = Host::new("192.0.2.4", 3000);
+    let mut scripted =
+        Scripted::new(vec![Ok(vec![b.clone()]), Ok(vec![c.clone()]), Ok(vec![d.clone()])], true);
     Arc::get_mut(&mut scripted).unwrap().delay = Duration::from_millis(200);
     let provider = scripted;
     let p = ClientPolicy {
@@ -618,12 +689,15 @@ async fn three_consecutive_overruns_disable_the_provider_and_restore_init_seeds(
     let client = connect(&p, &[&a]).await;
     let init = client.seeds();
     assert_eq!(init, vec![a.host(), b.clone()]);
-    // Three tend refreshes overrun, each cancelled at the deadline, then the
-    // provider is disabled: no further call, and the init list is back.
+    // Three tend refreshes overrun. Each is waited for and its answer
+    // published; then the provider is disabled: no further call, and the
+    // seed list stays the last one it gave, not the one of initialization.
+    wait_for("the first late answer", || client.seeds() == vec![c.clone()]).await;
     wait_for("provider tripped", || provider.calls() == 4).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(provider.calls(), 4, "disabled after three overruns");
-    assert_eq!(client.seeds(), init);
+    assert_eq!(client.seeds(), vec![d]);
+    assert_eq!(node_names(&client), vec!["BB9A"], "the cluster is still served");
     client.close().await.unwrap();
 }
 
@@ -811,6 +885,85 @@ async fn a_slow_first_refresh_with_no_other_seed_fails_construction() {
     assert_eq!(provider.calls(), 1);
 }
 
+// A client that could not be constructed closes its provider once, as a
+// closed client does: the caller has no client to close it through. That
+// holds for a provider that left no seed and for one whose seeds could not
+// be connected to.
+#[aerospike_macro::test]
+async fn a_failed_construction_closes_the_provider_once() {
+    // A port nothing listens on.
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Host::new("127.0.0.1", listener.local_addr().unwrap().port())
+    };
+    for mode in MODES {
+        for periodic in [false, true] {
+            let provider = Scripted::new(vec![Ok(vec![])], periodic);
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(provider.clone()),
+                discovery_execution_mode: mode,
+                ..policy()
+            };
+            let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+            assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{mode} {err}");
+            wait_for("provider close", || provider.closed.load(Ordering::SeqCst) >= 1).await;
+
+            let unreachable = Scripted::new(vec![Ok(vec![dead.clone()])], periodic);
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(unreachable.clone()),
+                discovery_execution_mode: mode,
+                fail_if_not_connected: true,
+                ..policy()
+            };
+            let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+            assert!(!matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{mode} {err}");
+            wait_for("provider close", || unreachable.closed.load(Ordering::SeqCst) >= 1).await;
+
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(provider.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+            assert_eq!(unreachable.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+        }
+    }
+}
+
+// The same holds for a construction that fails before anything is
+// connected, on a policy that does not validate: the provider and the
+// translator are closed once, before the error is returned.
+#[aerospike_macro::test]
+async fn a_policy_that_does_not_validate_closes_the_provider_and_the_translator_once() {
+    for mode in MODES {
+        for periodic in [false, true] {
+            let provider = Scripted::new(vec![Ok(vec![])], periodic);
+            let translator = recording();
+            let p = ClientPolicy {
+                seed_candidate_provider: Some(provider.clone()),
+                address_translator: Some(translator.clone()),
+                discovery_execution_mode: mode,
+                max_conns_per_node: 0,
+                ..policy()
+            };
+            let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+            assert!(err.to_string().contains("max_conns_per_node"), "{mode} {err}");
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0, "{mode} periodic={periodic}");
+            assert_eq!(provider.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+            assert_eq!(translator.closed.load(Ordering::SeqCst), 1, "{mode} periodic={periodic}");
+        }
+    }
+
+    // Seed hosts that cannot be read are refused at the same point.
+    let provider = Scripted::new(vec![Ok(vec![])], false);
+    let translator = recording();
+    let p = ClientPolicy {
+        seed_candidate_provider: Some(provider.clone()),
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    expect_err(Client::new(&p, &"127.0.0.1:").await);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.closed.load(Ordering::SeqCst), 1);
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+}
+
 // A client with no active node asks for a refresh at once instead of
 // waiting out the refresh interval, and reaches the cluster through the
 // seed it brings. One such request is made per refresh interval. In tend
@@ -895,7 +1048,11 @@ async fn strict_miss_drops_the_missed_peer_and_pass_through_keeps_it() {
         (TranslationMissMode::PassThrough, vec!["BB9A", "BB9B", "BB9C"]),
     ] {
         let p = ClientPolicy {
-            ip_map: Some(HashMap::from([("10.0.0.2".to_string(), "127.0.0.1".to_string())])),
+            // The seed's own address is mapped too: a strict seed needs it.
+            ip_map: Some(HashMap::from([
+                ("10.0.0.2".to_string(), "127.0.0.1".to_string()),
+                ("127.0.0.1".to_string(), "127.0.0.1".to_string()),
+            ])),
             translation_on_miss: on_miss,
             ..policy()
         };
@@ -914,6 +1071,7 @@ async fn port_map_translates_by_endpoint_and_by_node_name() {
     c.claims_no_partitions();
     a.peers("[[BB9B,,[10.0.0.2:3000]],[BB9C,,[10.0.0.3:3000]]]");
     let translator = PortMapAddressTranslator::new([
+        ("BB9A".to_string(), format!("127.0.0.1:{}", a.port())),
         ("10.0.0.2:3000".to_string(), format!("127.0.0.1:{}", b.port())),
         ("BB9C".to_string(), format!("127.0.0.1:{}", c.port())),
     ])
@@ -925,6 +1083,84 @@ async fn port_map_translates_by_endpoint_and_by_node_name() {
     };
     let client = connect(&p, &[&a]).await;
     assert_eq!(node_names(&client), vec!["BB9A", "BB9B", "BB9C"]);
+    client.close().await.unwrap();
+}
+
+/// A strict policy whose port map knows the given nodes, each at its own
+/// address.
+fn strict_for(mapped: &[&FakeNode]) -> ClientPolicy {
+    let table = mapped.iter().map(|node| {
+        let address = format!("127.0.0.1:{}", node.port());
+        (address.clone(), address)
+    });
+    ClientPolicy {
+        address_translator: Some(Arc::new(PortMapAddressTranslator::new(table).unwrap())),
+        translation_on_miss: TranslationMissMode::Strict,
+        ..policy()
+    }
+}
+
+// Under a strict miss mode a seed is a node like any other: one whose own
+// advertised address has no mapping is not used, and the next seed is tried.
+// The seed used to be taken on the address it was configured with, so a
+// client that was told to refuse unmapped nodes was connected to one.
+#[aerospike_macro::test]
+async fn a_strict_seed_with_no_mapping_for_its_own_address_is_not_used() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+
+    let client = connect(&strict_for(&[&b]), &[&a, &b]).await;
+    assert_eq!(node_names(&client), vec!["BB9B"]);
+    assert!(a.received("service-clear-std"), "the seed is asked for its own address");
+    client.close().await.unwrap();
+
+    // Pass-through keeps the seed, and does not ask it.
+    let c = FakeNode::start("BB9C").await;
+    let p = ClientPolicy { translation_on_miss: TranslationMissMode::PassThrough, ..strict_for(&[&b]) };
+    let client = connect(&p, &[&c]).await;
+    assert_eq!(node_names(&client), vec!["BB9C"]);
+    assert!(!c.received("service-clear-std"));
+    client.close().await.unwrap();
+}
+
+// With no seed left the client is not made, and the error is the miss
+// itself: its code, the node, the address, the list and the translator.
+#[aerospike_macro::test]
+async fn a_strict_miss_on_every_seed_fails_construction_with_the_miss() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    let p = ClientPolicy { fail_if_not_connected: true, ..strict_for(&[&b]) };
+
+    let err = expect_err(Client::new(&p, &vec![a.host()]).await);
+    assert!(matches!(err.kind(), ErrorKind::TranslationMiss), "{err}");
+    assert_eq!(err.result_code(), -25);
+    let text = err.to_string();
+    assert!(
+        text.contains(&format!(
+            "Address translator port-map has no mapping for node BB9A advertised address \
+             127.0.0.1:{} in the standard list",
+            a.port()
+        )),
+        "{text}"
+    );
+
+    // The same for a seed that load-balancer detection looks at: the
+    // IPv4-mapped form reaches the listener and is not loopback to the check.
+    let lb = Host::new("::ffff:127.0.0.1", a.port());
+    let err = expect_err(Client::new(&p, &vec![lb]).await);
+    assert!(matches!(err.kind(), ErrorKind::TranslationMiss), "{err}");
+    assert_eq!(err.result_code(), -25);
+}
+
+// A seed that advertises several addresses is used when one of them has a
+// mapping: the others are left out, as a peer's are.
+#[aerospike_macro::test]
+async fn a_strict_seed_with_one_mapped_address_is_used() {
+    let a = FakeNode::start("BB9A").await;
+    a.set("service-clear-std", &format!("10.9.9.9:3000;127.0.0.1:{}", a.port()));
+    let p = ClientPolicy { fail_if_not_connected: true, ..strict_for(&[&a]) };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
     client.close().await.unwrap();
 }
 
@@ -973,22 +1209,112 @@ async fn distinct_ports_on_a_shared_host_create_every_peer() {
     client.close().await.unwrap();
 }
 
+/// The host each node of `client` is connected at, by node name.
+fn node_hosts(client: &Client) -> HashMap<String, Host> {
+    client.nodes().iter().map(|n| (n.name().to_string(), n.host())).collect()
+}
+
+fn pass_through() -> ClientPolicy {
+    ClientPolicy {
+        address_translator: Some(Arc::new(PassThroughAddressTranslator)),
+        ..policy()
+    }
+}
+
 #[aerospike_macro::test]
-async fn pass_through_peers_reaching_one_node_create_neither() {
+async fn an_address_answering_as_a_listed_peer_is_skipped_and_the_listed_peer_joins() {
     let a = FakeNode::start("BB9A").await;
     let b = FakeNode::start("BB9B").await;
     b.claims_no_partitions();
-    // Two advertised addresses, one node behind them: neither becomes a node.
+    // Two names, one node behind them. N's only address answers as B, a
+    // peer of the same reply: N becomes no node and B joins, in either
+    // order of the reply.
+    for peers in [
+        format!("[[BB9B,,[127.0.0.1:{0}]],[BB9N,,[0.0.0.0:{0}]]]", b.port()),
+        format!("[[BB9N,,[0.0.0.0:{0}]],[BB9B,,[127.0.0.1:{0}]]]", b.port()),
+    ] {
+        a.peers(&peers);
+        let client = connect(&pass_through(), &[&a]).await;
+        assert_eq!(node_names(&client), vec!["BB9A", "BB9B"], "{peers}");
+        client.close().await.unwrap();
+    }
+}
+
+#[aerospike_macro::test]
+async fn a_peer_sharing_one_address_joins_on_its_own_address() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    let c = FakeNode::start("BB9C").await;
+    c.claims_no_partitions();
+    // C's first address is B's only one. That address is used by neither:
+    // B has no address left and becomes no node, C joins on its own.
     a.peers(&format!(
-        "[[BB9B,,[127.0.0.1:{0}]],[BB9N,,[0.0.0.0:{0}]]]",
-        b.port()
+        "[[BB9B,,[127.0.0.1:{0}]],[BB9C,,[127.0.0.1:{0},127.0.0.1:{1}]]]",
+        b.port(),
+        c.port()
     ));
-    let p = ClientPolicy {
-        address_translator: Some(Arc::new(PassThroughAddressTranslator)),
-        ..policy()
-    };
-    let client = connect(&p, &[&a]).await;
+    let client = connect(&pass_through(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9C"]);
+    assert_eq!(node_hosts(&client)["BB9C"], c.host());
+    assert_eq!(b.accepted(), 0, "a shared address is never connected");
+    client.close().await.unwrap();
+}
+
+#[aerospike_macro::test]
+async fn hostnames_differing_only_in_case_are_one_address() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    b.claims_no_partitions();
+    // One address spelled in two cases is one address: both peers have no
+    // other, so neither becomes a node and the address is never connected.
+    a.peers(&format!("[[BB9N,,[LocalHost:{0}]],[BB9B,,[localhost:{0}]]]", b.port()));
+    let client = connect(&pass_through(), &[&a]).await;
     assert_eq!(node_names(&client), vec!["BB9A"]);
+    assert_eq!(b.accepted(), 0, "a shared address is never connected");
+    client.close().await.unwrap();
+}
+
+#[aerospike_macro::test]
+async fn a_peer_whose_address_is_another_nodes_socket_stops_there() {
+    let a = FakeNode::start("BB9A").await;
+    let l = FakeNode::start("BB9L").await;
+    let p = FakeNode::start("BB9P").await;
+    l.claims_no_partitions();
+    // P's first address is L's socket under another spelling, as two names
+    // behind one load balancer are. P stops there: its second address is
+    // not tried, and L is kept.
+    a.peers(&format!(
+        "[[BB9L,,[127.0.0.1:{0}]],[BB9P,,[localhost:{0},127.0.0.1:{1}]]]",
+        l.port(),
+        p.port()
+    ));
+    let client = connect(&pass_through(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9L"]);
+    assert_eq!(p.accepted(), 0, "the addresses after the collision are not tried");
+    client.close().await.unwrap();
+}
+
+#[aerospike_macro::test]
+async fn an_address_answering_as_a_known_node_on_another_socket_is_skipped() {
+    let a = FakeNode::start("BB9A").await;
+    let l = FakeNode::start("BB9L").await;
+    let alias = FakeNode::start("BB9L").await;
+    let p = FakeNode::start("BB9P").await;
+    l.claims_no_partitions();
+    p.claims_no_partitions();
+    // P's first address answers as L, on a socket that is not L's. Only
+    // that address is skipped: P joins on its second one and L is kept.
+    a.peers(&format!(
+        "[[BB9L,,[127.0.0.1:{0}]],[BB9P,,[127.0.0.1:{1},127.0.0.1:{2}]]]",
+        l.port(),
+        alias.port(),
+        p.port()
+    ));
+    let client = connect(&pass_through(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A", "BB9L", "BB9P"]);
+    let hosts = node_hosts(&client);
+    assert_eq!(hosts["BB9L"], l.host());
+    assert_eq!(hosts["BB9P"], p.host());
     client.close().await.unwrap();
 }
 
@@ -1040,10 +1366,7 @@ async fn translator_is_told_about_node_additions_and_address_changes() {
     let a = FakeNode::start("BB9A").await;
     let b = FakeNode::start("BB9B").await;
     b.claims_no_partitions();
-    let translator = Arc::new(Recording {
-        inner: PassThroughAddressTranslator,
-        changes: Mutex::new(Vec::new()),
-    });
+    let translator = recording();
     let p = ClientPolicy {
         address_translator: Some(translator.clone()),
         ..policy()
@@ -1064,6 +1387,177 @@ async fn translator_is_told_about_node_additions_and_address_changes() {
     assert_eq!(translator.changes.lock().unwrap().clone(), vec![1, 2]);
     assert_eq!(node_names(&client), vec!["BB9A", "BB9B"]);
     client.close().await.unwrap();
+}
+
+fn recording() -> Arc<Recording> {
+    Arc::new(Recording {
+        inner: PassThroughAddressTranslator,
+        changes: Mutex::new(Vec::new()),
+        closed: AtomicUsize::new(0),
+    })
+}
+
+// A translator is closed once when its client is: `close` returns after it,
+// a second `close` does not repeat it, and a client that was never closed
+// has not closed it.
+#[aerospike_macro::test]
+async fn a_closed_client_closes_its_translator_once() {
+    let a = FakeNode::start("BB9A").await;
+    let translator = recording();
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 0);
+    client.close().await.unwrap();
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1, "closed when close returns");
+    client.close().await.unwrap();
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+}
+
+// A client that could not be constructed closes its translator once, before
+// the error is returned: the caller has no client to close it through. That
+// holds when the seed provider left no seed and when no seed answered.
+#[aerospike_macro::test]
+async fn a_failed_construction_closes_the_translator_once() {
+    let translator = recording();
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        seed_candidate_provider: Some(Scripted::new(vec![Ok(vec![])], false)),
+        ..policy()
+    };
+    let err = expect_err(Client::new(&p, &Vec::<Host>::new()).await);
+    assert!(matches!(err.kind(), ErrorKind::SeedDiscoveryFailed), "{err}");
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Host::new("127.0.0.1", listener.local_addr().unwrap().port())
+    };
+    let translator = recording();
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        fail_if_not_connected: true,
+        ..policy()
+    };
+    expect_err(Client::new(&p, &vec![dead]).await);
+    assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+}
+
+/// A translator that panics for one node, and whenever it is told of a view
+/// change or closed.
+struct Faulty {
+    victim: &'static str,
+    asked: AtomicUsize,
+}
+
+impl AddressTranslator for Faulty {
+    fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        assert!(advertised.node_name != self.victim, "no table for {}", self.victim);
+        None
+    }
+    fn on_cluster_view_changed(&self, view_change: u32) {
+        panic!("view change {view_change} not expected");
+    }
+    fn close(&self) {
+        panic!("nothing to close");
+    }
+}
+
+// A translator that panics costs the client the address it was asked about
+// and nothing else: the node is not connected, the other nodes of the same
+// reply join, the tend goes on, and `close` succeeds. A panic in the view
+// change notice or in `close` is no more than a warning.
+#[aerospike_macro::test]
+async fn a_translator_that_panics_costs_one_address_and_not_the_tend() {
+    let a = FakeNode::start("BB9A").await;
+    let b = FakeNode::start("BB9B").await;
+    let c = FakeNode::start("BB9C").await;
+    b.claims_no_partitions();
+    c.claims_no_partitions();
+    let translator = Arc::new(Faulty { victim: "BB9B", asked: AtomicUsize::new(0) });
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        ..policy()
+    };
+    let client = connect(&p, &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    a.change_peers(
+        &format!("[[BB9B,,[127.0.0.1:{}]],[BB9C,,[127.0.0.1:{}]]]", b.port(), c.port()),
+        6,
+    );
+    wait_for("node C added", || node_names(&client) == vec!["BB9A", "BB9C"]).await;
+    // The tend is still running: it reads a later peers list too.
+    a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()), 7);
+    wait_for("node C removed", || node_names(&client) == vec!["BB9A"]).await;
+    assert_eq!(b.accepted(), 0, "the address the translator panicked for was connected");
+    client.close().await.expect("close");
+
+    // A seed whose own address the translator panics for is a failed
+    // construction with an error, not a panic in the caller. The seed is
+    // one that is asked for its own addresses: the IPv4-mapped form reaches
+    // the listener and is not loopback to the load balancer check.
+    let translator = Arc::new(Faulty { victim: "BB9A", asked: AtomicUsize::new(0) });
+    let p = ClientPolicy {
+        address_translator: Some(translator.clone()),
+        fail_if_not_connected: true,
+        ..policy()
+    };
+    let seed = Host::new("::ffff:127.0.0.1", a.port());
+    let err = expect_err(Client::new(&p, &vec![seed]).await);
+    assert!(translator.asked.load(Ordering::SeqCst) > 0);
+    let text = err.to_string();
+    assert!(text.contains("panicked") && text.contains("no table for BB9A"), "{text}");
+}
+
+/// A provider whose first refresh panics, and whose close does.
+struct Unsteady {
+    calls: AtomicUsize,
+    later: Vec<Host>,
+}
+
+#[async_trait::async_trait]
+impl SeedCandidateProvider for Unsteady {
+    async fn refresh_seed_candidates(&self, _ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(call > 0, "registry answer could not be read");
+        Ok(self.later.clone())
+    }
+    fn needs_periodic_refresh(&self) -> bool {
+        true
+    }
+    fn supports_deadline(&self) -> bool {
+        true
+    }
+    async fn close(&self) -> Result<()> {
+        panic!("nothing to close");
+    }
+}
+
+// A seed provider that panics has failed that refresh and no more: the
+// client is constructed on its configured seed, the next refresh is made
+// and used, and `close` succeeds though the provider's close panics.
+#[aerospike_macro::test]
+async fn a_provider_that_panics_fails_one_refresh_and_not_discovery() {
+    let a = FakeNode::start("BB9A").await;
+    let later = Host::new("192.0.2.9", 3000);
+    for mode in MODES {
+        let provider = Arc::new(Unsteady { calls: AtomicUsize::new(0), later: vec![later.clone()] });
+        let p = ClientPolicy {
+            seed_candidate_provider: Some(provider.clone()),
+            discovery_execution_mode: mode,
+            discovery_refresh_interval: 250,
+            discovery_tend_refresh_deadline: 100,
+            ..policy()
+        };
+        let client = connect(&p, &[&a]).await;
+        assert_eq!(node_names(&client), vec!["BB9A"], "{mode}");
+        wait_for("the refresh after the panic", || client.seeds().contains(&later)).await;
+        client.close().await.expect("close");
+    }
 }
 
 // A peer whose listener never answers is retried off the tend: another peer
@@ -1265,6 +1759,12 @@ async fn a_node_does_not_move_to_an_address_that_answers_as_another_node() {
         client.nodes().iter().all(|n| n.host().name != "::1"),
         "no node sits on the address that answered as another node"
     );
+    // The node was not given up for the stranger either: a stranger that
+    // took its place would be gone again by now, and the node with it.
+    assert!(
+        client.nodes().iter().any(|n| Arc::ptr_eq(n, &node_b)),
+        "the failing node is still the node of its name: {names:?}"
+    );
     client.close().await.unwrap();
 }
 
@@ -1292,6 +1792,135 @@ async fn a_name_whose_first_address_is_dead_validates_on_the_next() {
     }
 }
 
+/// Whether `localhost` is a name with several addresses here: the cases
+/// about such a name have nothing to show on a host where it has one.
+async fn localhost_has_several_addresses() -> bool {
+    let count = tokio::net::lookup_host("localhost:3000").await.map_or(0, Iterator::count);
+    if count < 2 {
+        eprintln!("skipped: localhost has {count} address here");
+    }
+    count > 1
+}
+
+// A node reached through a name with several addresses is validated on the
+// connection that completed first: it is not closed and opened again, so
+// the node sees as many connections as one reached by its address does.
+#[aerospike_macro::test]
+async fn a_name_with_several_addresses_costs_no_second_connect() {
+    if !localhost_has_several_addresses().await {
+        return;
+    }
+    let by_address = FakeNode::start("BB9A").await;
+    let client = connect(&policy(), &[&by_address]).await;
+    client.close().await.unwrap();
+
+    let by_name = FakeNode::start("BB9B").await;
+    let client = Client::new(&policy(), &vec![Host::new("localhost", by_name.port())])
+        .await
+        .expect("the name connects");
+    assert_eq!(node_names(&client), vec!["BB9B"]);
+    client.close().await.unwrap();
+
+    assert_eq!(by_name.accepted(), by_address.accepted());
+}
+
+// A peer behind a name with several addresses that takes the connection and
+// then says nothing holds the tend for the tend interval and no longer: the
+// whole validation ends by it, not the connects alone.
+#[aerospike_macro::test]
+async fn a_peer_that_connects_and_stalls_holds_the_tend_for_one_interval() {
+    if !localhost_has_several_addresses().await {
+        return;
+    }
+    let a = FakeNode::start("BB9A").await;
+    let stuck = StuckListener::start().await;
+    let client = Client::new_untended(&policy(), &[a.host()]).expect("the policy validates");
+    client.tend_once().await.expect("the tend returns");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    a.change_peers(&format!("[[BB9B,,[localhost:{}]]]", stuck.port()), 6);
+    let started = tokio::time::Instant::now();
+    client.tend_once().await.expect("the tend returns");
+    let took = started.elapsed();
+    assert!(stuck.accepted() > 0, "the peer was connected");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+    // The tend interval is 250 ms and the timeout of the login and the info
+    // request 1 s.
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    client.close().await.unwrap();
+}
+
+// A seed that takes the connection and never answers the TLS hello fails
+// the client within the connect timeout: the handshake does not wait for
+// good.
+#[cfg(feature = "tls")]
+#[aerospike_macro::test]
+async fn a_tls_handshake_that_is_never_answered_ends_at_the_connect_timeout() {
+    let stuck = StuckListener::start().await;
+    let tls = tokio_rustls::rustls::ClientConfig::builder()
+        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let policy = ClientPolicy {
+        fail_if_not_connected: true,
+        connect_timeout: 300,
+        tls_policy: Some(aerospike::TlsPolicy::new(tls)),
+        ..policy()
+    };
+    let seed = Host::new_tls("127.0.0.1", "localhost", stuck.port());
+
+    let started = tokio::time::Instant::now();
+    let made = tokio::time::timeout(Duration::from_secs(5), Client::new(&policy, &vec![seed]))
+        .await
+        .expect("the client does not wait for the handshake for good");
+    let took = started.elapsed();
+    assert!(stuck.accepted() > 0, "the seed was connected");
+    let err = expect_err(made);
+    assert!(err.to_string().contains("TLS handshake"), "{err}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+// The same holds for a peer listed by one address: the tend interval bounds
+// its validation too.
+#[aerospike_macro::test]
+async fn a_peer_at_one_address_that_connects_and_stalls_holds_the_tend_for_one_interval() {
+    let a = FakeNode::start("BB9A").await;
+    let stuck = StuckListener::start().await;
+    let client = Client::new_untended(&policy(), &[a.host()]).expect("the policy validates");
+    client.tend_once().await.expect("the tend returns");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", stuck.port()), 6);
+    let started = tokio::time::Instant::now();
+    client.tend_once().await.expect("the tend returns");
+    let took = started.elapsed();
+    assert!(stuck.accepted() > 0, "the peer was connected");
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+    // The tend interval is 250 ms and the timeout of the login and the info
+    // request 1 s.
+    assert!(took < Duration::from_millis(600), "{took:?}");
+    client.close().await.unwrap();
+}
+
+// A peer that answers, but more slowly than the tend interval allows, fails
+// its validation in the tend and joins through a retry off the tend, which
+// has the login timeout.
+#[aerospike_macro::test]
+async fn a_peer_slower_than_the_tend_interval_joins_off_the_tend() {
+    let a = FakeNode::start("BB9A").await;
+    let client = connect(&policy(), &[&a]).await;
+    assert_eq!(node_names(&client), vec!["BB9A"]);
+
+    let b = FakeNode::start("BB9B").await;
+    // Over the tend interval of 250 ms, within the login timeout of 1 s.
+    b.claims_no_partitions().answers_after(Duration::from_millis(400));
+    a.change_peers(&format!("[[BB9B,,[127.0.0.1:{}]]]", b.port()), 6);
+    wait_for("node B added", || {
+        node_names(&client) == vec!["BB9A", "BB9B"]
+    })
+    .await;
+    client.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Alternate addresses
 // ---------------------------------------------------------------------------
@@ -1309,7 +1938,7 @@ async fn a_seed_without_an_alternate_address_fails_construction_when_it_has_peer
     };
     let err = expect_err(Client::new(&p, &vec![a.host()]).await);
     assert!(matches!(err.kind(), ErrorKind::AlternateAddressMissing), "{err}");
-    assert_eq!(err.result_code(), -1);
+    assert_eq!(err.result_code(), -28, "{err}");
     let msg = err.to_string();
     for part in ["BB9A", "use_services_alternate", "alternate-access-address", "set use_services_alternate to false"] {
         assert!(msg.contains(part), "{msg} should contain {part}");
@@ -1490,9 +2119,11 @@ mod yaml {
         let b = FakeNode::start("BB9B").await;
         b.claims_no_partitions();
         a.peers(&format!("[[BB9B,,[10.0.0.2:{}]]]", b.port()));
+        // The miss mode is strict, so the table names the seed's own
+        // address too: a seed with no mapping is refused.
         let path = temp_file(
             "registered",
-            "version: 1.2.0\nstatic:\n  client:\n    discovery:\n      provider: consul\n      merge_policy: merge\n      service: aerospike\n    translation:\n      provider: nat-table\n      on_miss: strict\n      table:\n        \"10.0.0.2\": \"127.0.0.1\"\n",
+            "version: 1.2.0\nstatic:\n  client:\n    discovery:\n      provider: consul\n      merge_policy: merge\n      service: aerospike\n    translation:\n      provider: nat-table\n      on_miss: strict\n      table:\n        \"10.0.0.2\": \"127.0.0.1\"\n        \"127.0.0.1\": \"127.0.0.1\"\n",
         );
         let options: Arc<Mutex<Vec<ConfigMap>>> = Arc::new(Mutex::new(Vec::new()));
         let mut p = policy();
@@ -1540,6 +2171,31 @@ mod yaml {
         let _ = std::fs::remove_file(path);
     }
 
+    // A provider and a translator the file selected are closed when the
+    // policy does not validate: no caller holds them to close them.
+    #[aerospike_macro::test]
+    async fn a_refused_policy_closes_what_the_file_selected() {
+        let path = temp_file(
+            "refused",
+            "version: 1.2.0\nstatic:\n  client:\n    discovery:\n      provider: consul\n    translation:\n      provider: nat-table\n",
+        );
+        let mut p = ClientPolicy { max_conns_per_node: 0, ..policy() };
+        let selected = Scripted::new(vec![Ok(vec![])], false);
+        let s = selected.clone();
+        p.register_seed_candidate_provider("consul", Arc::new(move |_| Ok(s.clone()))).unwrap();
+        let translator = recording();
+        let t = translator.clone();
+        p.register_address_translator("nat-table", Arc::new(move |_| Ok(t.clone()))).unwrap();
+
+        let provider = Arc::new(YamlFileProvider::new(path.clone()));
+        let err = expect_err(Client::new_with_config(&p, &Vec::<Host>::new(), provider).await);
+        assert!(err.to_string().contains("max_conns_per_node"), "{err}");
+        assert_eq!(selected.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(selected.closed.load(Ordering::SeqCst), 1);
+        assert_eq!(translator.closed.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[aerospike_macro::test]
     async fn an_invalid_discovery_setting_ignores_the_whole_file() {
         let a = FakeNode::start("BB9A").await;
@@ -1574,10 +2230,12 @@ mod yaml {
         let b = FakeNode::start("BB9B").await;
         b.claims_no_partitions();
         a.peers("[[BB9B,,[10.0.0.2:3000]]]");
+        // Strict again: the map names the seed as well as its peer.
         let path = temp_file(
             "port-map",
             &format!(
-                "version: 1.2.0\nstatic:\n  client:\n    translation:\n      provider: port-map\n      on_miss: strict\n      port_map:\n        BB9B: \"127.0.0.1:{}\"\n",
+                "version: 1.2.0\nstatic:\n  client:\n    translation:\n      provider: port-map\n      on_miss: strict\n      port_map:\n        BB9A: \"127.0.0.1:{}\"\n        BB9B: \"127.0.0.1:{}\"\n",
+                a.port(),
                 b.port()
             ),
         );
@@ -1663,9 +2321,11 @@ async fn a_command_to_a_node_refusing_connections_fails_without_waiting_out_its_
 
     // B answers again: once a refresh succeeds, a command waits for a
     // connection and reaches it. The fake node never answers a write.
-    assert!(b.also_listen("127.0.0.1").await);
     let node = client.get_node("BB9B").unwrap();
-    wait_for("B to be refreshed", || node.failures() == 0).await;
+    let refreshes = node.refresh_count();
+    assert!(b.also_listen("127.0.0.1").await);
+    // A refresh of after B listens again: one of before the cut says nothing.
+    wait_for("B to be refreshed", || node.refresh_count() > refreshes && node.failures() == 0).await;
     wp.base_policy.socket_timeout = 300;
     wp.base_policy.total_timeout = 300;
     let err = client

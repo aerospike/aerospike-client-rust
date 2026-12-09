@@ -1,8 +1,108 @@
 # Migration guide
 
 This file describes the changes an application has to make when moving
-between major versions of the `aerospike` crate. New features that need no
+between versions of the `aerospike` crate. New features that need no
 change are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## 3.0 to 3.1
+
+3.1 breaks no API: code that builds against 3.0 builds against 3.1. Some
+calls that used to go through are now refused, and some errors changed.
+Each entry names its changelog ticket, where the detail is.
+
+### Requirements and Cargo features
+
+- Rust 1.87 or later and Aerospike Database 6.4 or later, unchanged.
+- `default` adds `discovery-aws` (the `aws-tags` seed provider). A crate
+  that uses `default-features = false` is not affected.
+
+### Queries and scans
+
+| What | 3.0 | 3.1 |
+|---|---|---|
+| `max_retries = 0` (CLIENT-5862) | no retry limit: retried until the total timeout, for ever without one | one attempt and no retry, as for every other command. For many retries set a large `max_retries` with a `total_timeout` |
+| A page asked from a cursor that is `done()` (CLIENT-6173) | an empty page | an error: `ErrorKind::InvalidNode`, result code -3. Page with `while !cursor.done()` |
+| A query that finds no node (CLIENT-6173) | result code -1 | result code -3 |
+| A callback that returns `false` (CLIENT-6169) | could be called once more, and `QueryHandle::wait` could return an error | the query ends without an error and without another call |
+| A `Recordset` or `ResultSet` that is dropped (CLIENT-6210) | the query kept running | the query is closed |
+| `query_operate` / `query_execute_udf` that a node did not answer (CLIENT-6171) | `in_doubt()` false | `in_doubt()` true: the job may be running |
+
+### Requests the client now refuses
+
+Each of these used to be sent cut short or left to the server, and now
+fails with `ErrorKind::InvalidArgument` before a byte is sent.
+
+- A bin name longer than 15 bytes, in an operation, a batch read's bin
+  list or a query filter as well as in a put and a get (CLIENT-6128).
+- A batch row with more than 65535 operations or bin names (CLIENT-6129),
+  and a `generation` above 65535 in `BatchWritePolicy` or
+  `BatchDeletePolicy` (CLIENT-6130).
+- More than 255 roles or privileges in one admin command, and a role
+  name, namespace or set name longer than 255 bytes (CLIENT-6133).
+- `PartitionFilter::by_range` with a count that overflows (CLIENT-6170).
+
+### Reads on strong-consistency namespaces
+
+`BasePolicy::read_mode_sc` is now sent with a get, an exists and an
+operate that only reads (CLIENT-6127); 3.0 ran them as `Session` reads
+whatever the policy said. A `Linearize` read on an AP namespace is now
+refused by the server with `UnsupportedFeature`, where it used to succeed.
+
+### Batch
+
+| What | 3.0 | 3.1 |
+|---|---|---|
+| A node refuses the whole batch (`BATCH_DISABLED`, `BATCH_QUEUES_FULL`) (CLIENT-6177) | `Ok(())`, rows without record or error | the call fails with the node's result code, and so do the rows it had not answered |
+| A row the node left out of its answer (CLIENT-6178) | no record and no error | an error with `ClientResultCode::NoResponse`. Every row has a record or an error |
+| No key a node could take (CLIENT-6176) | the call failed and the rows came back empty | the rows come back, each with the reason it was not sent |
+
+`BatchOperation::write` and `read_ops` take `impl Into<Arc<[Operation]>>`
+(CLIENT-5919). A `Vec`, an array or a slice still compiles; pass one
+`Arc<[Operation]>` to every row that runs the same operations to save the
+copy.
+
+### Errors
+
+- `sub_errors()` and the cause chain of a batch keep the failures of the
+  last 32 tries, not of every try; `iteration()` is still the number of
+  tries (CLIENT-6147).
+- A write sent once and answered `KEY_BUSY` or `DEVICE_OVERLOAD` is no
+  longer in doubt when no retry is left (CLIENT-6151). The failures of
+  earlier tries in `sub_errors()` now carry their own in-doubt flag
+  (CLIENT-6152).
+- A client without credentials on a cluster with security on fails with
+  the server's code 80, "not authenticated", where it said "Missing node
+  name" (CLIENT-6228).
+- New `ClientResultCode` values: `TranslationMiss` (-25),
+  `TranslationCollision` (-26), `SeedDiscoveryFailed` (-27),
+  `AlternateAddressMissing` (-28, was -1; also an `ErrorKind`). Both enums
+  are non-exhaustive, so a `match` with a `_` arm is unaffected.
+
+### Connecting
+
+- `use_services_alternate` expects every node to advertise an alternate
+  address. A seed without one that names peers fails `Client::new` with
+  `ErrorKind::AlternateAddressMissing`; a peer without one is not
+  connected.
+- `Client::new` with `fail_if_not_connected` fails with `Peers not
+  reachable: ...` when the seeds left one node and a host it tried could
+  not be reached, where it returned a one node cluster.
+- A TLS handshake ends by the connect timeout, which it shares with the
+  TCP connect. It had no bound of its own on a seed or tend connection.
+- Over TLS 1.3, a client that presents a certificate and does not log in
+  sends one info request on each new connection before a command uses it
+  (CLIENT-6096).
+- `ClientPolicy` gained fields for seed discovery and address
+  translation. Code that builds it from `Default` by mutation or
+  struct-update syntax is unaffected.
+
+### Timeouts
+
+The total timeout of a single-record command now bounds every read of a
+try (CLIENT-6146): a try that starts shortly before the deadline no longer
+waits a whole socket timeout past it. With `sleep_multiplier` above 1, a
+`sleep_between_retries` longer than 60 s is no longer cut to 60 s
+(CLIENT-6149).
 
 ## 2.x to 3.0
 

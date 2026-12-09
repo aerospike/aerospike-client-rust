@@ -1,0 +1,23 @@
+[package]
+name = "aerospike-client-rust-l5-driver"
+version.workspace = true
+description = "Driver of the Aerospike Rust client for the L2, L3 and L5 discovery harnesses"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# A test tool, never a crates.io package.
+publish = false
+
+[dependencies]
+aerospike = { path = "../.." }
+log = "0.4"
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+serde_json = "1.0"
+tokio = { version = "1.53", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "io-std"] }
+
+[[bin]]
+path = "src/main.rs"
+name = "l5-driver"

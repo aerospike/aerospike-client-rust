@@ -24,7 +24,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::cluster::peer_at_host;
+use crate::cluster::{shared_owner, SharedAddresses};
 use crate::cluster::peers::Peer;
 use crate::cluster::seed_refresher::{Refresh, SeedRefresher};
 use crate::discovery::{
@@ -57,37 +57,46 @@ fn translator_of(policy: &ClientPolicy) -> Arc<dyn AddressTranslator> {
         .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())))
 }
 
-/// Runs the cluster's collision check on the peers of one peers reply.
+/// Runs the cluster's collision rule on the peers of one peers reply.
 ///
-/// Each peer is translated as [`translate_with_policy`] does, with no node
-/// known yet. Returns the names of the peers that may become nodes, and one
-/// collision per peer that shares its translated address with another.
+/// A peer is the addresses it advertises, in order, one or several. Each
+/// is translated as [`translate_with_policy`] does, with no node known yet
+/// and nothing connected. Returns the names of the peers that may become
+/// nodes, and one collision per peer left with no address of its own: an
+/// address another peer of the reply has as well is used by neither, as
+/// `Cluster::settle_peer` decides it before it connects.
 ///
 /// # Errors
 ///
 /// A strict miss, as [`translate`] reports it.
 pub fn collisions_with_policy(
     policy: &ClientPolicy,
-    advertised: &[Endpoint],
+    advertised: &[Vec<Endpoint>],
 ) -> Result<(Vec<String>, Vec<Error>)> {
     let translator = translator_of(policy);
     let mut peers = Vec::with_capacity(advertised.len());
-    for endpoint in advertised {
-        let host = translate(translator.as_ref(), policy.translation_on_miss, endpoint)?;
-        peers.push(Peer::new(endpoint.node_name.clone(), vec![host]));
+    for endpoints in advertised {
+        let Some(first) = endpoints.first() else {
+            continue;
+        };
+        let mut hosts = Vec::with_capacity(endpoints.len());
+        for endpoint in endpoints {
+            hosts.push(translate(translator.as_ref(), policy.translation_on_miss, endpoint)?);
+        }
+        peers.push(Peer::new(first.node_name.clone(), hosts));
     }
     let name = translator.name();
     let mut nodes = Vec::new();
     let mut collisions = Vec::new();
     for peer in &peers {
-        let host = &peer.hosts[0];
-        match peer_at_host(&peer.node_name, host, &peers) {
-            Some(other) => collisions.push(Error::translation_collision(
-                &peer.node_name,
-                &other.node_name,
-                host,
-                &name,
-            )),
+        let mut shared = SharedAddresses::default();
+        for host in &peer.hosts {
+            if let Some(owner) = shared_owner(peer, host, &peers, &[]) {
+                shared.add(host, owner);
+            }
+        }
+        match shared.collision(peer, &name) {
+            Some(collision) => collisions.push(collision),
             None => nodes.push(peer.node_name.clone()),
         }
     }
@@ -174,7 +183,6 @@ impl Refresher {
     pub async fn initial(&mut self) -> (Result<Vec<Host>>, Vec<Host>) {
         let (hosts, error) = self.refresher.initial().await;
         let seeds = self.refresher.merge(&hosts, true);
-        self.refresher.start(seeds.clone());
         self.seeds.clone_from(&seeds);
         let result = match error {
             Some(e) => Err(e),

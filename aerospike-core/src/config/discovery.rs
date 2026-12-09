@@ -643,7 +643,7 @@ fn dns_builder(value: &ConfigValue) -> Result<crate::discovery::dns::Builder> {
         .ok_or_else(|| Error::invalid_argument(format!("{path}.names is required")))?;
     let mut builder = DnsSeedCandidateProvider::builder().names(string_list(&format!("{path}.names"), names)?);
     if let Some(value) = map.get("record_type") {
-        let name = enum_value(&format!("{path}.record_type"), value, &RecordType::VALUES)?;
+        let name = enum_value_ignore_case(&format!("{path}.record_type"), value, &RecordType::VALUES)?;
         builder = builder.record_type(name.parse()?);
     }
     if let Some(value) = map.get("port") {
@@ -711,9 +711,6 @@ fn aws_provider(value: &ConfigValue, build: bool) -> Result<Option<Arc<dyn SeedC
     }
     if let Some(value) = map.get("timeout_ms") {
         builder = builder.timeout(int_value(&format!("{path}.timeout_ms"), value, 1, i64::from(u32::MAX))?);
-    }
-    if let Some(value) = map.get("init_timeout_ms") {
-        builder = builder.init_timeout(int_value(&format!("{path}.init_timeout_ms"), value, 1, i64::from(u32::MAX))?);
     }
     if let Some(value) = map.get("endpoint") {
         builder = builder.endpoint(string_value(&format!("{path}.endpoint"), value)?);
@@ -794,6 +791,19 @@ fn enum_value<'a>(path: &str, value: &'a ConfigValue, values: &[&str]) -> Result
     match value.as_str() {
         Some(s) if values.contains(&s) => Ok(s),
         _ => Err(invalid(path, value, &format!("valid values: {}", values.join(", ")))),
+    }
+}
+
+/// As [`enum_value`] for a value that is written in either case (`A`,
+/// `SRV`): the spelling of `values` it stands for. One that is no value in
+/// any case is refused as it was written.
+fn enum_value_ignore_case(path: &str, value: &ConfigValue, values: &[&'static str]) -> Result<&'static str> {
+    let known = value
+        .as_str()
+        .and_then(|s| values.iter().find(|known| known.eq_ignore_ascii_case(s)));
+    match known {
+        Some(known) => Ok(known),
+        None => Err(invalid(path, value, &format!("valid values: {}", values.join(", ")))),
     }
 }
 
@@ -952,15 +962,39 @@ static:
         assert_eq!(policy.discovery_merge_policy, SeedMergePolicy::Replace);
     }
 
+    /// DNS record types are written in capitals where DNS is spoken of, so
+    /// `record_type` is read in any case. Other values are refused as before,
+    /// and named as they were written.
+    #[test]
+    fn the_dns_record_type_is_read_in_any_case() {
+        let yaml = |record_type: &str| {
+            format!(
+                "static:\n  client:\n    discovery:\n      provider: dns\n      dns:\n        names: [seeds.example.com]\n        record_type: {record_type}\n        servers: [127.0.0.1]\n"
+            )
+        };
+        for record_type in ["a", "A", "srv", "SRV", "Srv"] {
+            let policy = resolve(&yaml(record_type)).unwrap_or_else(|e| panic!("{record_type}: {e}"));
+            assert_eq!(policy.seed_candidate_provider.unwrap().name(), "dns");
+        }
+        let err = resolve(&yaml("MX")).expect_err("MX is no record type of the provider");
+        assert!(
+            err.to_string().contains("Invalid static.client.discovery.dns.record_type value 'MX': valid values: a, srv"),
+            "{err}"
+        );
+    }
+
     #[cfg(feature = "discovery-aws")]
     #[test]
     fn aws_block_builds_the_aws_provider() {
         let policy = resolve(
-            "static:\n  client:\n    discovery:\n      provider: aws-tags\n      merge_policy: merge\n      tend_refresh_deadline_ms: 100\n      aws:\n        region: eu-west-1\n        filters:\n          - name: tag:aerospike-cluster\n            values:\n              - prod-a\n              - prod-b\n          - name: subnet-id\n            values:\n              - subnet-0123\n        address_field: public_dns\n        port: 3100\n        tls_name: tls-seed\n        timeout_ms: 60\n        init_timeout_ms: 5000\n        endpoint: https://vpce-0123.ec2.eu-west-1.vpce.amazonaws.com\n        access_key_id: ignored-unknown-key\n",
+            "static:\n  client:\n    discovery:\n      provider: aws-tags\n      merge_policy: merge\n      tend_refresh_deadline_ms: 100\n      aws:\n        region: eu-west-1\n        filters:\n          - name: tag:aerospike-cluster\n            values:\n              - prod-a\n              - prod-b\n          - name: subnet-id\n            values:\n              - subnet-0123\n        address_field: public_dns\n        port: 3100\n        tls_name: tls-seed\n        timeout_ms: 60\n        init_timeout_ms: ten\n        endpoint: https://vpce-0123.ec2.eu-west-1.vpce.amazonaws.com\n        access_key_id: ignored-unknown-key\n",
         )
         .unwrap();
         let provider = policy.seed_candidate_provider.unwrap();
         assert_eq!(provider.name(), "aws-tags");
+        // `init_timeout_ms` is no key any more: it is passed over like any
+        // unknown one, whatever its value, and the first refresh has the
+        // budget of every other.
         assert_eq!(provider.refresh_timeout(), Some(std::time::Duration::from_millis(60)));
     }
 
@@ -1136,7 +1170,6 @@ static:
             ("region: us-east-1\n        filters:\n          - name: a\n            values: []\n", "Invalid static.client.discovery.aws.filters[0].values value '[]': expected a non-empty list of strings"),
             ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        address_field: ip\n", "Invalid static.client.discovery.aws.address_field value 'ip': valid values: private_ip, public_ip, private_dns, public_dns"),
             ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        port: 0\n", "Invalid static.client.discovery.aws.port value '0': expected an integer from 1 to 65535"),
-            ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        init_timeout_ms: x\n", "Invalid static.client.discovery.aws.init_timeout_ms value 'x': expected an integer"),
             ("region: us-east-1\n        filters:\n          - name: a\n            values: [b]\n        endpoint: ftp://x\n", "Invalid static.client.discovery.aws: Invalid argument: Invalid AWS EC2 seed provider endpoint: 'ftp://x'"),
             ("region: US\n        filters:\n          - name: a\n            values: [b]\n", "Invalid static.client.discovery.aws: Invalid argument: Invalid AWS EC2 seed provider region: 'US'"),
             ("region: us-east-1\n        filters:\n          - name: instance-state-name\n            values: [running]\n", "the provider adds instance-state-name=running"),

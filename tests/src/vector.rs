@@ -896,6 +896,7 @@ async fn vector_distance_is_unknown_for_incomparable_values() {
 
 #[aerospike_macro::test]
 async fn vector_distance_projection_supports_top_k_nearest_query() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = vector_client().await else {
         return;
     };
@@ -956,6 +957,7 @@ async fn vector_distance_projection_supports_top_k_nearest_query() {
 // valid Top-K statement the same way.
 #[aerospike_macro::test]
 async fn top_k_checks_apply_to_a_query_with_a_server_plan() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = vector_client().await else {
         return;
     };

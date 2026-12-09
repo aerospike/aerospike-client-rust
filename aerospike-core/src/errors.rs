@@ -64,6 +64,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::commands::error_rules::{self, Answer};
 use crate::{ClientResultCode, ResultCode};
 
 /// The specific failure carried by an [`Error`].
@@ -138,7 +139,9 @@ pub enum ErrorKind {
     /// is [`Strict`](crate::discovery::TranslationMissMode::Strict). Carries
     /// [`ClientResultCode::TranslationMiss`].
     TranslationMiss,
-    /// The address translator mapped two nodes to the same `host:port`.
+    /// A node was left with no address of its own: every address it has
+    /// after translation is another node's `host:port` as well, or one
+    /// of them is the socket of another live node.
     /// Carries [`ClientResultCode::TranslationCollision`].
     TranslationCollision,
     /// The seed candidate provider failed at client construction and the
@@ -476,6 +479,18 @@ impl Error {
         )
     }
 
+    /// A node ended its answer to a batch with no row for this key.
+    #[must_use]
+    pub(crate) fn no_response(node: Option<&String>) -> Error {
+        let mut e = Error::new(
+            ErrorKind::Client,
+            ClientResultCode::NoResponse.into(),
+            Some("The node gave no answer for this row of the batch".to_string()),
+        );
+        e.0.node = node.cloned();
+        e
+    }
+
     /// Untyped client-side error.
     #[must_use]
     pub fn client_error(msg: impl Into<String>) -> Error {
@@ -509,7 +524,9 @@ impl Error {
         )
     }
 
-    /// Two nodes translated to the same address (`TRANSLATION_COLLISION`, -26).
+    /// A node's address is another node's as well (`TRANSLATION_COLLISION`,
+    /// -26): [`translation_collisions`](Self::translation_collisions) for
+    /// one shared address.
     #[must_use]
     pub(crate) fn translation_collision(
         node_name: &str,
@@ -517,15 +534,55 @@ impl Error {
         host: &crate::Host,
         translator: &str,
     ) -> Error {
+        Self::translation_collisions(
+            node_name,
+            &[(host.clone(), other_node_name.to_string())],
+            &[],
+            translator,
+        )
+    }
+
+    /// A node is left with no address of its own (`TRANSLATION_COLLISION`,
+    /// -26). `shared` is each address of the node that another node has as
+    /// well, in the node's address order, with that other node's name: the
+    /// first three are listed. `not_tried` is the addresses left untried
+    /// when the node stopped on one that another node already answers at.
+    #[must_use]
+    pub(crate) fn translation_collisions(
+        node_name: &str,
+        shared: &[(crate::Host, String)],
+        not_tried: &[crate::Host],
+        translator: &str,
+    ) -> Error {
+        const MAX_LISTED: usize = 3;
+        let listed: Vec<String> = shared
+            .iter()
+            .take(MAX_LISTED)
+            .map(|(host, owner)| format!("{}:{} is used by {owner}", host.name, host.port))
+            .collect();
+        let more = if shared.len() > MAX_LISTED {
+            format!(" and {} more", shared.len() - MAX_LISTED)
+        } else {
+            String::new()
+        };
+        let untried = if not_tried.is_empty() {
+            String::new()
+        } else {
+            let hosts: Vec<String> = not_tried
+                .iter()
+                .map(|host| format!("{}:{}", host.name, host.port))
+                .collect();
+            format!(". Not tried: {}", hosts.join(", "))
+        };
+        let message = format!(
+            "Address translator {translator} left node {node_name} with no address of its \
+             own: {}{more}{untried}. Give each node its own reachable address or mapping",
+            listed.join(", ")
+        );
         Error::new(
             ErrorKind::TranslationCollision,
             ClientResultCode::TranslationCollision.into(),
-            Some(format!(
-                "Address translator {translator} translated nodes {node_name} and \
-                 {other_node_name} to the same address {}:{}. Give each node its own \
-                 reachable address or mapping",
-                host.name, host.port
-            )),
+            Some(message),
         )
     }
 
@@ -541,13 +598,13 @@ impl Error {
     }
 
     /// A node advertises no alternate address while `use_services_alternate`
-    /// is set. A client error, like Java's `AlternateAddressMissing`.
+    /// is set: Java's `AlternateAddressMissing`, code -28.
     #[must_use]
     pub(crate) fn alternate_address_missing(node_name: &str, host: Option<&crate::Host>) -> Error {
         let host = host.map(|h| format!(" {h}")).unwrap_or_default();
         Error::new(
             ErrorKind::AlternateAddressMissing,
-            ClientResultCode::ClientError.into(),
+            ClientResultCode::AlternateAddressMissing.into(),
             Some(format!(
                 "Node {node_name}{host} has no alternate-access-address and \
                  use_services_alternate is true. Configure alternate-access-address on the \
@@ -923,6 +980,36 @@ impl Error {
         self
     }
 
+    /// Keeps the first `most` causes under this error and drops the ones
+    /// below them. A loop that chains each failure on the one before uses
+    /// it to keep the chain no longer than the failures worth reporting:
+    /// a chain is walked by recursion when it is dropped or printed, so its
+    /// length must not follow the number of tries.
+    #[must_use]
+    pub(crate) fn keep_causes(mut self, most: usize) -> Error {
+        let causes = std::iter::successors(self.cause(), |cause| cause.cause()).count();
+        if causes <= most {
+            return self;
+        }
+        // Unlink the causes one at a time, keep the first `most`, and link
+        // those again. The rest is dropped link by link, not as a chain.
+        let mut kept = Vec::with_capacity(most);
+        let mut next = self.0.source.take();
+        while let Some(mut cause) = next {
+            next = cause.0.source.take();
+            if kept.len() < most {
+                kept.push(cause);
+            }
+        }
+        let mut chain = None;
+        while let Some(mut cause) = kept.pop() {
+            cause.0.source = chain;
+            chain = Some(cause);
+        }
+        self.0.source = chain;
+        self
+    }
+
     /// Takes this error's cause out from under it, handing the cause the
     /// node this error names when it names none itself. `Err(self)` when
     /// there is no cause.
@@ -968,39 +1055,38 @@ impl Error {
         self
     }
 
-    /// Recompute the `in_doubt` flag:
-    /// `in_doubt = true` when this is a write AND we sent more than one command OR
-    /// sent exactly one and the failure was a client-side error or server TIMEOUT.
-    /// No-op for non-write commands or kinds that cannot be in-doubt.
-    ///
-    /// Walks the cause chain, so it works whether it is applied to the naked
-    /// terminal error or after retry context / exit-timeout wrapping.
+    /// Sets the `in_doubt` flag of an error that ended a try, by the rule of
+    /// [`error_rules::in_doubt`]: `commands_sent` requests of the call were
+    /// written, and this error is what the last try ended with.
     #[must_use]
-    pub(crate) fn set_in_doubt(mut self, is_write: bool, commands_sent: u32) -> Self {
-        self.mark_in_doubt(is_write, commands_sent);
+    pub(crate) fn set_in_doubt(self, is_write: bool, commands_sent: u32) -> Self {
+        let answer = self.answer();
+        self.set_in_doubt_after(is_write, commands_sent, answer)
+    }
+
+    /// The same for an error that stands for a whole call, such as "the
+    /// retries are spent": `last` is what the server said to the last try,
+    /// which this error does not show by itself.
+    #[must_use]
+    pub(crate) fn set_in_doubt_after(
+        mut self,
+        is_write: bool,
+        commands_sent: u32,
+        last: Answer,
+    ) -> Self {
+        if error_rules::in_doubt(is_write, commands_sent, last) {
+            self.0.in_doubt = true;
+        }
         self
     }
 
-    /// In-place recursive body of [`set_in_doubt`](Self::set_in_doubt).
-    fn mark_in_doubt(&mut self, is_write: bool, commands_sent: u32) {
-        if !is_write {
-            return;
-        }
-        let eligible = match &self.0.kind {
-            ErrorKind::Server { rc, .. } => {
-                commands_sent > 1 || (commands_sent == 1 && matches!(rc, ResultCode::Timeout))
-            }
-            // Any client-side failure on a write command after at least one
-            // attempt reached the wire is in doubt (the Go rule): the request
-            // may have been applied without a readable response, whatever
-            // stopped the client from reading it.
-            _ => commands_sent >= 1,
-        };
-        if eligible {
-            self.0.in_doubt = true;
-        }
-        if let Some(s) = &mut self.0.source {
-            s.mark_in_doubt(is_write, commands_sent);
+    /// What the server said to the try this error ended: a result code, or
+    /// nothing the client can rely on (the server's own timeout included).
+    #[must_use]
+    pub(crate) const fn answer(&self) -> Answer {
+        match &self.0.kind {
+            ErrorKind::Server { rc, .. } if !matches!(rc, ResultCode::Timeout) => Answer::Code,
+            _ => Answer::Nothing,
         }
     }
 }
@@ -1455,6 +1541,36 @@ mod tests {
         assert!(!Error::server_error(ResultCode::KeyNotFoundError, "n", None)
             .set_in_doubt(true, 1)
             .in_doubt());
+    }
+
+    /// The errors of a chain, the error itself first, by their text.
+    fn chain_of(error: &Error) -> Vec<String> {
+        std::iter::successors(Some(error), |e| e.cause())
+            .map(|e| e.message().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_chain_keeps_its_first_causes_and_drops_the_rest() {
+        let chain = |length: usize| {
+            (1..length).fold(Error::client_error("0"), |chain, n| {
+                Error::client_error(n.to_string()).chain_cause(Some(chain))
+            })
+        };
+        assert_eq!(chain_of(&chain(4)), ["3", "2", "1", "0"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(3)), ["3", "2", "1", "0"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(9)), ["3", "2", "1", "0"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(2)), ["3", "2", "1"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(1)), ["3", "2"]);
+        assert_eq!(chain_of(&chain(4).keep_causes(0)), ["3"]);
+        assert_eq!(chain_of(&chain(1).keep_causes(0)), ["0"]);
+
+        // A loop that chains each failure on the last and keeps two causes.
+        let mut last: Option<Error> = None;
+        for n in 0..100_000 {
+            last = Some(Error::client_error(n.to_string()).chain_cause(last.take()).keep_causes(2));
+        }
+        assert_eq!(chain_of(&last.unwrap()), ["99999", "99998", "99997"]);
     }
 
     #[test]

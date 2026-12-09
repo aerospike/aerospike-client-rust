@@ -103,6 +103,12 @@ impl Command for WriteCommand<'_> {
         true
     }
 
+    fn on_in_doubt(&self) {
+        if let Some(txn) = &self.policy.base_policy.txn {
+            txn.on_write_in_doubt(self.single_command.key);
+        }
+    }
+
     fn prepare_retry(&mut self, is_client_timeout: bool) {
         self.single_command.prepare_retry(is_client_timeout);
     }
@@ -115,11 +121,9 @@ impl Command for WriteCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let sz = conn.buffer.read_u64(Some(0));
-        let header_length = conn.buffer.read_u8(Some(8));
-        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13)));
-        let field_count = conn.buffer.read_u16(Some(26)) as usize;
-        let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - u64::from(header_length)) as usize;
+        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
+        let field_count = conn.buffer.read_u16(Some(26))? as usize;
+        let receive_size = conn.buffer.body_size()?;
 
         if receive_size > 0 {
             conn.buffer.resize_buffer(receive_size)?;
@@ -134,16 +138,19 @@ impl Command for WriteCommand<'_> {
         };
         let version = parsed.version;
 
+        // Before the result code is looked at: a write the server refused
+        // for what the record is (it exists, it does not, its generation)
+        // comes with the record's version, which the commit has to verify.
+        if let Some(txn) = &self.policy.base_policy.txn {
+            txn.on_write(self.single_command.key, version, result_code);
+        }
+
         if result_code != ResultCode::Ok {
             return Err(Error::server_error(
                 result_code,
                 conn.addr.clone(),
                 parsed.error_detail,
             ));
-        }
-
-        if let Some(txn) = &self.policy.base_policy.txn {
-            txn.on_write(self.single_command.key, version, result_code);
         }
 
         Ok(())

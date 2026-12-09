@@ -279,7 +279,9 @@ fn n19_node_outside_range_decided_by_on_miss() {
         );
         println!("L2-N19-PASS-THROUGH-LOG {}", attempts[0]);
         assert_eq!(names, topo::client_node_names(&client));
-        assert_eq!(Vec::<String>::new(), rows::misses(&name));
+        let misses = rows::misses(&name);
+        assert_eq!(1, misses.len(), "One miss warning for {name} across {} tends: {misses:?}", attempts.len());
+        assert!(misses[0].contains("pass_through"), "{}", misses[0]);
         client.close().await.expect("close");
     });
 }

@@ -31,6 +31,7 @@ use crate::commands::txn_verify_command::TxnVerifyCommand;
 use crate::errors::{Error, Result};
 use crate::policy::{BatchPolicy, TxnRollPolicy, TxnVerifyPolicy, WritePolicy};
 use crate::txn::{get_txn_monitor_key, AbortStatus, CommitErrorType, CommitStatus, Txn, TxnState};
+use crate::txn_rules::{after_mark_failure, after_verify};
 use crate::{Key, ResultCode};
 
 pub struct TxnRoll {
@@ -38,6 +39,25 @@ pub struct TxnRoll {
     txn: Arc<Txn>,
     verify_records: Vec<BatchRecord>,
     roll_records: Vec<BatchRecord>,
+}
+
+/// The mark of a commit, from the moment it is sent to its answer. A commit
+/// whose future is dropped in between cannot know whether the server has the
+/// mark, so the transaction is left as after a mark that failed in doubt:
+/// an abort is refused, and only another commit settles it.
+struct MarkOnItsWay<'t> {
+    txn: &'t Txn,
+    over: bool,
+}
+
+impl Drop for MarkOnItsWay<'_> {
+    fn drop(&mut self) {
+        if !self.over {
+            let left = after_mark_failure(self.txn.state(), false, self.txn.in_doubt(), true);
+            self.txn.set_in_doubt(left.in_doubt);
+            self.txn.set_state(left.state);
+        }
+    }
 }
 
 impl TxnRoll {
@@ -62,7 +82,7 @@ impl TxnRoll {
         let roll_policy = &roll_policy.batch_policy;
         if let Err(err) = self.verify_record_versions(verify_policy).await {
             // Verification failed — roll back the transaction.
-            self.txn.set_state(TxnState::Aborted);
+            self.txn.set_state(after_verify(false));
 
             if let Err(_roll_err) = self.roll(roll_policy, INFO4_MRT_ROLL_BACK).await {
                 return Err(self.make_commit_error(
@@ -85,6 +105,7 @@ impl TxnRoll {
                 }
             }
 
+            self.txn.set_end_finished();
             return Err(self.make_commit_error(
                 CommitErrorType::VerifyFail,
                 self.txn.in_doubt(),
@@ -92,7 +113,7 @@ impl TxnRoll {
             ));
         }
 
-        self.txn.set_state(TxnState::Verified);
+        self.txn.set_state(after_verify(true));
         Ok(())
     }
 
@@ -109,50 +130,37 @@ impl TxnRoll {
 
         if self.txn.monitor_exists() {
             if let Some(txn_key) = get_txn_monitor_key(&self.txn) {
-                match self.mark_roll_forward(&wp, &txn_key).await {
+                // A commit dropped from here on may have marked the
+                // transaction: it is left as a mark that failed in doubt.
+                let mut mark = MarkOnItsWay { txn: &self.txn, over: false };
+                let marked = self.mark_roll_forward(&wp, &txn_key).await;
+                mark.over = true;
+                match marked {
                     Ok(ResultCode::MrtCommitted) => already_committed = true,
                     Ok(_) => (),
                     Err(err) => {
                         // MRT_ABORTED from the server means it already aborted
-                        // this transaction. Flip the client state to Aborted and
-                        // clear the in-doubt flag so callers don't treat the
-                        // failure as ambiguous.
-                        let is_aborted = err.server_result_code() == Some(ResultCode::MrtAborted);
-
-                        if is_aborted {
-                            self.txn.set_in_doubt(false);
-                            self.txn.set_state(TxnState::Aborted);
-                            return Err(self.make_commit_error(
-                                CommitErrorType::MarkRollForwardAbandoned,
-                                false,
-                                Some(err),
-                            ));
-                        }
-
-                        // Propagate in-doubt: if the txn or this attempt was
-                        // already in doubt, keep that flag on the commit failure.
-                        let in_doubt = if self.txn.in_doubt() {
-                            true
-                        } else if err.in_doubt() || matches!(err.kind(), crate::ErrorKind::Timeout)
-                        {
-                            self.txn.set_in_doubt(true);
-                            true
-                        } else {
-                            false
-                        };
-
-                        // In doubt means the server may still roll this
-                        // transaction forward: lock the state so `abort` is
-                        // refused and only a commit retry can resolve it. A
-                        // clean failure stays Verified — abortable, releasing
-                        // its record locks right away.
-                        if in_doubt {
-                            self.txn.mark_commit_failed();
-                        }
+                        // this transaction: that settles it, and nothing is in
+                        // doubt. Otherwise the commit is in doubt when this
+                        // failure is or an earlier one was; the server may
+                        // still roll the transaction forward then, so the state
+                        // is locked: `abort` is refused and only a commit retry
+                        // can resolve it. A clean failure leaves the state as
+                        // it was, abortable. The rule is `after_mark_failure`.
+                        let server_aborted =
+                            err.server_result_code() == Some(ResultCode::MrtAborted);
+                        let left = after_mark_failure(
+                            self.txn.state(),
+                            server_aborted,
+                            self.txn.in_doubt(),
+                            err.in_doubt(),
+                        );
+                        self.txn.set_in_doubt(left.in_doubt);
+                        self.txn.set_state(left.state);
 
                         return Err(self.make_commit_error(
                             CommitErrorType::MarkRollForwardAbandoned,
-                            in_doubt,
+                            left.in_doubt,
                             Some(err),
                         ));
                     }
@@ -162,7 +170,27 @@ impl TxnRoll {
 
         self.txn.set_state(TxnState::Committed);
         self.txn.set_in_doubt(false);
+        self.roll_forward_and_close(roll_policy, &wp, already_committed).await
+    }
 
+    /// Goes on with a commit that passed its mark and did not finish: its
+    /// roll failed, or its future was dropped. The transaction is committed;
+    /// the writes the roll did not reach stay locked on the server until it
+    /// is done or the transaction expires.
+    pub async fn finish_commit(&mut self, roll_policy: &TxnRollPolicy) -> Result<CommitStatus> {
+        let roll_policy = &roll_policy.batch_policy;
+        let wp = write_policy_from_base(roll_policy);
+        self.roll_forward_and_close(roll_policy, &wp, true).await
+    }
+
+    /// The steps of a commit after its mark: roll every write forward, then
+    /// close the monitor.
+    async fn roll_forward_and_close(
+        &mut self,
+        roll_policy: &BatchPolicy,
+        wp: &WritePolicy,
+        already_committed: bool,
+    ) -> Result<CommitStatus> {
         // Roll-forward failure used to return Ok(RollForwardAbandoned) and
         // drop the error. Convenience wrappers then treated that Ok as a
         // successful commit while the writes were still provisional. Raise
@@ -171,12 +199,13 @@ impl TxnRoll {
         //
         // The state stays Committed here — the commit point (the roll-forward
         // mark) is behind us and the server will finish the roll — so `abort`
-        // is already refused as "already committed"; `mark_commit_failed`
-        // would be a no-op on a terminal state and is not called.
+        // is already refused as "already committed". Another `commit` goes
+        // on with the roll.
         if let Err(err) = self.roll(roll_policy, INFO4_MRT_ROLL_FORWARD).await {
-            let in_doubt = self.txn.in_doubt()
-                || err.in_doubt()
-                || matches!(err.kind(), crate::ErrorKind::Timeout);
+            // The roll is in doubt when a row of it is: when a roll was sent
+            // and not answered. The error made for the whole roll does not
+            // say; its kind and its code are those of the first failed row.
+            let in_doubt = self.roll_records.iter().any(BatchRecord::in_doubt);
             if in_doubt {
                 self.txn.set_in_doubt(true);
             }
@@ -189,11 +218,12 @@ impl TxnRoll {
 
         if self.txn.close_monitor() {
             if let Some(txn_key) = get_txn_monitor_key(&self.txn) {
-                if let Err(_err) = self.close(&wp, &txn_key).await {
+                if let Err(_err) = self.close(wp, &txn_key).await {
                     return Ok(CommitStatus::CloseAbandoned);
                 }
             }
         }
+        self.txn.set_end_finished();
 
         if already_committed {
             return Ok(CommitStatus::AlreadyCommitted);
@@ -201,7 +231,8 @@ impl TxnRoll {
         Ok(CommitStatus::Ok)
     }
 
-    /// Abort the transaction: roll back all writes, close monitor.
+    /// Abort the transaction: roll back all writes, close monitor. Also what
+    /// goes on with an abort that did not finish.
     pub async fn abort(&mut self, roll_policy: &TxnRollPolicy) -> Result<AbortStatus> {
         let roll_policy = &roll_policy.batch_policy;
         self.txn.set_state(TxnState::Aborted);
@@ -218,6 +249,7 @@ impl TxnRoll {
                 }
             }
         }
+        self.txn.set_end_finished();
 
         Ok(AbortStatus::Ok)
     }
@@ -267,19 +299,12 @@ impl TxnRoll {
         }
         self.verify_records = records;
 
-        // Verification passes when every record's version matched (`Ok`) or was
-        // simply not verifiable (`KeyNotFound` / `FilteredOut`) — matching Go's
-        // batch verify tolerance. Any other code (e.g. version mismatch) or a
-        // missing response fails verification.
+        // Verification passes when every record's version matched (`Ok`), as
+        // in the Java client. Any other code or a missing response fails it.
         let failure = self
             .verify_records
             .iter()
-            .find(|r| {
-                !matches!(
-                    r.result_code(),
-                    Some(ResultCode::Ok | ResultCode::KeyNotFoundError | ResultCode::FilteredOut)
-                )
-            })
+            .find(|r| r.result_code() != Some(ResultCode::Ok))
             .map(BatchRecord::result_code);
         if let Some(code) = failure {
             return Err(match code {
@@ -433,20 +458,16 @@ impl TxnRoll {
             let mut row = BatchRecord::new(key.clone(), true);
             match (cmd.execute().await, cmd.result_code) {
                 (Ok(()), None | Some(ResultCode::Ok)) => row.set_ok(None),
+                // Whether the roll may have been applied is the command's to
+                // say, by the rule of every write (`error_rules::in_doubt`).
                 (outcome, Some(rc)) => {
                     let mut row_error = Error::server_error(rc, node_label, None);
-                    if matches!(&outcome, Err(e) if e.is_client_timeout()) {
+                    if matches!(&outcome, Err(e) if e.in_doubt()) {
                         row_error.force_in_doubt();
                     }
                     row.set_error(row_error.chain_cause(outcome.err()));
                 }
-                (Err(e), None) => {
-                    let mut row_error = e;
-                    if row_error.is_client_timeout() {
-                        row_error.force_in_doubt();
-                    }
-                    row.set_error(row_error);
-                }
+                (Err(e), None) => row.set_error(e),
             }
             return vec![(*i, row)];
         }
@@ -467,11 +488,9 @@ impl TxnRoll {
                 .into_iter()
                 .map(|(op, i)| (i, op.batch_record().clone()))
                 .collect(),
-            // Whole node-group failed (e.g. timeout after retries): treat every
-            // write in the group as in-doubt, matching Go's no-response rule.
-            Err(e) => {
-                let mut cause = e;
-                cause.force_in_doubt();
+            // The whole group failed. Its rows are in doubt when the batch
+            // says so: when a request was sent and not answered.
+            Err(cause) => {
                 group
                     .iter()
                     .map(|(i, key)| {

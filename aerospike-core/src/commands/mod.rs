@@ -26,6 +26,8 @@ pub mod particle_type;
 pub mod query_command;
 pub mod query_explain_command;
 pub mod read_command;
+pub mod error_rules;
+pub mod retry_rules;
 pub mod server_command;
 pub mod single_command;
 pub mod stream_command;
@@ -75,10 +77,20 @@ pub trait Command {
     async fn write_buffer(&mut self, conn: &mut Connection) -> Result<()>;
     fn can_retry(&mut self) -> bool;
     fn can_recover_connection(&mut self) -> bool;
+    /// Whether the deadline of the call bounds every read of the answer.
+    /// It does for an answer of one record. The stream of a query or a scan
+    /// is not held to it: its rounds are, by the tracker of the query.
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        true
+    }
     /// True if this command performs a write (for `in_doubt` computation on failure).
     fn is_write(&self) -> bool {
         false
     }
+    /// Called when the command ended with an error in doubt: a write of a
+    /// transaction tells the transaction, so the commit or the abort settles
+    /// the key.
+    fn on_in_doubt(&self) {}
     /// Prepare the partition for a retry by advancing the sequence number.
     fn prepare_retry(&mut self, _is_client_timeout: bool) {}
     /// Logical command type, used to attribute metrics. Defaults to
@@ -202,6 +214,20 @@ mod tests_retry_predicates {
         ];
         for (err, expected, label) in cases {
             assert_eq!(is_network_error(err), *expected, "{label}: err={err:?}");
+        }
+    }
+
+    /// Every result code a server can send, against the Java client's
+    /// lists: a command is tried again after `TIMEOUT`, `DEVICE_OVERLOAD`
+    /// and `KEY_BUSY` (and, in this client, `PARTITION_UNAVAILABLE`), and its
+    /// connection is kept unless a scan or a query was aborted on it.
+    #[test]
+    fn every_server_code_is_retried_and_keeps_its_connection_by_the_lists() {
+        for n in 0u8..=255 {
+            let err = server_err(ResultCode::from(n));
+            assert_eq!(should_retry(&err), matches!(n, 9 | 11 | 14 | 18), "retry of {n}");
+            assert_eq!(keep_connection(&err), !matches!(n, 15 | 210), "connection of {n}");
+            assert!(!is_network_error(&err), "{n} is an answer");
         }
     }
 

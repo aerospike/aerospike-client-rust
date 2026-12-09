@@ -73,10 +73,11 @@
 //!   [`supports_deadline`](SeedCandidateProvider::supports_deadline) and
 //!   finish within
 //!   [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline):
-//!   the refresh future is cancelled at the deadline, its result discarded,
-//!   and after three consecutive overruns the provider is disabled for the
-//!   life of the client and the seed list of initialization restored. No
-//!   urgent refresh is made in this mode.
+//!   the deadline is measured, not enforced. A refresh that runs past it
+//!   holds the tend until it returns, is logged and counted, and its answer
+//!   is published like any other. After three consecutive overruns the
+//!   provider is disabled for the life of the client and the seed list it
+//!   published last is kept. No urgent refresh is made in this mode.
 //!
 //! A provider that needs no periodic refresh is called once, in the client
 //! constructor, and no task is started in either mode. `dns` runs in either
@@ -155,10 +156,10 @@ pub mod aws;
 pub mod conformance;
 pub mod dns;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::errors::{Error, Result};
@@ -236,13 +237,18 @@ pub trait SeedCandidateProvider: Send + Sync {
     /// are left, construction fails with
     /// [`ClientResultCode::SeedDiscoveryFailed`](crate::ClientResultCode::SeedDiscoveryFailed).
     /// An error on a periodic refresh is logged at warning level and the
-    /// previous seed list is kept.
+    /// previous seed list is kept. A panic is caught and is an error like
+    /// any other, here and in [`close`](Self::close).
     ///
-    /// An empty list is an answer, not a failure: the merge policy is
-    /// applied to it like any other, so under
+    /// An empty list from a periodic refresh is an answer, not a failure:
+    /// the merge policy is applied to it like any other, so under
     /// [`SeedMergePolicy::Replace`] an empty refresh leaves the client with
-    /// no seed until a later one returns hosts. A host with port 0 is
-    /// dropped with a warning (a port is 1 to 65535) and the others are used.
+    /// no seed until a later one returns hosts. An empty list at
+    /// initialization that leaves no seed after the merge fails
+    /// construction, as an error does. A host with an empty name
+    /// or with port 0 (a port is 1 to 65535) fails the whole answer the way
+    /// an error does, unless its name and port are those of a configured
+    /// seed.
     async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>>;
 
     /// Whether the candidates can change and must be refreshed periodically.
@@ -291,9 +297,10 @@ pub trait SeedCandidateProvider: Send + Sync {
 
     /// Releases the provider's resources. Called once after
     /// [`Client::close`](crate::Client::close), from the tend task as it
-    /// exits, after the last refresh has returned. An error is logged at
-    /// warning level. A provider shared by several clients is closed by each
-    /// of them. The default does nothing.
+    /// exits, after the last refresh has returned, and once when the client
+    /// could not be constructed, before the error is returned. An error is
+    /// logged at warning level, and so is a panic. A provider shared by several clients is
+    /// closed by each of them. The default does nothing.
     async fn close(&self) -> Result<()> {
         Ok(())
     }
@@ -338,18 +345,31 @@ pub trait AddressTranslator: Send + Sync {
     /// miss, with a warning.
     ///
     /// Runs on the cluster tend task and must be in memory only: no I/O of
-    /// any kind, including name resolution.
+    /// any kind, including name resolution. A panic is caught: the address
+    /// is left out with a warning, as on a strict miss, and the tend goes
+    /// on. A panic in [`on_cluster_view_changed`](Self::on_cluster_view_changed)
+    /// or [`close`](Self::close) is a warning and no more.
     fn translate(&self, advertised: &Endpoint) -> Option<Host>;
 
     /// Notifies the translator that the cluster view changed, so it can drop
     /// cached state. The client keeps one counter per client instance,
-    /// starting at 0, and adds one each time a peers refresh adds or removes
-    /// a node or changes the address a node advertises; the view established
-    /// at initialization is the starting view and is not notified. Runs on
+    /// starting at 0, and adds one for each tend that adds or removes a node
+    /// or changes the address a node advertises, whether the node came from
+    /// a peers list or from the seeds; the view established at
+    /// initialization is the starting view and is not notified. Runs on
     /// the tend task, in memory only. The default does nothing.
     fn on_cluster_view_changed(&self, view_change: u32) {
         let _ = view_change;
     }
+
+    /// Releases the translator's resources. Called once after
+    /// [`Client::close`](crate::Client::close), from the tend task as it
+    /// exits, when no other call to the translator is in progress; `close`
+    /// returns after it. Also called once when the client could not be
+    /// constructed, before the error is returned. A translator shared by
+    /// several clients is closed by each of them. In memory only, as the
+    /// other methods. The default does nothing.
+    fn close(&self) {}
 
     /// The name the client logs for this translator: the YAML name of a
     /// built-in translator, the type name otherwise.
@@ -447,7 +467,9 @@ impl fmt::Display for Endpoint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TranslationMissMode {
     /// Connect to the advertised endpoint unchanged. YAML value:
-    /// `pass_through`. The default.
+    /// `pass_through`. The default. When the policy sets a translator, the
+    /// miss is logged as a warning, once for each node and advertised
+    /// address.
     #[default]
     PassThrough,
     /// Do not connect to the advertised endpoint; the miss fails with
@@ -657,9 +679,94 @@ pub fn translate(
     on_miss: TranslationMissMode,
     advertised: &Endpoint,
 ) -> Result<Host> {
+    translate_noting(translator, on_miss, advertised, None)
+}
+
+/// The pass-through misses a client has warned of: a translator set by the
+/// user that has no mapping for an address is a likely gap in its map, and
+/// the client says so once for each node and advertised address, not on
+/// every tend.
+///
+/// The addresses it remembers are bounded: in a cluster whose nodes come
+/// and go at new addresses (pods of Kubernetes) they would gather for as
+/// long as the client lives. At [`PASS_THROUGH_MISSES_MAX`] the set is
+/// emptied and starts again, so an address that still misses is warned of
+/// once more.
+#[derive(Debug, Default)]
+pub(crate) struct PassThroughMisses {
+    seen: Mutex<HashSet<(String, String, u16)>>,
+}
+
+/// The most pass-through misses a client remembers having warned of.
+pub(crate) const PASS_THROUGH_MISSES_MAX: usize = 4096;
+
+impl PassThroughMisses {
+    /// The warning for a pass-through miss on `advertised`, the first time
+    /// it is asked for that node and address; `None` afterwards.
+    pub(crate) fn first(&self, translator: &str, advertised: &Endpoint) -> Option<String> {
+        let key = (advertised.node_name.clone(), advertised.host.clone(), advertised.port);
+        {
+            let mut seen = crate::locks::lock(&self.seen);
+            if seen.contains(&key) {
+                return None;
+            }
+            if seen.len() >= PASS_THROUGH_MISSES_MAX {
+                seen.clear();
+            }
+            seen.insert(key);
+        }
+        let list = match advertised.source_list {
+            SourceList::Alternate => "alternate",
+            SourceList::Standard => "standard",
+        };
+        Some(format!(
+            "Address translator {translator} has no mapping for node {} advertised address \
+             {}:{} in the {list} list. Connecting to the advertised address because \
+             translation.on_miss is pass_through",
+            advertised.node_name, advertised.host, advertised.port
+        ))
+    }
+}
+
+/// Runs a call into a translator, giving what its panic said in place of
+/// the panic.
+pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> std::result::Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|panic| panic_text(&*panic))
+}
+
+/// What a panic said.
+pub(crate) fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
+/// [`translate`], warning of a pass-through miss the first time `misses`
+/// sees it.
+pub(crate) fn translate_noting(
+    translator: &dyn AddressTranslator,
+    on_miss: TranslationMissMode,
+    advertised: &Endpoint,
+    misses: Option<&PassThroughMisses>,
+) -> Result<Host> {
+    // A translator is the application's code. One that panics has failed
+    // for this address, which the callers leave out as they do a strict
+    // miss; the tend that asked goes on.
+    let answer = guarded(|| translator.translate(advertised)).map_err(|panic| {
+        Error::client_error(format!(
+            "Address translator {} panicked for node {} advertised address {}:{}: {panic}. \
+             The address is not used",
+            translator.name(),
+            advertised.node_name,
+            advertised.host,
+            advertised.port
+        ))
+    })?;
     // A port is 1 to 65535. A translator that answers port 0 has named no
     // address to connect to, which is a miss, not a host.
-    let answer = translator.translate(advertised).filter(|host| {
+    let answer = answer.filter(|host| {
         if host.port == 0 {
             warn!(
                 "Address translator {} returned {} with port 0, outside 1-65535, for {}:{}. \
@@ -683,7 +790,13 @@ pub fn translate(
             TranslationMissMode::Strict => {
                 Err(Error::translation_miss(advertised, &translator.name()))
             }
-            TranslationMissMode::PassThrough => Ok(advertised.to_host()),
+            TranslationMissMode::PassThrough => {
+                let warning = misses.and_then(|m| m.first(&translator.name(), advertised));
+                if let Some(warning) = warning {
+                    warn!("{warning}");
+                }
+                Ok(advertised.to_host())
+            }
         },
     }
 }
@@ -1236,17 +1349,180 @@ mod tests {
         assert!(shared != other);
     }
 
+    // A translator that panics is an error for that address, under either
+    // miss mode, and the panic goes no further.
+    #[test]
+    fn a_translator_that_panics_is_an_error_for_that_address() {
+        struct Broken;
+        impl AddressTranslator for Broken {
+            fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+                panic!("no table for {}", advertised.node_name)
+            }
+            fn name(&self) -> String {
+                "broken".to_string()
+            }
+        }
+        let asked = Endpoint::new("BB9A", None, "10.0.0.1", 3000, SourceList::Standard);
+        for mode in [TranslationMissMode::PassThrough, TranslationMissMode::Strict] {
+            let err = translate_noting(&Broken, mode, &asked, None).unwrap_err();
+            assert!(
+                err.to_string().ends_with(
+                    "Address translator broken panicked for node BB9A advertised address \
+                     10.0.0.1:3000: no table for BB9A. The address is not used"
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    /// A pass-through miss is warned of once for a node and an advertised
+    /// address, and never for a hit or a strict miss.
+    #[test]
+    fn a_pass_through_miss_is_warned_of_once_per_node_and_address() {
+        struct OnlyHit;
+        impl AddressTranslator for OnlyHit {
+            fn translate(&self, advertised: &Endpoint) -> Option<Host> {
+                (advertised.host == "hit").then(|| Host::new("x", 9))
+            }
+            fn name(&self) -> String {
+                "only-hit".to_string()
+            }
+        }
+        let misses = PassThroughMisses::default();
+        let miss = Endpoint::new("BB9A", None, "10.0.0.1", 3000, SourceList::Alternate);
+        assert_eq!(
+            misses.first("only-hit", &miss).as_deref(),
+            Some(
+                "Address translator only-hit has no mapping for node BB9A advertised address \
+                 10.0.0.1:3000 in the alternate list. Connecting to the advertised address \
+                 because translation.on_miss is pass_through"
+            )
+        );
+        assert_eq!(misses.first("only-hit", &miss), None);
+        // Another address of the node, and the address on another node.
+        assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.1", 3001)).is_some());
+        assert!(misses.first("only-hit", &ep("BB9B", "10.0.0.1", 3000)).is_some());
+        assert_eq!(misses.first("only-hit", &miss), None);
+
+        // The set does not grow without end: once full it starts again,
+        // and an address warned of before is warned of once more.
+        let misses = PassThroughMisses::default();
+        for port in 0..PASS_THROUGH_MISSES_MAX {
+            let port = u16::try_from(port).unwrap();
+            assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.2", port)).is_some());
+        }
+        assert_eq!(crate::locks::lock(&misses.seen).len(), PASS_THROUGH_MISSES_MAX);
+        assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.3", 1)).is_some());
+        assert_eq!(crate::locks::lock(&misses.seen).len(), 1);
+        assert!(misses.first("only-hit", &ep("BB9A", "10.0.0.2", 0)).is_some());
+        assert_eq!(misses.first("only-hit", &ep("BB9A", "10.0.0.2", 0)), None);
+
+        // `translate_noting` asks only on a pass-through miss.
+        let misses = PassThroughMisses::default();
+        let on = Some(&misses);
+        let hit = ep("BB9A", "hit", 1);
+        let other = ep("BB9A", "other", 1);
+        translate_noting(&OnlyHit, TranslationMissMode::PassThrough, &hit, on).unwrap();
+        translate_noting(&OnlyHit, TranslationMissMode::Strict, &other, on).unwrap_err();
+        assert!(misses.first("only-hit", &other).is_some(), "not noted by a strict miss");
+        let third = ep("BB9A", "third", 1);
+        let got = translate_noting(&OnlyHit, TranslationMissMode::PassThrough, &third, on).unwrap();
+        assert_eq!(got, Host::new("third", 1));
+        assert_eq!(misses.first("only-hit", &third), None, "noted by the pass-through miss");
+    }
+
+    #[test]
+    fn collision_error_lists_three_shared_addresses_and_those_not_tried() {
+        let shared: Vec<(Host, String)> = (1..=5)
+            .map(|i| (h(&format!("h{i}"), 3000), format!("BB9{i}")))
+            .collect();
+        let err = Error::translation_collisions("BB9A", &shared[..2], &[], "port-map");
+        assert!(
+            err.to_string().ends_with(
+                "Address translator port-map left node BB9A with no address of its own: \
+                 h1:3000 is used by BB91, h2:3000 is used by BB92. Give each node its own \
+                 reachable address or mapping"
+            ),
+            "{err}"
+        );
+        let err = Error::translation_collisions("BB9A", &shared, &[], "port-map");
+        assert!(
+            err.to_string().contains(
+                ": h1:3000 is used by BB91, h2:3000 is used by BB92, h3:3000 is used by BB93 \
+                 and 2 more. Give each node"
+            ),
+            "{err}"
+        );
+        let not_tried = [h("own.example.com", 3000), h("10.0.0.9", 3000)];
+        let err = Error::translation_collisions("BB9A", &shared[..1], &not_tried, "static-map");
+        assert!(
+            err.to_string().ends_with(
+                "Address translator static-map left node BB9A with no address of its own: \
+                 h1:3000 is used by BB91. Not tried: own.example.com:3000, 10.0.0.9:3000. Give \
+                 each node its own reachable address or mapping"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_skipped_address_is_a_warning_only_when_the_translator_produced_it() {
+        use crate::cluster::peers::Peer;
+        use crate::cluster::{shared_owner, skip_line, SharedAddresses};
+
+        // B advertises 10.0.0.2, which the translator turned into C's
+        // address; C advertises that address itself.
+        let mut b = Peer::new("BB9B", vec![h("127.0.0.1", 3000), h("10.0.0.7", 3000)]);
+        b.translated.push(h("127.0.0.1", 3000));
+        let c = Peer::new("BB9C", vec![h("127.0.0.1", 3000)]);
+        let peers = [b.clone(), c.clone()];
+
+        let (level, line) = skip_line(&b, &b.hosts[0], "BB9C", "static-map");
+        assert_eq!(level, log::Level::Warn);
+        assert_eq!(
+            line,
+            "Skip address 127.0.0.1:3000 of node BB9B because node BB9C also has it. Address \
+             translator static-map"
+        );
+        let (level, _) = skip_line(&c, &c.hosts[0], "BB9B", "static-map");
+        assert_eq!(level, log::Level::Info);
+
+        // B keeps an address of its own and is no collision; C has none.
+        let mut shared = SharedAddresses::default();
+        assert_eq!(shared_owner(&b, &b.hosts[0], &peers, &[]).as_deref(), Some("BB9C"));
+        assert_eq!(shared_owner(&b, &b.hosts[1], &peers, &[]), None);
+        shared.add(&b.hosts[0], "BB9C".to_string());
+        assert!(shared.collision(&b, "static-map").is_none());
+        let mut shared = SharedAddresses::default();
+        shared.add(&c.hosts[0], "BB9B".to_string());
+        assert!(shared.collision(&c, "static-map").is_some());
+
+        // The name is compared without regard to case, the port exactly.
+        let upper = Peer::new("BB9D", vec![h("LB.Example.com", 3000)]);
+        let lower = Peer::new("BB9E", vec![h("lb.example.com", 3000), h("lb.example.com", 3001)]);
+        let peers = [upper.clone(), lower.clone()];
+        assert_eq!(shared_owner(&upper, &upper.hosts[0], &peers, &[]).as_deref(), Some("BB9E"));
+        assert_eq!(shared_owner(&lower, &lower.hosts[1], &peers, &[]), None);
+    }
+
     #[test]
     fn collision_error_names_both_nodes_and_the_translator() {
         let err = Error::translation_collision("BB9B", "BB9C", &h("127.0.0.1", 3000), "static-map");
         assert_eq!(err.result_code(), -26);
         assert!(matches!(err.kind(), crate::ErrorKind::TranslationCollision));
-        let msg = err.to_string();
-        for part in ["BB9B", "BB9C", "127.0.0.1:3000", "static-map"] {
-            assert!(msg.contains(part), "{msg}");
-        }
+        assert!(
+            err.to_string().ends_with(
+                "Address translator static-map left node BB9B with no address of its own: \
+                 127.0.0.1:3000 is used by BB9C. Give each node its own reachable address or \
+                 mapping"
+            ),
+            "{err}"
+        );
         let alt = Error::alternate_address_missing("BB9B", None);
-        assert_eq!(alt.result_code(), -1);
+        // Java's `ALTERNATE_ADDRESS_MISSING`.
+        assert_eq!(alt.result_code(), -28);
+        let code = alt.client_result_code().expect("a client code");
+        assert_eq!(code.into_string(), "Alternate address missing");
         assert!(alt.to_string().contains("use_services_alternate"));
         assert!(Error::alternate_address_missing("BB9B", Some(&h("127.0.0.1", 1))).to_string().contains("127.0.0.1:1"));
     }

@@ -50,9 +50,9 @@ use crate::query::{
     StreamEntry, TopKAccumulator,
 };
 use crate::task::{DropIndexTask, ExecuteTask, IndexTask, RegisterTask, UdfRemoveTask};
-use crate::txn::{AbortStatus, CommitStatus, Txn, TxnState};
+use crate::txn::{AbortStatus, CommitStatus, Txn};
 use crate::txn_roll::TxnRoll;
-use crate::Version;
+use crate::txn_rules::{abort_plan, commit_plan, AbortPlan, CommitPlan};
 use crate::{
     BatchRecord, Bin, Bins, CollectionIndexType, IndexType, Key, Privilege, Record, Recordset,
     ResultCode, Role, Statement, UdfLang, User, Value,
@@ -134,14 +134,63 @@ impl NodeFailure {
         if reply_lost {
             return Self::TopKStopped;
         }
-        match err.kind() {
-            // Failed before sending, or a plain query/scan reply failed: retry.
-            ErrorKind::Timeout | ErrorKind::Io(_) | ErrorKind::Connection => Self::Retry,
-            ErrorKind::StreamTerminated => Self::Terminated,
-            // A server rejection (212, 22, ...): other nodes' rows would be partial.
-            _ if is_top_k => Self::TopKStopped,
-            _ => Self::Fatal,
+        if matches!(err.kind(), ErrorKind::StreamTerminated) {
+            return Self::Terminated;
         }
+        // The node's own answer decides, wherever it stands under the
+        // wrapper of the command loop. That loop wraps every failure a
+        // single-record command would try again as a timeout, a
+        // `DEVICE_OVERLOAD` or a `KEY_BUSY` among them, and a query does
+        // not go on after those.
+        let another = match Self::server_code(err) {
+            // A Top-K goes on after no answer of a node: the rows of the
+            // other nodes would be partial without the ones this node
+            // ranked. The codes a command tries again, the timeout of a
+            // server among them, come with `reply_lost` and never reach
+            // this line (`top_k_reply_lost`); the others end it here.
+            Some(_) if is_top_k => false,
+            Some(code) => Self::another_round_after(code),
+            // Failed before sending, or the reply was not read.
+            None => matches!(
+                err.kind(),
+                ErrorKind::Timeout | ErrorKind::Io(_) | ErrorKind::Connection
+            ),
+        };
+        if another {
+            Self::Retry
+        } else if is_top_k {
+            Self::TopKStopped
+        } else {
+            Self::Fatal
+        }
+    }
+
+    /// Whether a query goes on to another round after a node answered its
+    /// request with this result code. The codes are the ones the Java client
+    /// goes on after (`PartitionTracker.shouldRetry`), and the code of a node
+    /// that does not serve a partition. Any other code ends the query: asking
+    /// again would get the same answer, or, for `DEVICE_OVERLOAD` and
+    /// `KEY_BUSY`, add to the load that caused it.
+    const fn another_round_after(code: ResultCode) -> bool {
+        matches!(
+            code,
+            ResultCode::Timeout
+                | ResultCode::IndexNotFound
+                | ResultCode::IndexNotReadable
+                | ResultCode::PartitionUnavailable
+        )
+    }
+
+    /// The result code of the server in `err` or in its causes.
+    fn server_code(err: &Error) -> Option<ResultCode> {
+        let mut next = Some(err);
+        while let Some(error) = next {
+            if let ErrorKind::Server { rc, .. } = error.kind() {
+                return Some(*rc);
+            }
+            next = error.cause();
+        }
+        None
     }
 }
 
@@ -295,8 +344,15 @@ impl Client {
     /// Validates the policy, resolves seed hosts, and brings up the cluster.
     /// Shared by [`new`](Self::new) and [`new_with_config`](Self::new_with_config).
     async fn connect(policy: &ClientPolicy, hosts: &(dyn ToHosts + Send + Sync)) -> Result<Self> {
-        policy.validate()?;
-        let hosts = hosts.to_hosts()?;
+        let hosts = match policy.validate().and_then(|()| hosts.to_hosts()) {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                // No cluster was made to close the provider and the
+                // translator of the policy through.
+                Cluster::close_unused(policy).await;
+                return Err(error);
+            }
+        };
         let cluster = Cluster::new(policy.clone(), &hosts).await?;
 
         Ok(Client { cluster })
@@ -330,8 +386,15 @@ impl Client {
                 log_error_chain!(err, "Error loading initial dynamic configuration");
             }
         }
-        policy.validate()?;
-        let hosts = hosts.to_hosts()?;
+        let hosts = match policy.validate().and_then(|()| hosts.to_hosts()) {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                // As in `connect`. The provider and the translator may be
+                // the ones the file selected, which no caller holds.
+                Cluster::close_unused(&policy).await;
+                return Err(error);
+            }
+        };
         let cluster = Cluster::new(policy, &hosts).await?;
         cluster.attach_dyn_config(provider, initial_doc).await;
 
@@ -533,6 +596,37 @@ impl Client {
         self.cluster.partition_map_complete()
     }
 
+    /// A client with its seeds and no tend task: it has no node until
+    /// [`tend_once`](Self::tend_once) is called, and its cluster view moves
+    /// only when it is called.
+    ///
+    /// # Errors
+    ///
+    /// The policy does not validate.
+    #[doc(hidden)] // test support (the stepped tend tests), not a stable API
+    pub fn new_untended(policy: &ClientPolicy, seeds: &[crate::net::Host]) -> Result<Self> {
+        policy.validate()?;
+        Ok(Self {
+            cluster: Cluster::new_untended(policy.clone(), seeds.to_vec())?,
+        })
+    }
+
+    /// Runs one tend on the caller's task. A panic in it is the caller's.
+    ///
+    /// # Errors
+    ///
+    /// The tend failed.
+    #[doc(hidden)] // test support (the stepped tend tests), not a stable API
+    pub async fn tend_once(&self) -> Result<()> {
+        self.cluster.tend().await
+    }
+
+    /// Every address a node of the cluster is known by, with its node.
+    #[doc(hidden)] // test support (the stepped tend tests), not a stable API
+    pub fn aliases(&self) -> std::collections::HashMap<crate::net::Host, Arc<Node>> {
+        self.cluster.aliases()
+    }
+
     /// The master of every partition of `namespace` in the client's
     /// partition map, `None` where no node claims the partition; `None` when
     /// the namespace is not mapped.
@@ -725,9 +819,10 @@ impl Client {
     ) -> Result<Record> {
         let policy = self.cluster.resolve_read(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            txn.prepare_read(&key.namespace)?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(txn.prepare_read(&key.namespace)?),
+            None => None,
+        };
         let bins = bins.into();
         let mut command = ReadCommand::new(policy, self.cluster.clone(), key, bins);
         command.execute().await?;
@@ -765,6 +860,26 @@ impl Client {
     /// and rows a timeout left unanswered have `result_code() == None`. Rows
     /// answered before a timeout struck keep their results — the per-command
     /// policy deadlines bound the wait.
+    ///
+    /// A node that refuses a whole batch (`BATCH_DISABLED`,
+    /// `BATCH_QUEUES_FULL`, a request it cannot read) fails the call with
+    /// its result code, and so do the rows it had not answered.
+    ///
+    /// After the call every row has a record or an error, whether the call
+    /// failed or not. A row that a node left out of an answer that ended
+    /// well has an error with
+    /// [`ClientResultCode::NoResponse`](crate::ClientResultCode::NoResponse).
+    ///
+    /// When a batch is tried again, only the rows that have no answer yet
+    /// are sent again.
+    ///
+    /// The rows travel through the client while the call runs. Dropping the
+    /// returned future before it completes leaves `ops` without them: build
+    /// the operations again before another call.
+    /// The requests on their way are given up, also the ones that
+    /// [`Concurrency::Parallel`](crate::policy::Concurrency::Parallel) sends
+    /// from tasks of their own, and the writes of a transaction that were
+    /// sent are left to its commit or its abort, as writes in doubt.
     ///
     /// # Performance
     ///
@@ -816,15 +931,18 @@ impl Client {
     pub async fn batch(&self, policy: &BatchPolicy, ops: &mut [BatchOperation]) -> Result<()> {
         let policy = self.cluster.resolve_batch(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_keys_from_records(
-                self.cluster.clone(),
-                &policy.base_policy,
-                txn,
-                ops,
-            )
-            .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_keys_from_records(
+                    self.cluster.clone(),
+                    &policy.base_policy,
+                    txn,
+                    ops,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         let executor = BatchExecutor::new(self.cluster.clone());
         executor.execute(policy, ops).await
     }
@@ -873,15 +991,18 @@ impl Client {
 
         let policy = self.cluster.resolve_batch(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_keys_from_records(
-                self.cluster.clone(),
-                &policy.base_policy,
-                txn,
-                ops,
-            )
-            .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_keys_from_records(
+                    self.cluster.clone(),
+                    &policy.base_policy,
+                    txn,
+                    ops,
+                )
+                .await?,
+            ),
+            None => None,
+        };
 
         let hook = Arc::new(crate::batch::BatchHook::new(
             Box::new(move |idx, row| Box::pin(on_row(idx, row))),
@@ -958,10 +1079,13 @@ impl Client {
     pub async fn put(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = WriteCommand::new(
             policy,
             self.cluster.clone(),
@@ -1018,10 +1142,13 @@ impl Client {
     pub async fn add(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command =
             WriteCommand::new(policy, self.cluster.clone(), key, bins, OperationType::Incr);
         command.execute().await
@@ -1068,10 +1195,13 @@ impl Client {
     pub async fn append(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = WriteCommand::new(
             policy,
             self.cluster.clone(),
@@ -1119,10 +1249,13 @@ impl Client {
     pub async fn prepend(&self, policy: &WritePolicy, key: &Key, bins: &[Bin]) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = WriteCommand::new(
             policy,
             self.cluster.clone(),
@@ -1177,10 +1310,13 @@ impl Client {
     pub async fn delete(&self, policy: &WritePolicy, key: &Key) -> Result<bool> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = DeleteCommand::new(policy, self.cluster.clone(), key);
         command.execute().await?;
         Ok(command.existed)
@@ -1225,10 +1361,13 @@ impl Client {
     pub async fn touch(&self, policy: &WritePolicy, key: &Key) -> Result<()> {
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = TouchCommand::new(policy, self.cluster.clone(), key);
         command.execute().await
     }
@@ -1271,9 +1410,10 @@ impl Client {
     pub async fn exists(&self, policy: &ReadPolicy, key: &Key) -> Result<bool> {
         let policy = self.cluster.resolve_read(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            txn.prepare_read(&key.namespace)?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(txn.prepare_read(&key.namespace)?),
+            None => None,
+        };
         let mut command = ExistsCommand::new(policy, self.cluster.clone(), key);
         command.execute().await?;
         Ok(command.exists)
@@ -1347,17 +1487,17 @@ impl Client {
         }
         let policy = self.cluster.resolve_write(policy);
         let policy = policy.as_ref();
-        if let Some(txn) = &policy.base_policy.txn {
-            // Only a write joins the transaction monitor; a read-only operate
-            // is prepared like a get, with no monitor round trip and no write
-            // intent recorded for a key that is not written. As in Java.
-            if ops.iter().any(Operation::is_write) {
+        // Only a write joins the transaction monitor; a read-only operate
+        // is prepared like a get, with no monitor round trip and no write
+        // intent recorded for a key that is not written. As in Java.
+        let _running = match &policy.base_policy.txn {
+            Some(txn) if ops.iter().any(Operation::is_write) => Some(
                 crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                    .await?;
-            } else {
-                txn.prepare_read(&key.namespace)?;
-            }
-        }
+                    .await?,
+            ),
+            Some(txn) => Some(txn.prepare_read(&key.namespace)?),
+            None => None,
+        };
         let mut command = OperateCommand::new(policy, self.cluster.clone(), key, ops);
         command.execute().await?;
         Ok(command.read_command.record.unwrap())
@@ -1627,10 +1767,13 @@ impl Client {
         let policy = policy.as_ref();
         // A UDF call is a write: its key joins the transaction monitor before
         // the call, as a put's does.
-        if let Some(txn) = &policy.base_policy.txn {
-            crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
-                .await?;
-        }
+        let _running = match &policy.base_policy.txn {
+            Some(txn) => Some(
+                crate::txn_monitor::add_key(self.cluster.clone(), &policy.base_policy, txn, key)
+                    .await?,
+            ),
+            None => None,
+        };
         let mut command = ExecuteUdfCommand::new(
             policy,
             self.cluster.clone(),
@@ -1760,7 +1903,7 @@ impl Client {
             tracker.shared(),
         ));
 
-        let sink = QuerySink::Channel(recordset.clone());
+        let sink = QuerySink::Channel(recordset.queue().clone());
         let close_on_exit = CloseSinkOnExit(sink.clone());
         let cluster = self.cluster.clone();
         // A Top-K statement is ranked on every node and merged in the client
@@ -1793,6 +1936,21 @@ impl Client {
     /// stream does not read, so a slow callback backpressures the server
     /// directly. Never block the thread inside it. Invocations run
     /// concurrently — one at a time per node, in parallel across nodes.
+    ///
+    /// Once an invocation has resolved to `false` the callback is not called
+    /// again, with a record or with an error, and a node that has not been
+    /// asked yet is not asked. Because invocations run in parallel across
+    /// nodes, the ones already running for other nodes at that moment still
+    /// run to their end, and one that starts in the same instant, before the
+    /// stop is seen, can still be made: a callback that must not run after
+    /// its own stop keeps a flag and checks it first. A record of such a
+    /// node that was not delivered is not lost: a query from the cursor
+    /// gives it.
+    ///
+    /// A callback that panics has stopped its query the same way. It is not
+    /// called again, not with the error either: on Tokio
+    /// [`wait`](QueryHandle::wait) returns it, and on async-std the panic
+    /// itself is passed on to the task that waits.
     ///
     /// The returned [`QueryHandle`] can [`wait`](QueryHandle::wait) for
     /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
@@ -1938,7 +2096,7 @@ impl Client {
             tracker.shared(),
         ));
 
-        let sink = QuerySink::Channel(recordset.clone());
+        let sink = QuerySink::Channel(recordset.queue().clone());
         let close_on_exit = CloseSinkOnExit(sink.clone());
         let cluster = self.cluster.clone();
         let top_k = Self::top_k_accumulator(&statement);
@@ -2071,7 +2229,7 @@ impl Client {
         // Pump 1: feed the per-record partial results from the server
         // nodes into the Lua input stream. Dropping `input_tx` closes the
         // input stream, which `stream_iterator` reads as end-of-stream.
-        let feed_rs = result_set.clone();
+        let feed_rs = result_set.queue().clone();
         aerospike_rt::spawn(async move {
             let mut records = recordset.into_stream();
             while let Some(item) = records.next().await {
@@ -2093,7 +2251,7 @@ impl Client {
 
         // Pump 2: forward the Lua output values to the ResultSet, then
         // surface any pipeline error and close the set.
-        let out_rs = result_set.clone();
+        let out_rs = result_set.queue().clone();
         aerospike_rt::spawn(async move {
             while let Ok(value) = output_rx.recv().await {
                 if out_rs.push(Ok(value)).await.is_err() {
@@ -2187,6 +2345,7 @@ impl Client {
         let scan = statement.filter().is_none();
 
         let mut last_err: Option<Error> = None;
+        let mut started = false;
         for node in &nodes {
             let mut cmd = ServerCommand::new(
                 node.clone(),
@@ -2195,13 +2354,14 @@ impl Client {
                 task_id,
                 self.cluster.clone(),
             );
-            if let Err(err) = cmd.execute().await {
-                last_err = Some(err);
+            match cmd.execute().await {
+                Ok(()) => started = true,
+                Err(err) => last_err = Some(err),
             }
         }
 
         if let Some(err) = last_err {
-            return Err(err);
+            return Err(Self::background_failure(err, started));
         }
 
         Ok(ExecuteTask::new(self.cluster.clone(), task_id, scan))
@@ -2263,6 +2423,7 @@ impl Client {
         let scan = statement.filter().is_none();
 
         let mut last_err: Option<Error> = None;
+        let mut started = false;
         for node in &nodes {
             let mut cmd = ServerCommand::new_udf(
                 node.clone(),
@@ -2271,16 +2432,28 @@ impl Client {
                 task_id,
                 self.cluster.clone(),
             );
-            if let Err(err) = cmd.execute().await {
-                last_err = Some(err);
+            match cmd.execute().await {
+                Ok(()) => started = true,
+                Err(err) => last_err = Some(err),
             }
         }
 
         if let Some(err) = last_err {
-            return Err(err);
+            return Err(Self::background_failure(err, started));
         }
 
         Ok(ExecuteTask::new(self.cluster.clone(), task_id, scan))
+    }
+
+    /// The error of a background query that a node did not take. The job is
+    /// sent to every node, so when another node took it the job is running
+    /// there and records may change: the error is in doubt, whatever this
+    /// node answered.
+    fn background_failure(mut error: Error, started_elsewhere: bool) -> Error {
+        if started_elsewhere {
+            error.force_in_doubt();
+        }
+        error
     }
 
     async fn execute_query_timeout(
@@ -2350,10 +2523,12 @@ impl Client {
             let mut timed_out = false;
             let mut faulted = false;
             let mut top_k_stopped = false;
+            // A node failed in a way no other round gets past.
+            let mut failed = false;
             {
                 if let Err(e) = tracker.assign_partitions_to_nodes(&cluster, &namespace) {
                     sink.fatal(e).await;
-                    tracker.partition_error();
+                    tracker.round_not_assigned();
                     return;
                 }
 
@@ -2392,6 +2567,9 @@ impl Client {
                         let top_k = top_k.clone();
                         let handle = aerospike_rt::spawn(async move {
                             let permit = semaphore.acquire().await;
+                            // The query may have been stopped while this
+                            // node waited for its turn: it is not asked.
+                            let stopped = !sink.is_active();
                             // QueryCommand handles both filtered queries
                             // and filterless scans — set_query writes
                             // the filter fields conditionally.
@@ -2404,7 +2582,11 @@ impl Client {
                                 top_k,
                                 execute_where,
                             );
-                            let result = cmd.execute().await;
+                            let result = if stopped {
+                                Err(Error::stream_terminated(None))
+                            } else {
+                                cmd.execute().await
+                            };
 
                             drop(permit);
                             // Handed back on every path, error included, so a
@@ -2425,11 +2607,16 @@ impl Client {
                         let outcome = match outcome {
                             Ok(outcome) => outcome,
                             Err(e) => {
-                                // The task died holding its partition set;
-                                // there is nothing to hand back, and so no
-                                // telling which partitions to ask for again.
-                                tracker.rerun_all_partitions();
-                                err_sink.err(Error::client_error(e.to_string())).await;
+                                // The task died: a panic, in the callback
+                                // of the caller or in the client. Another
+                                // round would run the same code on the same
+                                // records, so the query ends here, as it
+                                // does in the Java client when a callback
+                                // throws. Its cursor is not done: what that
+                                // task had not read is still to read.
+                                failed = true;
+                                tracker.partition_error();
+                                err_sink.task_died(Error::client_error(e.to_string())).await;
                                 continue;
                             }
                         };
@@ -2466,9 +2653,21 @@ impl Client {
                                     tracker.partition_error();
                                     err_sink.err(e).await;
                                 }
+                                // The query ends here, with this error, and
+                                // its cursor is not done: the partitions of
+                                // this node were not read to their end.
                                 NodeFailure::Fatal => {
+                                    failed = true;
                                     tracker.partition_error();
-                                    err_sink.err(e).await;
+                                    // The caller gets the node's answer,
+                                    // not the timeout the command loop
+                                    // wraps a `KEY_BUSY` in.
+                                    let e = if matches!(e.kind(), ErrorKind::Timeout) {
+                                        e.into_cause().unwrap_or_else(|e| e)
+                                    } else {
+                                        e
+                                    };
+                                    err_sink.fatal(e).await;
                                 }
                                 // One error to the app, no rows from other
                                 // nodes.
@@ -2490,7 +2689,9 @@ impl Client {
             };
 
             // A stopped Top-K sends no partial rows and runs no next round.
-            if top_k_stopped {
+            // Neither does a query a node failed for good: asking whether
+            // the round is complete would mark the cursor done.
+            if top_k_stopped || failed {
                 return;
             }
 
@@ -2504,7 +2705,13 @@ impl Client {
                     return;
                 }
                 (Ok(_), false) => return,
-                (Err(e), _) => {
+                // The caller stopped the query: running out of rounds or of
+                // time is not its end, and there is no one to tell.
+                (Err(_), false) => {
+                    tracker.partition_error();
+                    return;
+                }
+                (Err(e), true) => {
                     tracker.partition_error();
                     sink.fatal(e).await;
                     return;
@@ -2514,7 +2721,7 @@ impl Client {
 
             if let Some(interval) = sleep_interval {
                 sleep(interval).await;
-                sleep_interval = Some(crate::policy::next_retry_interval(
+                sleep_interval = Some(crate::commands::retry_rules::next_retry_interval(
                     interval,
                     sleep_multiplier,
                 ));
@@ -2669,7 +2876,7 @@ impl Client {
             }
             QuerySink::Callback(ctx) => {
                 for record in records {
-                    if !(ctx.callback)(Ok(record)).await {
+                    if !ctx.call(Ok(record)).await {
                         sink.close();
                         break;
                     }
@@ -2968,7 +3175,7 @@ impl Client {
     /// no bin, type, context or expression. This asynchronous server call
     /// returns before the index is built; wait on the returned task.
     ///
-    /// Requires server 8.1.2+ ([`Version::supports_set_index`]). The server
+    /// Requires server 8.1.2+ ([`Version::supports_set_index`](crate::Version::supports_set_index)). The server
     /// builds it through the sindex framework, so the `sindex-admin` role is
     /// enough — the older `set-config … enable-index=true` route needs
     /// `set-config`. Dropped with [`drop_index`](Self::drop_index) like any
@@ -3041,7 +3248,7 @@ impl Client {
         let mut cmd = String::with_capacity(1024);
         let node = self.cluster.get_random_node()?;
         let node_version = node.version();
-        if node_version >= &Version::new(8, 1, 0, 0) {
+        if node_version.takes_info_commands_of_8_1() {
             cmd.push_str("sindex-create:namespace=");
         } else {
             cmd.push_str("sindex-create:ns=");
@@ -3099,7 +3306,7 @@ impl Client {
 
         if bin_name.is_empty() {
             cmd.push_str(";type=");
-        } else if node_version >= &Version::new(8, 1, 0, 0) {
+        } else if node_version.takes_info_commands_of_8_1() {
             cmd.push_str(";bin=");
             cmd.push_str(bin_name);
             cmd.push_str(";type=");
@@ -3167,7 +3374,7 @@ impl Client {
 
         let mut cmd = String::with_capacity(100);
 
-        if node_version >= &Version::new(8, 1, 0, 0) {
+        if node_version.takes_info_commands_of_8_1() {
             cmd.push_str("sindex-delete:namespace=");
         } else {
             cmd.push_str("sindex-delete:ns=");
@@ -3192,7 +3399,8 @@ impl Client {
     }
 
     /// Sends an info command and turns a non-`ok` response into a server
-    /// error prefixed with `context`. A transport failure on the way
+    /// error prefixed with `context`. A reply that does not hold the command
+    /// is no answer to it and fails too. A transport failure on the way
     /// propagates untouched, as it does in the Java client.
     async fn send_info_cmd(
         &self,
@@ -3202,10 +3410,13 @@ impl Client {
         context: &str,
     ) -> Result<()> {
         let response = node.info(policy, &[cmd]).await?;
-        if let Some(response) = response.get(cmd) {
-            if response != "ok" && !response.is_empty() {
-                return Err(Error::info_command_failure(context, response));
-            }
+        let Some(response) = response.get(cmd) else {
+            return Err(Error::bad_response(format!(
+                "{context}: the reply of the node does not hold the command"
+            )));
+        };
+        if response != "ok" && !response.is_empty() {
+            return Err(Error::info_command_failure(context, response));
         }
 
         Ok(())
@@ -3866,6 +4077,20 @@ impl Client {
     /// to call `commit` again. If the retry finds the server already marked
     /// the transaction roll-forward, it completes the roll and returns
     /// `AlreadyCommitted`.
+    ///
+    /// Dropping the future of `commit` while its mark may have reached the
+    /// server leaves the transaction in that same state, to be committed
+    /// again. Dropped later, while the writes are rolled forward, the
+    /// transaction is committed and its roll is not finished.
+    ///
+    /// A commit whose roll was dropped, or failed with
+    /// `CommitErrorType::RollForwardAbandoned`, is finished by calling
+    /// `commit` again: the call rolls the writes forward, closes the monitor
+    /// and returns `AlreadyCommitted`. Until then the writes the roll did
+    /// not reach stay locked; left alone, the server finishes the roll when
+    /// the transaction expires.
+    ///
+    /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn commit(&self, txn: &Arc<Txn>) -> Result<CommitStatus> {
         self.commit_with_policies(&TxnVerifyPolicy::default(), &TxnRollPolicy::default(), txn)
             .await
@@ -3884,19 +4109,27 @@ impl Client {
         let roll_policy = self.cluster.resolve_txn_roll(roll_policy);
         let roll_policy = roll_policy.as_ref();
 
+        // One commit or abort at a time, and none beside a command of the
+        // transaction: a write that is answered after the roll would be left
+        // as it is. Held until this call is over or its future is dropped.
+        // The tasks of a batch the caller dropped are waited for.
+        let _ending = txn.wait_to_end(roll_policy.batch_policy.base_policy.total_timeout).await?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
-        match txn.state() {
-            TxnState::Open => {
+        match commit_plan(txn.state(), txn.end_finished()) {
+            CommitPlan::Verify => {
                 tr.verify(verify_policy, roll_policy).await?;
                 tr.commit(roll_policy).await
             }
             // A verified transaction goes straight to the roll-forward mark.
             // That is also the only recovery path after an in-doubt commit
             // failure: the verify already passed, so the commit is retried.
-            TxnState::Verified | TxnState::CommitFailed => tr.commit(roll_policy).await,
-            TxnState::Committed => Ok(CommitStatus::AlreadyCommitted),
-            TxnState::Aborted => Err(Error::server_error_with_message(
+            CommitPlan::Mark => tr.commit(roll_policy).await,
+            // The mark is behind: a commit whose roll failed or was dropped
+            // goes on with it.
+            CommitPlan::FinishRoll => tr.finish_commit(roll_policy).await,
+            CommitPlan::AlreadyCommitted => Ok(CommitStatus::AlreadyCommitted),
+            CommitPlan::RefuseAborted => Err(Error::server_error_with_message(
                 ResultCode::MrtAborted,
                 "Transaction already aborted",
             )),
@@ -3916,8 +4149,16 @@ impl Client {
     /// could discard writes it is committing. Retry [`commit`](Self::commit)
     /// instead.
     ///
+    /// An abort whose future was dropped, or that returned
+    /// `AbortStatus::RollBackAbandoned` or `CloseAbandoned`, is finished by
+    /// calling `abort` again: the call rolls the writes back, closes the
+    /// monitor and returns `AlreadyAborted`. Left alone, the server rolls
+    /// the writes back when the transaction expires.
+    ///
     /// # Arguments
     /// * `txn` - The transaction to abort (wrapped in `Arc`).
+    ///
+    /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn abort(&self, txn: &Arc<Txn>) -> Result<AbortStatus> {
         self.abort_with_policy(&TxnRollPolicy::default(), txn).await
     }
@@ -3932,21 +4173,30 @@ impl Client {
         let roll_policy = self.cluster.resolve_txn_roll(roll_policy);
         let roll_policy = roll_policy.as_ref();
 
+        // As for a commit: one at a time, and none beside a command.
+        let _ending = txn.wait_to_end(roll_policy.batch_policy.base_policy.total_timeout).await?;
         let mut tr = TxnRoll::new(self.cluster.clone(), txn.clone());
 
-        match txn.state() {
-            TxnState::Open | TxnState::Verified => tr.abort(roll_policy).await,
+        match abort_plan(txn.state(), txn.end_finished()) {
+            AbortPlan::RollBack => tr.abort(roll_policy).await,
             // The roll-forward mark may have reached the server: rolling back
             // now could discard writes it is committing. Only a commit retry
             // can resolve the transaction from here.
-            TxnState::CommitFailed => {
+            AbortPlan::RefuseCommitFailed => {
                 Err(Error::txn_failed(crate::txn::COMMIT_FAILED_ABORT_MESSAGE))
             }
-            TxnState::Committed => Err(Error::server_error_with_message(
+            AbortPlan::RefuseCommitted => Err(Error::server_error_with_message(
                 ResultCode::MrtCommitted,
                 "Transaction already committed",
             )),
-            TxnState::Aborted => Ok(AbortStatus::AlreadyAborted),
+            // An abort whose roll failed or was dropped goes on with it.
+            AbortPlan::FinishRollBack => {
+                Ok(match tr.abort(roll_policy).await? {
+                    AbortStatus::Ok => AbortStatus::AlreadyAborted,
+                    left => left,
+                })
+            }
+            AbortPlan::AlreadyAborted => Ok(AbortStatus::AlreadyAborted),
         }
     }
 }
@@ -4103,6 +4353,70 @@ mod top_k_execution_tests {
         );
     }
 
+    /// The node's own code decides, under the wrapper of the command loop
+    /// or without it: the codes the Java client goes on after, and no
+    /// other.
+    #[test]
+    fn a_query_goes_on_after_the_codes_the_java_client_goes_on_after() {
+        for rc in [
+            ResultCode::Timeout,
+            ResultCode::IndexNotFound,
+            ResultCode::IndexNotReadable,
+            ResultCode::PartitionUnavailable,
+        ] {
+            assert_eq!(NodeFailure::classify(false, false, &server(rc)), NodeFailure::Retry);
+            assert_eq!(
+                NodeFailure::classify(false, false, &wrapped(server(rc))),
+                NodeFailure::Retry
+            );
+        }
+        for rc in [
+            ResultCode::DeviceOverload,
+            ResultCode::KeyBusy,
+            ResultCode::ParameterError,
+        ] {
+            assert_eq!(NodeFailure::classify(false, false, &server(rc)), NodeFailure::Fatal);
+            assert_eq!(
+                NodeFailure::classify(false, false, &wrapped(server(rc))),
+                NodeFailure::Fatal
+            );
+            assert_eq!(
+                NodeFailure::classify(true, false, &wrapped(server(rc))),
+                NodeFailure::TopKStopped
+            );
+        }
+        // A Top-K goes on after no code of a server, its timeout included:
+        // that one comes as a lost reply, and ends it either way.
+        for reply_lost in [true, false] {
+            assert_eq!(
+                NodeFailure::classify(true, reply_lost, &wrapped(server(ResultCode::Timeout))),
+                NodeFailure::TopKStopped
+            );
+        }
+        assert_eq!(
+            NodeFailure::classify(true, false, &server(ResultCode::IndexNotFound)),
+            NodeFailure::TopKStopped
+        );
+    }
+
+    #[test]
+    fn the_codes_another_round_follows() {
+        for code in 0..=255u8 {
+            let code = ResultCode::from(code);
+            assert_eq!(
+                NodeFailure::another_round_after(code),
+                [
+                    ResultCode::Timeout,
+                    ResultCode::PartitionUnavailable,
+                    ResultCode::IndexNotFound,
+                    ResultCode::IndexNotReadable
+                ]
+                .contains(&code),
+                "{code:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_new_node_partition_set_has_not_lost_a_reply() {
         assert!(!node_partitions(crate::Version::default()).top_k_reply_lost);
@@ -4123,7 +4437,7 @@ mod top_k_execution_tests {
         ] {
             accumulator.accept(record, lut);
         }
-        let sink = QuerySink::Channel(rs.clone());
+        let sink = QuerySink::Channel(rs.queue().clone());
         block_on(Client::push_top_k_results(accumulator.take_results(), &sink));
 
         assert_eq!(scores(close_and_drain(&rs)), vec![9, 5]);
@@ -4136,7 +4450,7 @@ mod top_k_execution_tests {
         let mut accumulator = TopKAccumulator::new(stmt.order_by, 10);
         accumulator.accept(record(1, 9), 100); // stale but better ranked
         accumulator.accept(record(1, 1), 200); // later update
-        let sink = QuerySink::Channel(rs.clone());
+        let sink = QuerySink::Channel(rs.queue().clone());
         block_on(Client::push_top_k_results(accumulator.take_results(), &sink));
 
         assert_eq!(scores(close_and_drain(&rs)), vec![1]);
@@ -4145,7 +4459,7 @@ mod top_k_execution_tests {
     #[test]
     fn empty_results_push_nothing() {
         let rs = empty_recordset();
-        let sink = QuerySink::Channel(rs.clone());
+        let sink = QuerySink::Channel(rs.queue().clone());
         block_on(Client::push_top_k_results(Vec::new(), &sink));
         assert!(close_and_drain(&rs).is_empty());
     }

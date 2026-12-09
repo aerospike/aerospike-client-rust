@@ -59,6 +59,26 @@ mod serialization;
 mod server_error;
 mod string;
 mod task;
+// The fake nodes these tests drive are tokio listeners and tasks.
+#[cfg(feature = "rt-tokio")]
+mod retry_steps;
+#[cfg(feature = "rt-tokio")]
+mod error_steps;
+#[cfg(feature = "rt-tokio")]
+mod version_steps;
+#[cfg(feature = "rt-tokio")]
+mod txn_steps;
+#[cfg(feature = "rt-tokio")]
+mod query_steps;
+#[cfg(feature = "rt-tokio")]
+mod top_k_steps;
+#[cfg(feature = "rt-tokio")]
+mod batch_steps;
+#[cfg(feature = "rt-tokio")]
+mod drop_steps;
+// The fake nodes these tests drive are tokio listeners and tasks.
+#[cfg(feature = "rt-tokio")]
+mod tend_steps;
 mod truncate;
 mod txn;
 mod udf;

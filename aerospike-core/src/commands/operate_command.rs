@@ -102,6 +102,10 @@ impl Command for OperateCommand<'_> {
         self.read_command.is_write
     }
 
+    fn on_in_doubt(&self) {
+        self.read_command.on_in_doubt();
+    }
+
     fn get_node(&mut self) -> Result<Arc<Node>> {
         self.read_command.get_node()
     }

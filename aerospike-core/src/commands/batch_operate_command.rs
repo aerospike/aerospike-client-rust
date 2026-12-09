@@ -20,15 +20,18 @@ use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
 
+use crate::batch::row_rules::{self, Carry, Message, Place};
 use crate::batch::BatchOperation;
 use crate::batch::BatchRecordIndex;
 use crate::cluster::partition::Partition;
 use crate::cluster::{Cluster, Node};
+use crate::commands::error_rules::{self, Answer};
+use crate::commands::retry_rules::{self, Budget, Left, Next, Stop};
 use crate::commands::StreamCommand;
 use crate::commands::{self, buffer};
 use crate::errors::{Error, ErrorKind, Result};
 use crate::net::{BufferedConn, Connection};
-use crate::policy::{next_retry_interval, BatchPolicy, Policy, Replica};
+use crate::policy::{BatchPolicy, Policy, Replica};
 use crate::{value, Record, ResultCode, Value};
 use aerospike_rt::sleep;
 use aerospike_rt::time::Duration;
@@ -41,8 +44,9 @@ enum RowParse {
     /// A row with its record, or a per-row outcome the server explains in the
     /// record header itself (`KEY_NOT_FOUND`, `FILTERED_OUT`, a UDF failure).
     Record(BatchRecordIndex),
-    /// A row the server rejected. It lands on that row's `BatchRecord`;
-    /// `last` means it also closed the response stream.
+    /// A row the server rejected. It lands on that row's `BatchRecord`.
+    /// `last`: it is the last message of the answer and names no row, the
+    /// server rejected the batch.
     Error {
         index: u32,
         rc: ResultCode,
@@ -58,6 +62,34 @@ type IndexedOp = (BatchOperation, usize);
 /// pairs, plus one `(node, range)` for every command that has to be sent.
 type NodeGroups = (Vec<IndexedOp>, Vec<(Arc<Node>, std::ops::Range<usize>)>);
 
+/// The writes of a transaction that a batch command has sent and that have
+/// no outcome the command has handed on yet. A command that runs to its end
+/// tells the transaction itself which of them are in doubt, and empties
+/// this. A command whose future is dropped before that cannot, so this tells
+/// the transaction of all of them: nobody else will, and a write the commit
+/// or the abort does not know of is left as it is.
+struct OnTheWire {
+    txn: Option<Arc<crate::txn::Txn>>,
+    keys: Vec<crate::Key>,
+}
+
+impl OnTheWire {
+    /// The command is over, or has its rows back.
+    fn over(&mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Drop for OnTheWire {
+    fn drop(&mut self) {
+        if let Some(txn) = &self.txn {
+            for key in &self.keys {
+                txn.on_write_in_doubt(key);
+            }
+        }
+    }
+}
+
 pub struct BatchOperateCommand {
     policy: BatchPolicy,
     pub node: Arc<Node>,
@@ -72,6 +104,15 @@ pub struct BatchOperateCommand {
     /// not the loop, so the whole-command deadline can mark the rows with the
     /// same in-doubt rule as every other terminal failure.
     commands_sent: u32,
+    /// The writes of a transaction this command has sent, for the case that
+    /// its future is dropped.
+    on_the_wire: OnTheWire,
+    /// The tries made so far and what the last one failed with, each try's
+    /// failure chained on the one before. On the command for the same
+    /// reason: when the whole-command deadline ends the loop from outside,
+    /// the error still says how many tries were made and why they failed.
+    tries: u32,
+    last_err: Option<Error>,
     /// `batch_foreach`'s per-row hook, fired as each row's result lands.
     hook: Option<Arc<crate::batch::BatchHook>>,
 }
@@ -88,6 +129,9 @@ impl BatchOperateCommand {
             batch_ops,
             terminal_error: None,
             commands_sent: 0,
+            on_the_wire: OnTheWire { txn: None, keys: Vec::new() },
+            tries: 0,
+            last_err: None,
             hook: None,
         }
     }
@@ -111,6 +155,9 @@ impl BatchOperateCommand {
                 self.execute_command(cluster.clone()),
             )
             .await;
+            // The rows are back with the command: what is in doubt is said
+            // below and by the loop, row by row.
+            self.on_the_wire.over();
             if let Ok(res) = res {
                 res?;
             } else {
@@ -123,14 +170,24 @@ impl BatchOperateCommand {
                 cluster.incr_total_timeout_exceeded();
                 let is_write = self.is_write();
                 let commands_sent = self.commands_sent;
+                let node_addr = self.node.to_string();
+                let last_err = self.last_err.take();
+                // Cut off in the middle of a try, the last request has no
+                // answer; between tries, the last try's failure is the answer.
+                let last = Answer::Nothing;
                 self.set_terminal_error(
-                    Error::timeout(format!("Command timed out after {total_ms} ms")),
+                    Error::timeout(format!("Command timed out after {total_ms} ms"))
+                        .chain_cause(last_err)
+                        .with_retry_context(self.tries, Some(&node_addr), Vec::new()),
                     is_write,
                     commands_sent,
+                    last,
                 );
             }
         } else {
-            self.execute_command(cluster).await?;
+            let res = self.execute_command(cluster).await;
+            self.on_the_wire.over();
+            res?;
         }
         Ok(self)
     }
@@ -147,19 +204,21 @@ impl BatchOperateCommand {
     /// returns `Ok`, so the rows survive for the executor; an `Err` here means
     /// the command could not be prepared at all.
     pub async fn execute_command(&mut self, cluster: Arc<Cluster>) -> Result<()> {
-        let mut iterations: usize = 0;
-        let mut last_err: Option<Error> = None;
         let node_addr = self.node.to_string();
 
         // set timeout outside the loop
         let deadline = self.policy.deadline();
-        // Retry backoff: sleep interval grows by `sleep_multiplier` after each
-        // retry sleep (matching Go). A multiplier <= 1.0 keeps it constant.
-        let sleep_multiplier = self.policy.sleep_multiplier();
-        let mut sleep_interval = self.policy.sleep_between_retries();
-        // Consecutive waits spent on an empty connection pool while a
-        // background task opens a connection (not part of the retry budget).
-        let mut pool_empty_waits: usize = 0;
+        // The tries, the sleeps between them and the waits for a connection,
+        // by the rules the single-record loop runs on (`retry_rules`): one
+        // try and `max_retries` more, like Java (max_retries == 0 means a
+        // single attempt, not unbounded retries), a sleep that grows by
+        // `sleep_multiplier` (matching Go) and is not started when it would
+        // end after the deadline.
+        let mut budget = Budget::new(
+            self.policy.max_retries(),
+            self.policy.sleep_between_retries(),
+            self.policy.sleep_multiplier(),
+        );
 
         let is_write = self.is_write();
 
@@ -197,9 +256,75 @@ impl BatchOperateCommand {
             if self.hook.as_ref().is_some_and(|h| !h.is_active()) {
                 return Ok(());
             }
-            let retry_err = if iterations == 0 || same_node_retry {
-                // First attempt, and every retry for non-sequence replicas:
-                // the whole group goes to the originally selected node.
+
+            let stop = match budget.next(true, Left::now(deadline)) {
+                Next::Try => None,
+                Next::Retry { sleep: interval } => {
+                    // With no sleep, other tasks still get the thread.
+                    match interval {
+                        Some(interval) => sleep(interval).await,
+                        None => aerospike_rt::task::yield_now().await,
+                    }
+                    None
+                }
+                Next::Stop(stop) => Some(stop),
+            };
+            // A try starts unless the budget is spent or the deadline has
+            // passed, during the sleep or before it.
+            let stop = match stop {
+                None if budget.begin(Left::now(deadline)) => None,
+                None => Some(Stop::Deadline),
+                stop => stop,
+            };
+            if let Some(stop) = stop {
+                if sampled.unwrap_or(false) {
+                    self.node.metrics().incr_transaction_error();
+                }
+                let tries = budget.tries();
+                let err = if stop == Stop::Retries {
+                    cluster.incr_max_retries_exceeded();
+                    Error::max_retries_exceeded(format!("Timeout after {tries} tries"))
+                } else {
+                    cluster.incr_total_timeout_exceeded();
+                    Error::timeout(format!("Command timed out after {tries} tries"))
+                };
+                let last_err = self.last_err.take();
+                let last = last_err.as_ref().map_or(Answer::Nothing, Error::answer);
+                self.set_terminal_error(
+                    err.chain_cause(last_err)
+                        .with_retry_context(budget.tries_u32(), Some(&node_addr), Vec::new()),
+                    is_write,
+                    self.commands_sent,
+                    last,
+                );
+                return Ok(());
+            }
+            self.tries = budget.tries_u32();
+
+            // A row that has its outcome is not sent again: its write would
+            // be applied twice, and the answer the caller was given replaced.
+            let any_settled =
+                budget.tries() > 1 && self.batch_ops.iter().any(|(op, _)| op.has_outcome());
+            let carry = row_rules::carry(budget.tries() == 1, same_node_retry, any_settled);
+            // From the first try on, a caller that drops the batch leaves
+            // the writes of a transaction in doubt.
+            if self.on_the_wire.keys.is_empty() {
+                if let Some(txn) = &self.policy.base_policy.txn {
+                    self.on_the_wire = OnTheWire {
+                        txn: Some(txn.clone()),
+                        keys: self
+                            .batch_ops
+                            .iter()
+                            .filter(|(op, _)| op.has_write() && !op.has_outcome())
+                            .map(|(op, _)| op.key().clone())
+                            .collect(),
+                    };
+                }
+            }
+            let retry_err = if carry == Carry::Whole {
+                // First attempt, and every retry for non-sequence replicas
+                // that has no answered row to leave out: the whole group
+                // goes to the originally selected node.
                 match Self::request_group(
                     &mut self.batch_ops,
                     &self.policy,
@@ -216,7 +341,8 @@ impl BatchOperateCommand {
                 {
                     Ok(res) => res,
                     Err(err) => {
-                        self.set_terminal_error(err, is_write, self.commands_sent);
+                        let last = err.answer();
+                        self.set_terminal_error(err, is_write, self.commands_sent, last);
                         return Ok(());
                     }
                 }
@@ -231,11 +357,17 @@ impl BatchOperateCommand {
                 // Route every row this round. A row that already carries a
                 // result is settled — answered on an earlier attempt, or
                 // stranded on an earlier retry — and is not routed again.
+                // For non-sequence replicas the rows that are left go to
+                // the originally selected node again.
                 let mut routed: Vec<Option<Arc<Node>>> = Vec::with_capacity(self.batch_ops.len());
                 let mut route_err: Option<Error> = None;
                 for (op, _) in &self.batch_ops {
-                    if op.batch_record().result_code().is_some() {
+                    if op.has_outcome() {
                         routed.push(None);
+                        continue;
+                    }
+                    if same_node_retry {
+                        routed.push(Some(self.node.clone()));
                         continue;
                     }
                     // Borrow the key: `key()` clones two Strings per call.
@@ -278,11 +410,14 @@ impl BatchOperateCommand {
                 let (regrouped, ranges) =
                     Self::regroup_for_retry(std::mem::take(&mut self.batch_ops), routed);
                 self.batch_ops = regrouped;
+                // With no row left to send and none that could not be
+                // routed, every row has its outcome: the command is done.
                 if ranges.is_empty() {
                     if let Some(err) = route_err {
-                        self.set_terminal_error(err, is_write, self.commands_sent);
+                        let last = err.answer();
+                        self.set_terminal_error(err, is_write, self.commands_sent, last);
+                        return Ok(());
                     }
-                    return Ok(());
                 }
 
                 // Run every group this round even if one fails (Java's
@@ -309,7 +444,8 @@ impl BatchOperateCommand {
                         }
                         Ok(None) => (),
                         Err(err) => {
-                            self.set_terminal_error(err, is_write, self.commands_sent);
+                            let last = err.answer();
+                            self.set_terminal_error(err, is_write, self.commands_sent, last);
                             return Ok(());
                         }
                     }
@@ -322,9 +458,9 @@ impl BatchOperateCommand {
                 // connection: it consumes neither the retry budget nor the
                 // retry metrics, and is not chained into the error history
                 // (thousands of waits must not build a thousand-deep chain).
-                // Bounded by the outer total-timeout wrapper and the wait cap.
-                if e.is_pool_empty() && pool_empty_waits < commands::POOL_EMPTY_MAX_WAITS {
-                    pool_empty_waits += 1;
+                // Bounded by the deadline and the wait cap.
+                if e.is_pool_empty() && budget.wait_for_connection() {
+                    self.tries = budget.tries_u32();
                     sleep(commands::POOL_EMPTY_WAIT).await;
                     continue;
                 }
@@ -334,18 +470,45 @@ impl BatchOperateCommand {
                 // (a client timeout under Linearize must re-read the same
                 // replica).
                 sequence_ap += 1;
-                if !matches!(
-                    self.policy.base_policy.read_mode_sc,
-                    crate::policy::ReadModeSc::Linearize
-                ) || e.client_result_code() == Some(crate::ClientResultCode::ServerNotAvailable)
-                {
+                if row_rules::advance_sc(
+                    matches!(
+                        self.policy.base_policy.read_mode_sc,
+                        crate::policy::ReadModeSc::Linearize
+                    ),
+                    e.client_result_code() == Some(crate::ClientResultCode::ServerNotAvailable),
+                ) {
                     sequence_sc += 1;
                 }
-                last_err = Some(e.chain_cause(last_err));
+                // The failures of the last tries, newest first: no more than
+                // `MOST_FAILURES`, however many tries the call makes.
+                self.last_err = Some(
+                    e.set_in_doubt(is_write, self.commands_sent)
+                        .chain_cause(self.last_err.take())
+                        .keep_causes(retry_rules::MOST_FAILURES - 1),
+                );
                 if sampled.unwrap_or(false) {
                     self.node.metrics().incr_transaction_retry();
                 }
             } else {
+                // Every answer ended well. A row the answers left out is
+                // not a success: it says that the node gave no answer for
+                // it. It writes in doubt when an earlier request carried it
+                // too, like a row answered with a result code.
+                let node = (budget.tries() == 1 || same_node_retry).then_some(&node_addr);
+                let commands_sent = self.commands_sent;
+                for (op, _) in &mut self.batch_ops {
+                    if op.has_outcome() {
+                        continue;
+                    }
+                    let mut row_error = Error::no_response(node);
+                    if error_rules::row_in_doubt(op.has_write(), commands_sent) {
+                        row_error.force_in_doubt();
+                        if let Some(txn) = &self.policy.base_policy.txn {
+                            txn.on_write_in_doubt(op.key());
+                        }
+                    }
+                    op.set_error(row_error);
+                }
                 // command has completed successfully. Record per-command-type
                 // latency and the final per-record result codes, then exit.
                 if sampled.unwrap_or(false) {
@@ -363,60 +526,6 @@ impl BatchOperateCommand {
                     }
                 }
                 return Ok(());
-            }
-
-            iterations += 1;
-
-            // Retry budget exhausted: max_retries + 1 total attempts, like
-            // Java and the single-command path (max_retries == 0 means a
-            // single attempt, not unbounded retries).
-            if iterations > self.policy.max_retries() {
-                if sampled.unwrap_or(false) {
-                    self.node.metrics().incr_transaction_error();
-                }
-                cluster.incr_max_retries_exceeded();
-                let u32_iters = if iterations > u32::MAX as usize {
-                    u32::MAX
-                } else {
-                    iterations as u32
-                };
-                self.set_terminal_error(
-                    Error::max_retries_exceeded(format!("Timeout after {iterations} tries"))
-                        .chain_cause(last_err)
-                        .with_retry_context(u32_iters, Some(&node_addr), Vec::new()),
-                    is_write,
-                    self.commands_sent,
-                );
-                return Ok(());
-            }
-
-            // Sleep before trying again, after the first iteration
-            if let Some(interval) = sleep_interval {
-                sleep(interval).await;
-                sleep_interval = Some(next_retry_interval(interval, sleep_multiplier));
-            }
-
-            // check for command timeout
-            if let Some(deadline) = deadline {
-                if Instant::now() > deadline {
-                    if sampled.unwrap_or(false) {
-                        self.node.metrics().incr_transaction_error();
-                    }
-                    cluster.incr_total_timeout_exceeded();
-                    let u32_iters = if iterations > u32::MAX as usize {
-                        u32::MAX
-                    } else {
-                        iterations as u32
-                    };
-                    self.set_terminal_error(
-                        Error::timeout(format!("Command timed out after {iterations} tries"))
-                            .chain_cause(last_err)
-                            .with_retry_context(u32_iters, Some(&node_addr), Vec::new()),
-                        is_write,
-                        self.commands_sent,
-                    );
-                    return Ok(());
-                }
             }
         }
     }
@@ -474,7 +583,7 @@ impl BatchOperateCommand {
             if let Some(b) = bucket {
                 buckets[b].1.push(pair);
             } else {
-                if pair.0.batch_record().result_code().is_none() {
+                if !pair.0.has_outcome() {
                     pair.0
                         .set_error(Error::server_error_bare(ResultCode::PartitionUnavailable));
                 }
@@ -495,8 +604,17 @@ impl BatchOperateCommand {
         (regrouped, ranges)
     }
 
-    fn set_terminal_error(&mut self, err: Error, is_write: bool, commands_sent: u32) {
-        let err = err.set_in_doubt(is_write, commands_sent);
+    /// Ends the command with `err`. `last` is what the server said to the
+    /// last try, which decides with the count of requests sent whether a
+    /// write row left unanswered may have been applied.
+    fn set_terminal_error(
+        &mut self,
+        err: Error,
+        is_write: bool,
+        commands_sent: u32,
+        last: Answer,
+    ) {
+        let err = err.set_in_doubt_after(is_write, commands_sent, last);
         self.mark_rows_unanswered(&err);
         self.terminal_error = Some(err);
     }
@@ -626,7 +744,10 @@ impl BatchOperateCommand {
                 .map_err(|_| Error::client_error("Failed to compress send buffer"))?;
         }
 
-        conn.set_socket_timeout(deadline, policy.socket_timeout());
+        conn.set_socket_timeout(
+            deadline,
+            retry_rules::try_timeout(policy.socket_timeout(), Left::now(deadline)),
+        );
         conn.set_timeout_delay(true, policy.timeout_delay());
 
         // Send command.
@@ -678,6 +799,16 @@ impl BatchOperateCommand {
             }
         }
         if let Err(err) = parse_outcome {
+            if conn.refused_unread() {
+                // The server refused the connection in place of reading
+                // from it: no row was applied. The try ends as one whose
+                // request did not leave.
+                *commands_sent -= 1;
+                conn.invalidate();
+                debug!("Node {node}: {err}");
+                node.incr_error_rate();
+                return Ok(Some(err));
+            }
             // close the connection
             // cancelling/closing the batch/multi commands will return an error, which will
             // close the connection to throw away its data and signal the server about the
@@ -720,6 +851,9 @@ impl BatchOperateCommand {
                     let batch_op = batch_ops
                         .get_mut(batch_record.batch_index)
                         .ok_or_else(|| Error::bad_response("batch row index out of range"))?;
+                    if row_rules::place(batch_op.0.has_outcome()) == Place::Twice {
+                        return Err(Error::bad_response("batch row answered twice"));
+                    }
 
                     // Update transaction state with version info
                     if let Some(txn) = txn {
@@ -738,11 +872,21 @@ impl BatchOperateCommand {
                         // failed, with the server's explanation and the node
                         // that answered on its error, and whatever record came
                         // with it (a UDF's FAILURE bin) kept beside it.
-                        batch_op.0.set_error(Error::server_error(
+                        // The answer is to this request: a write that an
+                        // earlier request of the batch carried too may have
+                        // been applied by that one.
+                        let mut row_error = Error::server_error(
                             batch_record.result_code,
                             node_label,
                             batch_record.error_detail,
-                        ));
+                        );
+                        if error_rules::row_in_doubt(batch_op.0.has_write(), commands_sent) {
+                            row_error.force_in_doubt();
+                            if let Some(txn) = txn {
+                                txn.on_write_in_doubt(batch_op.0.key());
+                            }
+                        }
+                        batch_op.0.set_error(row_error);
                         batch_op.0.record_mut().record = batch_record.record;
                     }
                     // Fire as the row lands; `false` (or a cancelled batch)
@@ -763,25 +907,34 @@ impl BatchOperateCommand {
                     last,
                     detail,
                 } => {
+                    // The node refused the whole batch: no row is named, and
+                    // the rows it had not answered fail with this code
+                    // (Java and Go throw here too).
+                    if last {
+                        return Err(Error::server_error(rc, node_label, detail));
+                    }
                     let batch_op = batch_ops
                         .get_mut(index as usize)
                         .ok_or_else(|| Error::bad_response("batch row index out of range"))?;
+                    if row_rules::place(batch_op.0.has_outcome()) == Place::Twice {
+                        return Err(Error::bad_response("batch row answered twice"));
+                    }
                     // In-doubt mirrors Java's `Command.batchInDoubt`: a row
                     // error in this response is definitive for this attempt,
                     // so a write is only in doubt when an earlier attempt was
-                    // also sent. A `last` row additionally ends the stream.
+                    // also sent.
                     let mut row_error = Error::server_error(rc, node_label, detail);
-                    if batch_op.0.has_write() && commands_sent > 1 {
+                    if error_rules::row_in_doubt(batch_op.0.has_write(), commands_sent) {
                         row_error.force_in_doubt();
+                        if let Some(txn) = txn {
+                            txn.on_write_in_doubt(batch_op.0.key());
+                        }
                     }
                     batch_op.0.set_error(row_error);
                     if let Some(hook) = hook {
                         if !hook.fire(batch_op.1, batch_op.0.batch_record()).await {
                             return Err(Error::stream_terminated(None));
                         }
-                    }
-                    if last {
-                        return Ok(false);
                     }
                 }
             }
@@ -791,41 +944,47 @@ impl BatchOperateCommand {
 
     async fn parse_record(conn: &mut BufferedConn<'_>) -> Result<RowParse> {
         // if cmd is the end marker of the response, do not proceed further
-        let info3 = conn.buffer().read_u8(Some(3));
+        let info3 = conn.buffer().read_u8(Some(3))?;
         let last_record = info3 & commands::buffer::INFO3_LAST == commands::buffer::INFO3_LAST;
 
         // Read at offset 14 (the batch response reuses the transaction-ttl
         // slot for the row index). The success path re-reads an index from the
         // sequential header below; keep them separate so the row-error path
         // reports exactly the index it always has.
-        let row_index = conn.buffer().read_u32(Some(14));
-        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5)));
+        let row_index = conn.buffer().read_u32(Some(14))?;
+        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5))?);
 
         // A row error still has a body, and that body is where the server puts
         // its explanation (subcode/message, as a field). Parsing it is what
         // lets the detail reach the BatchRecord — returning here, as this used
         // to, discarded it and left those bytes for the next header read.
+        let message = row_rules::message(last_record, result_code == ResultCode::Ok);
+        // The end marker carries no body, so nothing to parse past the header.
+        if message == Message::End {
+            return Ok(RowParse::End);
+        }
+        // A last message with a result code is the node refusing the batch,
+        // whatever the code.
         let row_error = match result_code {
             ResultCode::Ok
             | ResultCode::UdfBadResponse // UDF errors will have a body that needs to be parsed
             | ResultCode::KeyNotFoundError
-            | ResultCode::FilteredOut => None,
+            | ResultCode::FilteredOut
+                if message == Message::Row =>
+            {
+                None
+            }
             rc => Some(rc),
         };
 
-        // The end marker carries no body, so nothing to parse past the header.
-        if last_record && row_error.is_none() {
-            return Ok(RowParse::End);
-        }
-
         let found_key = matches!(result_code, ResultCode::Ok | ResultCode::UdfBadResponse);
 
-        conn.buffer().skip(6);
-        let generation = conn.buffer().read_u32(None);
-        let expiration = conn.buffer().read_u32(None);
-        let batch_index = conn.buffer().read_u32(None);
-        let field_count = conn.buffer().read_u16(None) as usize; // almost certainly 0
-        let op_count = conn.buffer().read_u16(None) as usize;
+        conn.buffer().skip(6)?;
+        let generation = conn.buffer().read_u32(None)?;
+        let expiration = conn.buffer().read_u32(None)?;
+        let batch_index = conn.buffer().read_u32(None)?;
+        let field_count = conn.buffer().read_u16(None)? as usize; // almost certainly 0
+        let op_count = conn.buffer().read_u16(None)? as usize;
 
         let (key, _, version, error_detail) =
             StreamCommand::parse_key_and_version(conn, field_count).await?;
@@ -835,16 +994,16 @@ impl BatchOperateCommand {
             // the stream expects it to.
             for _ in 0..op_count {
                 conn.read_buffer(8).await?;
-                let op_size = conn.buffer().read_u32(None) as usize;
-                conn.buffer().skip(4);
+                let op_size = conn.buffer().read_u32(None)? as usize;
+                conn.buffer().skip(4)?;
                 let remaining = op_size.saturating_sub(4);
                 conn.read_buffer(remaining).await?;
-                conn.buffer().skip(remaining);
+                conn.buffer().skip(remaining)?;
             }
             return Ok(RowParse::Error {
                 index: row_index,
                 rc,
-                last: last_record,
+                last: message == Message::Refused,
                 detail: error_detail,
             });
         }
@@ -855,11 +1014,11 @@ impl BatchOperateCommand {
 
             for _ in 0..op_count {
                 conn.read_buffer(8).await?;
-                let op_size = conn.buffer().read_u32(None) as usize;
-                conn.buffer().skip(1);
-                let particle_type = conn.buffer().read_u8(None);
-                conn.buffer().skip(1);
-                let name_size = conn.buffer().read_u8(None) as usize;
+                let op_size = conn.buffer().read_u32(None)? as usize;
+                conn.buffer().skip(1)?;
+                let particle_type = conn.buffer().read_u8(None)?;
+                conn.buffer().skip(1)?;
+                let name_size = conn.buffer().read_u8(None)? as usize;
                 conn.read_buffer(name_size).await?;
                 let name = conn.buffer().read_str(name_size)?;
                 let particle_bytes_size = op_size
@@ -934,7 +1093,7 @@ impl BatchOperateCommand {
             conn.set_limit_header(8)?;
             conn.read_buffer(8).await?;
 
-            let proto = conn.buffer().read_u64(Some(0));
+            let proto = conn.buffer().read_u64(Some(0))?;
             let msg_type = ((proto >> 48) & 0xFF) as u8;
             let size = (proto & 0x0000_FFFF_FFFF_FFFF) as usize;
 
@@ -946,7 +1105,7 @@ impl BatchOperateCommand {
 
                 // Read the 8-byte uncompressed size
                 conn.read_buffer(8).await?;
-                let uncompressed_size = conn.buffer().read_u64(Some(0)) as usize;
+                let uncompressed_size = conn.buffer().read_u64(Some(0))? as usize;
                 if uncompressed_size > crate::commands::buffer::MAX_BUFFER_SIZE {
                     return Err(Error::bad_response(format!(
                         "declared uncompressed size {uncompressed_size} exceeds the buffer limit"
@@ -1072,7 +1231,7 @@ mod tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(crate::cluster::node::OpeningCount::new(0)),
             None,
         ))
     }
@@ -1093,6 +1252,72 @@ mod tests {
 
     fn indices(v: &[IndexedOp]) -> Vec<usize> {
         v.iter().map(|(_, i)| *i).collect()
+    }
+
+    /// One row of a batch reply: the 22 bytes of its header, then its body.
+    fn row(result_code: u8, info3: u8, index: u32, counts: (u16, u16), body: &[u8]) -> Vec<u8> {
+        let mut row = vec![22, 0, 0, info3, 0, result_code];
+        row.extend(3u32.to_be_bytes()); // generation
+        row.extend(0u32.to_be_bytes()); // expiration
+        row.extend(index.to_be_bytes());
+        row.extend(counts.0.to_be_bytes()); // fields
+        row.extend(counts.1.to_be_bytes()); // operations
+        row.extend_from_slice(body);
+        row
+    }
+
+    /// Reads `reply` as one row, the way `parse_group` does: the header,
+    /// then the row.
+    async fn parse_row(reply: &[u8]) -> Result<RowParse> {
+        let mut conn = crate::net::Connection::new(
+            &Host::new("127.0.0.1", 0),
+            &ClientPolicy::default(),
+            None,
+        )
+        .await?;
+        let mut reader = BufferedConn::over(&mut conn, reply);
+        reader
+            .read_buffer(commands::buffer::MSG_REMAINING_HEADER_SIZE as usize)
+            .await?;
+        BatchOperateCommand::parse_record(&mut reader).await
+    }
+
+    /// The rows of a batch reply, each damaged in every small way: a row or
+    /// an error.
+    #[aerospike_macro::test]
+    async fn any_row_is_parsed_or_refused() {
+        // A bin "a" = 7, then an answer with no bin name.
+        let mut bins = vec![0, 0, 0, 13, 1, 1, 0, 1, b'a'];
+        bins.extend(7i64.to_be_bytes());
+        bins.extend([0, 0, 0, 4, 1, 0, 0, 0]);
+        // The server's explanation of a failure, {1: 7}, as a field.
+        let detail = [0, 0, 0, 4, 45, 0x81, 0x01, 0x07];
+
+        let found = row(0, 0, 5, (0, 2), &bins);
+        match parse_row(&found).await {
+            Ok(RowParse::Record(parsed)) => {
+                assert_eq!(parsed.batch_index, 5);
+                let record = parsed.record.expect("a row that was found has a record");
+                assert_eq!(record.bins.get("a"), Some(&Value::Int(7)));
+            }
+            _ => panic!("the row that was found is not read"),
+        }
+        let failed = row(4, 0, 6, (1, 1), &[&detail[..], &bins[..17]].concat());
+        match parse_row(&failed).await {
+            Ok(RowParse::Error { index, detail, .. }) => {
+                assert_eq!(index, 6);
+                assert_eq!(detail.map(|detail| detail.sub_code), Some(7));
+            }
+            _ => panic!("the row that failed is not read"),
+        }
+        let end = row(0, commands::buffer::INFO3_LAST, 0, (0, 0), &[]);
+        assert!(matches!(parse_row(&end).await, Ok(RowParse::End)));
+
+        for sample in [found, failed, end] {
+            for damaged in crate::mangle::mangled(&sample) {
+                let _ = parse_row(&damaged).await;
+            }
+        }
     }
 
     /// Every key shares a node: the retry must be one group covering all rows.

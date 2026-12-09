@@ -23,7 +23,7 @@ use crate::operations::lists::{self, ListOrderType, ListPolicy, ListWriteFlags};
 use crate::operations::scalar;
 use crate::operations::Operation;
 use crate::policy::{BasePolicy, Expiration, WritePolicy};
-use crate::txn::{get_txn_monitor_key, Txn};
+use crate::txn::{get_txn_monitor_key, Running, Txn};
 use crate::{Bin, Key, Value};
 
 const BIN_NAME_ID: &str = "id";
@@ -41,33 +41,35 @@ const fn txn_ordered_list_policy() -> ListPolicy {
     }
 }
 
-/// Add a single write key to the transaction monitor record.
+/// Add a single write key to the transaction monitor record. The command is
+/// counted as running in the transaction until the guard is dropped.
 pub async fn add_key(
     cluster: Arc<Cluster>,
     policy: &BasePolicy,
     txn: &Arc<Txn>,
     cmd_key: &Key,
-) -> Result<()> {
-    txn.verify_command()?;
-    txn.set_namespace(&cmd_key.namespace)?;
+) -> Result<Running> {
+    let running = txn.prepare_read(&cmd_key.namespace)?;
 
     if txn.write_exists_for_key(cmd_key) {
-        return Ok(());
+        return Ok(running);
     }
 
     let ops = get_txn_ops(txn, cmd_key);
-    add_write_keys(cluster, policy, txn, &ops).await
+    add_write_keys(cluster, policy, txn, &ops).await?;
+    Ok(running)
 }
 
 /// Add write keys from batch records to the transaction monitor record.
-/// Only tracks keys for write operations (writes, deletes, UDFs).
+/// Only tracks keys for write operations (writes, deletes, UDFs). The batch
+/// is counted as running in the transaction until the guard is dropped.
 pub async fn add_keys_from_records(
     cluster: Arc<Cluster>,
     policy: &BasePolicy,
     txn: &Arc<Txn>,
     batch_ops: &[crate::batch::BatchOperation],
-) -> Result<()> {
-    txn.verify_command()?;
+) -> Result<Running> {
+    let running = txn.enter_command()?;
 
     let list_policy = txn_ordered_list_policy();
     let mut digest_values: Vec<Value> = Vec::with_capacity(batch_ops.len());
@@ -82,11 +84,12 @@ pub async fn add_keys_from_records(
 
     if digest_values.is_empty() {
         // Read-only batch doesn't need to add key digests.
-        return Ok(());
+        return Ok(running);
     }
 
     let ops = get_txn_ops_from_value_list(txn, list_policy, digest_values);
-    add_write_keys(cluster, policy, txn, &ops).await
+    add_write_keys(cluster, policy, txn, &ops).await?;
+    Ok(running)
 }
 
 fn get_txn_ops(txn: &Arc<Txn>, cmd_key: &Key) -> Vec<Operation> {
@@ -154,8 +157,34 @@ fn copy_timeout_policy(policy: &BasePolicy, txn: &Arc<Txn>) -> WritePolicy {
     wp.base_policy.timeout_delay = policy.timeout_delay;
     wp.base_policy.max_retries = policy.max_retries;
     wp.base_policy.sleep_between_retries = policy.sleep_between_retries;
+    wp.base_policy.sleep_multiplier = policy.sleep_multiplier;
     wp.base_policy.use_compression = policy.use_compression;
     wp.respond_per_each_op = true;
     wp.expiration = Expiration::Seconds(txn.timeout_secs());
     wp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command that adds keys to the monitor record is tried again as
+    /// its caller's command is: same number of tries, same sleep between
+    /// them, growing by the same factor.
+    #[test]
+    fn the_monitor_command_is_retried_as_its_caller_says() {
+        let mut policy = BasePolicy::default();
+        policy.max_retries = 5;
+        policy.sleep_between_retries = 20;
+        policy.sleep_multiplier = 2.5;
+        policy.total_timeout = 700;
+        policy.socket_timeout = 300;
+        policy.timeout_delay = 40;
+
+        let ours = copy_timeout_policy(&policy, &Arc::new(Txn::new())).base_policy;
+        assert_eq!(ours.max_retries, 5);
+        assert_eq!(ours.sleep_between_retries, 20);
+        assert!((ours.sleep_multiplier - 2.5).abs() < f64::EPSILON, "{}", ours.sleep_multiplier);
+        assert_eq!((ours.total_timeout, ours.socket_timeout, ours.timeout_delay), (700, 300, 40));
+    }
 }

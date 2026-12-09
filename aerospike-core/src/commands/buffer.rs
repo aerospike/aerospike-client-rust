@@ -204,6 +204,87 @@ pub struct ParsedFields {
 /// Initial capacity of a (non-pooled) command buffer.
 const INITIAL_BUFFER_SIZE: usize = 1024;
 
+/// The capacity to grow a buffer of its own to, for a size that does not
+/// fit and is at or under the threshold: twice what it has, as a `Vec`
+/// grows, but not past the limit of a buffer of its own. Grown past it, the
+/// buffer would be taken for a lease and given up at the next resize, and
+/// every command would allocate.
+const fn grown_capacity(size: usize, capacity: usize, threshold: usize) -> usize {
+    let limit = own_limit(threshold);
+    let doubled = capacity.saturating_mul(2);
+    let target = if doubled < limit { doubled } else { limit };
+    if target < size {
+        size
+    } else {
+        target
+    }
+}
+
+/// What a resize does with the allocation of a buffer that leases from the
+/// pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeasePlan {
+    /// The size does not fit and is above the threshold: take a buffer
+    /// from the pool, and give it the one held.
+    Lease,
+    /// A buffer above the threshold is held for a size at or under it:
+    /// give it to the pool and keep a small one.
+    GiveBack,
+    /// Resize the buffer held.
+    Keep,
+}
+
+/// The largest capacity of a buffer that is the connection's own. Above it
+/// a buffer is a lease. The buffer a connection starts with is its own
+/// whatever the threshold.
+const fn own_limit(threshold: usize) -> usize {
+    if threshold > INITIAL_BUFFER_SIZE {
+        threshold
+    } else {
+        INITIAL_BUFFER_SIZE
+    }
+}
+
+/// The plan for a resize to `size` of a buffer of `capacity` bytes.
+const fn lease_plan(size: usize, capacity: usize, threshold: usize) -> LeasePlan {
+    let own = own_limit(threshold);
+    if size > capacity && size > threshold {
+        LeasePlan::Lease
+    } else if capacity > own && size <= threshold {
+        LeasePlan::GiveBack
+    } else {
+        LeasePlan::Keep
+    }
+}
+
+/// The `N` bytes of `data` that start at `at`, when they are all there.
+/// Every fixed-width read of a reply goes through here.
+fn bytes_at<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
+    let end = at.checked_add(N)?;
+    data.get(at..end)?.try_into().ok()
+}
+
+/// The field of `data` that starts at `at`: its type and how many bytes of
+/// data it has, when the whole field is there. A field is its length (four
+/// bytes), its type and its data, and the length counts the type: a field
+/// of length 0 is not a field.
+fn field_at(data: &[u8], at: usize) -> Option<(u8, usize)> {
+    let len = u32::from_be_bytes(bytes_at(data, at)?) as usize;
+    let [field_type] = bytes_at(data, at.checked_add(4)?)?;
+    let data_size = len.checked_sub(1)?;
+    let end = at.checked_add(5)?.checked_add(data_size)?;
+    (end <= data.len()).then_some((field_type, data_size))
+}
+
+/// How many bytes of a reply follow its header, from the two numbers the
+/// header gives: the size of the message after its first eight bytes (the
+/// low 48 bits of `proto`) and the length of the header in that size. A
+/// reply that says it is shorter than its own header is not a reply.
+fn body_size_of(proto: u64, header_length: u8) -> Option<usize> {
+    let size = (proto & 0xFFFF_FFFF_FFFF).checked_sub(u64::from(header_length))?;
+    usize::try_from(size).ok()
+}
+
 // Holds data buffer for the command
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
@@ -228,6 +309,11 @@ pub struct Buffer {
     compress_threshold: usize,
     /// Whether the current command contains a vector.
     has_vector: bool,
+    /// The deadline of the transaction of the request being built, by the
+    /// id of the transaction: read once, so the pass that adds up the size
+    /// of the request and the pass that writes it agree on whether the
+    /// deadline field is there.
+    txn_deadline: Option<(i64, i32)>,
 }
 
 impl Drop for Buffer {
@@ -256,7 +342,17 @@ impl Buffer {
             compress_offset: 0,
             compress_threshold: DEFAULT_COMPRESS_THRESHOLD,
             has_vector: false,
+            txn_deadline: None,
         }
+    }
+
+    /// A buffer of `len` bytes with nothing written, for a proof of a
+    /// writer: built without a resize, which Kani does not finish on.
+    #[cfg(kani)]
+    pub(crate) fn for_proof(len: usize) -> Self {
+        let mut buffer = Buffer::new(usize::MAX);
+        buffer.data_buffer = vec![0; len];
+        buffer
     }
 
     /// A buffer that leases its large allocations from the owning
@@ -279,6 +375,35 @@ impl Buffer {
         }
     }
 
+    /// `size` zero bytes to fill and hand to [`replace_data`](Self::replace_data):
+    /// a lease from the pool where [`resize_buffer`](Self::resize_buffer)
+    /// would take one.
+    pub(crate) fn zeroed(&self, size: usize) -> Vec<u8> {
+        match &self.pool {
+            Some(pool) if size > self.reclaim_threshold => {
+                let mut data = pool.get(size);
+                data.resize(size, 0);
+                data
+            }
+            _ => vec![0u8; size],
+        }
+    }
+
+    /// Makes `data` the buffer's contents. The buffer held before goes back
+    /// to the pool, as it does when the buffer shrinks.
+    pub(crate) fn replace_data(&mut self, data: Vec<u8>) {
+        let old = std::mem::replace(&mut self.data_buffer, data);
+        self.recycle(old);
+    }
+
+    /// Gives up a buffer taken with [`zeroed`](Self::zeroed) that will not
+    /// be used.
+    pub(crate) fn recycle(&self, data: Vec<u8>) {
+        if let Some(pool) = &self.pool {
+            pool.put(data);
+        }
+    }
+
     /// Enable or disable compression pre-padding and configure the size
     /// gate. Must be called before `begin()`. When enabled, reserves 16
     /// bytes at the start of the buffer for the compressed message header
@@ -292,6 +417,21 @@ impl Buffer {
     const fn begin(&mut self) {
         self.data_offset = self.compress_offset + MSG_TOTAL_HEADER_SIZE as usize;
         self.has_vector = false;
+        self.txn_deadline = None;
+    }
+
+    /// The deadline of `txn` as this request sends it: the first reading
+    /// since the request was begun. 0 means the transaction has no monitor
+    /// record and the request carries no deadline.
+    fn deadline_of(&mut self, txn: &Txn) -> i32 {
+        match self.txn_deadline {
+            Some((id, deadline)) if id == txn.id() => deadline,
+            _ => {
+                let deadline = txn.get_deadline();
+                self.txn_deadline = Some((txn.id(), deadline));
+                deadline
+            }
+        }
     }
 
     pub(crate) const fn contains_vector(&self) -> bool {
@@ -309,10 +449,42 @@ impl Buffer {
 
     /// A wire count field is 16 bits wide; refuse a larger count rather than
     /// truncate it into a request the server would misparse.
-    fn count_u16(count: usize, what: &str) -> Result<u16> {
+    pub(crate) fn count_u16(count: usize, what: &str) -> Result<u16> {
         u16::try_from(count).map_err(|_| {
             Error::invalid_argument(format!("too many {what}: {count} (at most {})", u16::MAX))
         })
+    }
+
+    /// The length of a bin name as an operation carries it, in one byte.
+    /// A bin name is at most 15 bytes, by the server's design, and a longer
+    /// one is refused here. Past 255 bytes its length would be cut to that
+    /// byte, and the rest of the name read as the operation's value.
+    pub(crate) fn bin_name_len(name: &str) -> Result<u8> {
+        match u8::try_from(name.len()) {
+            Ok(len) if len <= 15 => Ok(len),
+            _ => Err(Error::invalid_argument("Bin name is longer than 15 bytes")),
+        }
+    }
+
+    /// The generation a batch row expects, which the row carries in 16
+    /// bits.
+    fn batch_generation(generation: u32) -> Result<u16> {
+        u16::try_from(generation).map_err(|_| {
+            Error::invalid_argument(format!(
+                "A batch row carries a generation of at most {}: {generation}",
+                u16::MAX
+            ))
+        })
+    }
+
+    /// Room for `more` bytes at the cursor, keeping what is written. For a
+    /// writer that does not add up the size of its request first.
+    pub(crate) fn reserve(&mut self, more: usize) -> Result<()> {
+        let end = self.data_offset.saturating_add(more);
+        if end > self.data_buffer.len() {
+            self.resize_buffer(end)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resize_buffer(&mut self, size: usize) -> Result<()> {
@@ -345,31 +517,36 @@ impl Buffer {
     /// consecutive large commands run on this connection).
     fn resize_pooled(&mut self, size: usize) {
         let pool = self.pool.as_ref().expect("resize_pooled requires a pool");
-        let capacity = self.data_buffer.capacity();
 
-        if size > capacity && size > self.reclaim_threshold {
-            // Grow into a pooled buffer, preserving current contents.
-            let mut fresh = pool.get(size);
-            fresh.extend_from_slice(&self.data_buffer);
-            fresh.resize(size, 0);
-            let old = std::mem::replace(&mut self.data_buffer, fresh);
-            pool.put(old);
-            return;
+        match lease_plan(size, self.data_buffer.capacity(), self.reclaim_threshold) {
+            LeasePlan::Lease => {
+                // Grow into a pooled buffer, preserving current contents.
+                let mut fresh = pool.get(size);
+                fresh.extend_from_slice(&self.data_buffer);
+                fresh.resize(size, 0);
+                let old = std::mem::replace(&mut self.data_buffer, fresh);
+                pool.put(old);
+            }
+            LeasePlan::GiveBack => {
+                // Shrunk back below the boundary: return the lease, keep a
+                // small connection-owned buffer.
+                let keep = size.min(self.data_buffer.len());
+                let mut small = Vec::with_capacity(size.max(INITIAL_BUFFER_SIZE));
+                small.extend_from_slice(&self.data_buffer[..keep]);
+                small.resize(size, 0);
+                let old = std::mem::replace(&mut self.data_buffer, small);
+                pool.put(old);
+            }
+            LeasePlan::Keep => {
+                let capacity = self.data_buffer.capacity();
+                if size > capacity {
+                    let target = grown_capacity(size, capacity, self.reclaim_threshold);
+                    self.data_buffer
+                        .reserve_exact(target - self.data_buffer.len());
+                }
+                self.data_buffer.resize(size, 0);
+            }
         }
-
-        if capacity > self.reclaim_threshold && size <= self.reclaim_threshold {
-            // Shrunk back below the boundary: return the lease, keep a
-            // small connection-owned buffer.
-            let keep = size.min(self.data_buffer.len());
-            let mut small = Vec::with_capacity(size.max(INITIAL_BUFFER_SIZE));
-            small.extend_from_slice(&self.data_buffer[..keep]);
-            small.resize(size, 0);
-            let old = std::mem::replace(&mut self.data_buffer, small);
-            pool.put(old);
-            return;
-        }
-
-        self.data_buffer.resize(size, 0);
     }
 
     pub(crate) const fn reset_offset(&mut self) {
@@ -849,7 +1026,7 @@ impl Buffer {
             self.write_u8(attr.write_attr);
             self.write_u8(attr.info_attr);
             self.write_u8(attr.txn_attr);
-            self.write_u16(attr.generation as u16);
+            self.write_u16(Self::batch_generation(attr.generation)?);
             self.write_u32(attr.expiration);
             if txn.is_some() {
                 self.write_batch_fields_txn(key, txn, ver, attr, filter, field_count, op_count)
@@ -861,7 +1038,7 @@ impl Buffer {
             self.write_u8(attr.read_attr);
             self.write_u8(attr.write_attr);
             self.write_u8(attr.info_attr);
-            self.write_u16(attr.generation as u16);
+            self.write_u16(Self::batch_generation(attr.generation)?);
             self.write_u32(attr.expiration);
             self.write_batch_fields_reg(key, attr, filter, field_count, op_count)
         }
@@ -886,7 +1063,7 @@ impl Buffer {
         }
 
         if let Some(txn) = txn {
-            if attr.has_write && txn.monitor_exists() {
+            if attr.has_write && self.deadline_of(txn) != 0 {
                 field_count += 1; // MRT_DEADLINE
             }
         }
@@ -909,8 +1086,9 @@ impl Buffer {
                 self.write_field_version(ver);
             }
 
-            if attr.has_write && txn.monitor_exists() {
-                self.write_field_le32(txn.get_deadline(), FieldType::MrtDeadline);
+            let deadline = self.deadline_of(txn);
+            if attr.has_write && deadline != 0 {
+                self.write_field_le32(deadline, FieldType::MrtDeadline);
             }
         }
 
@@ -1026,7 +1204,7 @@ impl Buffer {
         }
 
         self.size_buffer()?;
-        self.write_header(&policy.base_policy, INFO1_BATCH, 0, field_count, 0);
+        self.write_header_batch(&policy.base_policy, field_count);
 
         if let Some(filter) = policy.filter_expression() {
             self.write_filter_expression(filter, filter_size)?;
@@ -1191,7 +1369,7 @@ impl Buffer {
         }
 
         self.size_buffer()?;
-        self.write_header(&policy.base_policy, INFO1_BATCH, 0, 1, 0);
+        self.write_header_batch(&policy.base_policy, 1);
 
         let field_size_offset = self.data_offset;
         self.write_field_header(0, FieldType::BatchIndex);
@@ -1253,7 +1431,7 @@ impl Buffer {
         }
 
         self.size_buffer()?;
-        self.write_header(&policy.base_policy, INFO1_BATCH, 0, 1, 0);
+        self.write_header_batch(&policy.base_policy, 1);
 
         let field_size_offset = self.data_offset;
         self.write_field_header(0, FieldType::BatchIndex);
@@ -1572,9 +1750,27 @@ impl Buffer {
 
         // ---------- estimation: partition tracking + max records ----------
         let parts_full_size = node_partitions.map_or(0, |np| np.parts_full.len() * 2);
-        let parts_partial_size = node_partitions.map_or(0, |np| np.parts_partial.len() * 20);
+        // Where each partial partition resumes, read once: the sizes below
+        // and the fields written further down are of the same positions.
+        let partial_positions = match node_partitions {
+            Some(np) => np
+                .parts_partial
+                .iter()
+                .map(|&index| {
+                    let (digest, bval) = np.status(index).resume_position();
+                    digest.map(|digest| (digest, bval.unwrap_or(0))).ok_or_else(|| {
+                        Error::client_error(format!(
+                            "partition {} has no record to resume a query after",
+                            np.partition_id(index)
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let parts_partial_size = partial_positions.len() * 20;
         let parts_partial_bval_size = match (filter, node_partitions) {
-            (Some(_), Some(np)) => np.parts_partial.len() * 8,
+            (Some(_), Some(_)) => partial_positions.len() * 8,
             _ => 0,
         };
         let max_records = node_partitions.map_or(0, |np| np.record_max);
@@ -1767,18 +1963,14 @@ impl Buffer {
             // queued, or from the consumed cursor on the first round.
             if parts_partial_size > 0 {
                 self.write_field_header(parts_partial_size, FieldType::DigestArray);
-                for &index in &np.parts_partial {
-                    let (digest, _) = np.status(index).resume_position();
-                    if let Some(digest) = digest {
-                        self.write_bytes(&digest);
-                    }
+                for (digest, _) in &partial_positions {
+                    self.write_bytes(digest);
                 }
             }
             if parts_partial_bval_size > 0 {
                 self.write_field_header(parts_partial_bval_size, FieldType::BValArray);
-                for &index in &np.parts_partial {
-                    let (_, bval) = np.status(index).resume_position();
-                    self.write_u64_little_endian(bval.unwrap_or(0));
+                for &(_, bval) in &partial_positions {
+                    self.write_u64_little_endian(bval);
                 }
             }
             if max_records > 0 {
@@ -1939,6 +2131,7 @@ impl Buffer {
         self.data_offset += OPERATION_HEADER_SIZE as usize;
     }
 
+    /// The header of a command that only reads.
     fn write_header(
         &mut self,
         policy: &BasePolicy,
@@ -1947,58 +2140,13 @@ impl Buffer {
         field_count: u16,
         operation_count: u16,
     ) {
-        let mut read_attr = read_attr;
-        let b = self.compress_offset;
-        let mut info_attr: u8 = 0;
+        self.write_header_read(policy, read_attr, write_attr, 0, field_count, operation_count);
+    }
 
-        match policy.read_mode_sc {
-            ReadModeSc::Session => {}
-            ReadModeSc::Linearize => info_attr |= INFO3_SC_READ_TYPE,
-            ReadModeSc::AllowReplica => info_attr |= INFO3_SC_READ_RELAX,
-            ReadModeSc::AllowUnavailable => {
-                info_attr |= INFO3_SC_READ_TYPE | INFO3_SC_READ_RELAX;
-            }
-        }
-
-        if policy.read_mode_ap == ReadModeAp::All {
-            read_attr |= INFO1_READ_MODE_AP_ALL;
-        }
-
-        if policy.use_compression {
-            read_attr |= INFO1_COMPRESS_RESPONSE;
-        }
-
-        // Write all header data except total size which must be written last.
-        self.data_buffer[8] = MSG_REMAINING_HEADER_SIZE; // Message header length.
-        self.data_buffer[9] = read_attr;
-        self.data_buffer[10] = write_attr;
-        self.data_buffer[11] = info_attr;
-
-        for i in 12..26 {
-            self.data_buffer[i] = 0;
-        }
-
-        // Write all header data except total size which must be written last.
-        self.data_buffer[b + 8] = MSG_REMAINING_HEADER_SIZE; // Message header length.
-        self.data_buffer[b + 9] = read_attr;
-        self.data_buffer[b + 10] = write_attr;
-
-        for i in 11..26 {
-            self.data_buffer[b + i] = 0;
-        }
-
-        // INFO4 byte (b + 12): error-detail verbosity bits (no MRT attrs on
-        // the read path). Written after the zeroing loop above.
-        self.data_buffer[b + 12] = error_verbosity_bits(policy.error_detail_verbosity);
-
-        self.data_offset = b + 18;
-        self.write_u32(policy.read_touch_ttl.into());
-
-        self.data_offset = b + 26;
-        self.write_u16(field_count);
-        self.write_u16(operation_count);
-
-        self.data_offset = b + MSG_TOTAL_HEADER_SIZE as usize;
+    /// The header of a batch. The read mode of a strong-consistency
+    /// namespace is not in it: each row carries its own.
+    fn write_header_batch(&mut self, policy: &BasePolicy, field_count: u16) {
+        self.write_header_attrs(policy, INFO1_BATCH, 0, 0, field_count, 0);
     }
 
     fn write_header_read(
@@ -2010,8 +2158,6 @@ impl Buffer {
         field_count: u16,
         operation_count: u16,
     ) {
-        let mut read_attr = read_attr;
-        let b = self.compress_offset;
         let mut info_attr = info_attr;
 
         match policy.read_mode_sc {
@@ -2022,6 +2168,30 @@ impl Buffer {
                 info_attr |= INFO3_SC_READ_TYPE | INFO3_SC_READ_RELAX;
             }
         }
+
+        self.write_header_attrs(
+            policy,
+            read_attr,
+            write_attr,
+            info_attr,
+            field_count,
+            operation_count,
+        );
+    }
+
+    /// A header with `info_attr` as its third attribute byte, whatever the
+    /// policy's strong-consistency read mode.
+    fn write_header_attrs(
+        &mut self,
+        policy: &BasePolicy,
+        read_attr: u8,
+        write_attr: u8,
+        info_attr: u8,
+        field_count: u16,
+        operation_count: u16,
+    ) {
+        let mut read_attr = read_attr;
+        let b = self.compress_offset;
 
         if policy.read_mode_ap == ReadModeAp::All {
             read_attr |= INFO1_READ_MODE_AP_ALL;
@@ -2304,12 +2474,69 @@ impl Buffer {
         self.data_offset
     }
 
-    pub(crate) const fn skip_bytes(&mut self, count: usize) {
-        self.data_offset += count;
+    /// Moves the cursor past `count` bytes of the buffer.
+    pub(crate) fn skip_bytes(&mut self, count: usize) -> Result<()> {
+        self.skip(count)
     }
 
-    pub(crate) const fn skip(&mut self, count: usize) {
+    /// Moves the cursor past `count` bytes of the buffer.
+    pub(crate) fn skip(&mut self, count: usize) -> Result<()> {
+        self.ensure(count)?;
         self.data_offset += count;
+        Ok(())
+    }
+
+    /// How many bytes of the reply follow the header this buffer holds.
+    pub(crate) fn body_size(&self) -> Result<usize> {
+        let (Some(proto), Some([header_length])) = (
+            bytes_at::<8>(&self.data_buffer, 0),
+            bytes_at::<1>(&self.data_buffer, 8),
+        ) else {
+            return Err(Error::bad_response(format!(
+                "a reply header of {} bytes",
+                self.data_buffer.len()
+            )));
+        };
+        let proto = u64::from_be_bytes(proto);
+        body_size_of(proto, header_length).ok_or_else(|| {
+            Error::bad_response(format!(
+                "a reply of {} bytes with a header of {header_length}",
+                proto & 0xFFFF_FFFF_FFFF
+            ))
+        })
+    }
+
+    /// The header of the field at the cursor: its type and how many bytes
+    /// of data follow, all of them in the buffer. The cursor is left at the
+    /// data.
+    pub(crate) fn read_field_header(&mut self) -> Result<(u8, usize)> {
+        let Some(field) = field_at(&self.data_buffer, self.data_offset) else {
+            return Err(Error::bad_response(format!(
+                "a field at {} has no length, or is longer than the reply of {} bytes",
+                self.data_offset,
+                self.data_buffer.len()
+            )));
+        };
+        self.data_offset += 5;
+        Ok(field)
+    }
+
+    /// Ends the read of a field of `len` bytes of data that began at
+    /// `start`: what was read from it may not have taken more, and the
+    /// cursor moves to its end whatever was read. One field that is read
+    /// wrong then cannot shift the fields after it.
+    pub(crate) fn end_field(&mut self, start: usize, len: usize) -> Result<()> {
+        let end = start
+            .checked_add(len)
+            .filter(|end| *end <= self.data_buffer.len() && self.data_offset <= *end)
+            .ok_or_else(|| {
+                Error::bad_response(format!(
+                    "a field of {len} bytes at {start} was read to {}",
+                    self.data_offset
+                ))
+            })?;
+        self.data_offset = end;
+        Ok(())
     }
 
     /// Bytes between the read cursor and the end of the buffer.
@@ -2331,189 +2558,123 @@ impl Buffer {
         }
     }
 
-    pub(crate) fn peek(&self) -> u8 {
-        self.data_buffer[self.data_offset]
-    }
+    // Every read below is checked: bytes that are not in the buffer are a
+    // `BadResponse`, whatever the caller checked before. A reply is the
+    // server's word, and one length that nobody checked must not be a
+    // panic. `pos` reads at a place of the caller's choosing and leaves the
+    // cursor; `None` reads at the cursor and moves it.
 
-    pub(crate) fn peek_n(&self, n: usize) -> u8 {
-        self.data_buffer[self.data_offset + n]
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u8(&mut self, pos: Option<usize>) -> u8 {
-        if let Some(pos) = pos {
-            self.data_buffer[pos]
-        } else {
-            let res = self.data_buffer[self.data_offset];
-            self.data_offset += 1;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_i8(&mut self, pos: Option<usize>) -> i8 {
-        if let Some(pos) = pos {
-            self.data_buffer[pos] as i8
-        } else {
-            let res = self.data_buffer[self.data_offset] as i8;
-            self.data_offset += 1;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u16(&mut self, pos: Option<usize>) -> u16 {
-        let len = 2;
-        if let Some(pos) = pos {
-            NetworkEndian::read_u16(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u16(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
-    }
-
-    pub(crate) fn read_i16(&mut self, pos: Option<usize>) -> i16 {
-        let val = self.read_u16(pos);
-        val as i16
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u32(&mut self, pos: Option<usize>) -> u32 {
-        let len = 4;
-        if let Some(pos) = pos {
-            NetworkEndian::read_u32(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u32(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
-    }
-
-    pub(crate) fn read_i32(&mut self, pos: Option<usize>) -> i32 {
-        let val = self.read_u32(pos);
-        val as i32
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u32_little_endian(&mut self, pos: Option<usize>) -> u32 {
-        let len = 4;
-        if let Some(pos) = pos {
-            LittleEndian::read_u32(&self.data_buffer[pos..pos + len])
-        } else {
-            let res =
-                LittleEndian::read_u32(&self.data_buffer[self.data_offset..self.data_offset + len]);
-            self.data_offset += len;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u64(&mut self, pos: Option<usize>) -> u64 {
-        let len = 8;
-        if let Some(pos) = pos {
-            NetworkEndian::read_u64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u64(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_u64_value(&mut self, pos: Option<usize>) -> Value {
-        let len = 8;
-        let val = if let Some(pos) = pos {
-            NetworkEndian::read_u64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_u64(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
+    /// The `N` bytes at `pos`, or at the cursor, which then moves past them.
+    fn take<const N: usize>(&mut self, pos: Option<usize>) -> Result<[u8; N]> {
+        let at = pos.unwrap_or(self.data_offset);
+        let Some(bytes) = bytes_at::<N>(&self.data_buffer, at) else {
+            return Err(Error::bad_response(format!(
+                "response truncated: {N} bytes needed at {at}, the reply has {}",
+                self.data_buffer.len()
+            )));
         };
-
-        Value::Int(val as i64)
-    }
-
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_le_u64(&mut self, pos: Option<usize>) -> u64 {
-        let len = 8;
-        if let Some(pos) = pos {
-            LittleEndian::read_u64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res =
-                LittleEndian::read_u64(&self.data_buffer[self.data_offset..self.data_offset + len]);
-            self.data_offset += len;
-            res
+        if pos.is_none() {
+            self.data_offset = at + N;
         }
+        Ok(bytes)
     }
 
-    pub(crate) fn read_i64(&mut self, pos: Option<usize>) -> i64 {
-        let val = self.read_u64(pos);
-        val as i64
+    /// The byte `n` places past the cursor, which stays.
+    pub(crate) fn peek_n(&self, n: usize) -> Result<u8> {
+        self.data_offset
+            .checked_add(n)
+            .and_then(|at| self.data_buffer.get(at).copied())
+            .ok_or_else(|| {
+                Error::bad_response(format!(
+                    "response truncated: a byte needed {n} past {}, the reply has {}",
+                    self.data_offset,
+                    self.data_buffer.len()
+                ))
+            })
     }
 
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_f32(&mut self, pos: Option<usize>) -> f32 {
-        let len = 4;
-        if let Some(pos) = pos {
-            NetworkEndian::read_f32(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_f32(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
+    /// The byte at the cursor, which stays.
+    pub(crate) fn peek(&self) -> Result<u8> {
+        self.peek_n(0)
     }
 
-    #[allow(clippy::option_if_let_else)]
-    pub(crate) fn read_f64(&mut self, pos: Option<usize>) -> f64 {
-        let len = 8;
-        if let Some(pos) = pos {
-            NetworkEndian::read_f64(&self.data_buffer[pos..pos + len])
-        } else {
-            let res = NetworkEndian::read_f64(
-                &self.data_buffer[self.data_offset..self.data_offset + len],
-            );
-            self.data_offset += len;
-            res
-        }
+    pub(crate) fn read_u8(&mut self, pos: Option<usize>) -> Result<u8> {
+        self.take::<1>(pos).map(|bytes| bytes[0])
+    }
+
+    pub(crate) fn read_i8(&mut self, pos: Option<usize>) -> Result<i8> {
+        self.take(pos).map(i8::from_be_bytes)
+    }
+
+    pub(crate) fn read_u16(&mut self, pos: Option<usize>) -> Result<u16> {
+        self.take(pos).map(u16::from_be_bytes)
+    }
+
+    pub(crate) fn read_i16(&mut self, pos: Option<usize>) -> Result<i16> {
+        self.take(pos).map(i16::from_be_bytes)
+    }
+
+    pub(crate) fn read_u32(&mut self, pos: Option<usize>) -> Result<u32> {
+        self.take(pos).map(u32::from_be_bytes)
+    }
+
+    pub(crate) fn read_i32(&mut self, pos: Option<usize>) -> Result<i32> {
+        self.take(pos).map(i32::from_be_bytes)
+    }
+
+    pub(crate) fn read_u32_little_endian(&mut self, pos: Option<usize>) -> Result<u32> {
+        self.take(pos).map(u32::from_le_bytes)
+    }
+
+    pub(crate) fn read_u64(&mut self, pos: Option<usize>) -> Result<u64> {
+        self.take(pos).map(u64::from_be_bytes)
+    }
+
+    /// An unsigned 64-bit number as the integer value of the same bits.
+    pub(crate) fn read_u64_value(&mut self, pos: Option<usize>) -> Result<Value> {
+        self.read_i64(pos).map(Value::Int)
+    }
+
+    pub(crate) fn read_le_u64(&mut self, pos: Option<usize>) -> Result<u64> {
+        self.take(pos).map(u64::from_le_bytes)
+    }
+
+    pub(crate) fn read_i64(&mut self, pos: Option<usize>) -> Result<i64> {
+        self.take(pos).map(i64::from_be_bytes)
+    }
+
+    pub(crate) fn read_f32(&mut self, pos: Option<usize>) -> Result<f32> {
+        self.take(pos).map(f32::from_be_bytes)
+    }
+
+    pub(crate) fn read_f64(&mut self, pos: Option<usize>) -> Result<f64> {
+        self.take(pos).map(f64::from_be_bytes)
     }
 
     pub(crate) fn read_str(&mut self, len: usize) -> Result<String> {
-        self.ensure(len)?;
-        let s = str::from_utf8(&self.data_buffer[self.data_offset..self.data_offset + len])?;
+        let s = str::from_utf8(self.read_slice(len)?)?.to_owned();
         self.data_offset += len;
-        Ok(s.to_owned())
+        Ok(s)
     }
 
-    pub(crate) fn read_slice(&self, count: usize) -> &[u8] {
-        &self.data_buffer[self.data_offset..self.data_offset + count]
+    /// The `count` bytes at the cursor, which stays.
+    pub(crate) fn read_slice(&self, count: usize) -> Result<&[u8]> {
+        self.ensure(count)?;
+        Ok(&self.data_buffer[self.data_offset..self.data_offset + count])
     }
 
     pub(crate) fn read_blob(&mut self, len: usize) -> Result<Vec<u8>> {
-        self.ensure(len)?;
-        let val = self.data_buffer[self.data_offset..self.data_offset + len].to_vec();
+        let val = self.read_slice(len)?.to_vec();
         self.data_offset += len;
         Ok(val)
     }
 
-    pub(crate) fn read_bool(&mut self, len: usize) -> bool {
-        if len == 0 {
-            false
-        } else {
-            let val = self.data_buffer[self.data_offset];
-            self.data_offset += len;
-            val != 0
-        }
+    /// A boolean of `len` bytes: false when it has none, else its first
+    /// byte.
+    pub(crate) fn read_bool(&mut self, len: usize) -> Result<bool> {
+        let val = self.read_slice(len)?.first().is_some_and(|byte| *byte != 0);
+        self.data_offset += len;
+        Ok(val)
     }
 
     pub(crate) fn write_u8(&mut self, val: u8) -> usize {
@@ -2685,46 +2846,50 @@ impl Buffer {
             | (u64::from(buf[offset + 6]) << 48)
     }
 
+    /// Reads the field at the cursor into `parsed` when it is the record
+    /// version or the server's error detail, and moves past it. A field that
+    /// is not all in the reply is an error, and the cursor stays.
+    fn take_response_field(&mut self, parsed: &mut ParsedFields) -> Result<()> {
+        let (field_type, data_size) = self.read_field_header()?;
+        let start = self.data_offset;
+
+        if field_type == FieldType::RecordVersion as u8 && data_size == 7 {
+            parsed.version = Some(Self::version_bytes_to_u64(&self.data_buffer, start));
+        } else if field_type == FieldType::ErrorMessage as u8 && data_size > 0 {
+            if let Some(slice) = self.data_buffer.get(start..start + data_size) {
+                parsed.error_detail = crate::server_error::parse_error_detail(slice).map(Box::new);
+            }
+        }
+        self.data_offset = start + data_size;
+        Ok(())
+    }
+
     /// Parse response fields, extracting the record version and any extended
     /// server-supplied error detail. Advances `data_offset` past all fields.
+    ///
+    /// For a reply with nothing after its fields. They are optional data
+    /// there: on a field that is not all in the reply the walk stops, and
+    /// what was read before it is kept.
     pub(crate) fn parse_response_fields(&mut self, field_count: usize) -> ParsedFields {
         let mut parsed = ParsedFields::default();
         for _ in 0..field_count {
-            // Fields are optional data: on a corrupt length stop walking
-            // rather than read past the reply.
-            if self.remaining() < 5 {
+            if self.take_response_field(&mut parsed).is_err() {
                 break;
             }
-            let field_len = self.read_u32(None) as usize;
-            let field_type = self.read_u8(None);
-            let Some(data_size) = field_len.checked_sub(1) else {
-                break;
-            };
-            if self.remaining() < data_size {
-                break;
-            }
-
-            if field_type == FieldType::RecordVersion as u8 && data_size == 7 {
-                parsed.version = Some(Self::version_bytes_to_u64(
-                    &self.data_buffer,
-                    self.data_offset,
-                ));
-            } else if field_type == FieldType::ErrorMessage as u8 && data_size > 0 {
-                let start = self.data_offset;
-                if let Some(slice) = self.data_buffer.get(start..start + data_size) {
-                    parsed.error_detail =
-                        crate::server_error::parse_error_detail(slice).map(Box::new);
-                }
-            }
-            self.data_offset += data_size;
         }
         parsed
     }
 
-    /// Version-only convenience wrapper for callers that don't consume error
-    /// detail (record-version bookkeeping on the success path).
-    pub(crate) fn parse_fields_for_version(&mut self, field_count: usize) -> Option<u64> {
-        self.parse_response_fields(field_count).version
+    /// The record version among the fields of a reply whose operations
+    /// follow them. The operations are read from where the fields end, so
+    /// here a field that is not all in the reply is an error: there is no
+    /// place to read them from.
+    pub(crate) fn parse_fields_for_version(&mut self, field_count: usize) -> Result<Option<u64>> {
+        let mut parsed = ParsedFields::default();
+        for _ in 0..field_count {
+            self.take_response_field(&mut parsed)?;
+        }
+        Ok(parsed.version)
     }
 
     /// Estimate the size of transaction fields and return the number of extra fields added.
@@ -2751,7 +2916,7 @@ impl Buffer {
                 field_count += 1;
             }
 
-            if has_write && txn.monitor_exists() {
+            if has_write && self.deadline_of(txn) != 0 {
                 // MRT_DEADLINE field: 4 bytes + field header
                 self.data_offset += 4 + FIELD_HEADER_SIZE as usize;
                 field_count += 1;
@@ -2775,7 +2940,7 @@ impl Buffer {
                 self.data_offset += 7 + FIELD_HEADER_SIZE as usize;
             }
 
-            if has_write && txn.monitor_exists() {
+            if has_write && self.deadline_of(txn) != 0 {
                 self.data_offset += 4 + FIELD_HEADER_SIZE as usize;
             }
         }
@@ -2795,8 +2960,9 @@ impl Buffer {
                 self.write_field_version(ver);
             }
 
-            if send_deadline && txn.monitor_exists() {
-                self.write_field_le32(txn.get_deadline(), FieldType::MrtDeadline);
+            let deadline = self.deadline_of(txn);
+            if send_deadline && deadline != 0 {
+                self.write_field_le32(deadline, FieldType::MrtDeadline);
             }
         }
     }
@@ -2821,6 +2987,36 @@ impl Buffer {
         field_count
     }
 
+    /// The header of a command of the transaction machinery, which no
+    /// policy shapes. Like every header it starts after the room kept for
+    /// compression.
+    #[allow(clippy::too_many_arguments)]
+    fn write_header_txn(
+        &mut self,
+        read_attr: u8,
+        write_attr: u8,
+        info_attr: u8,
+        txn_attr: u8,
+        expiration: u32,
+        field_count: u16,
+        operation_count: u16,
+    ) {
+        let b = self.compress_offset;
+        self.data_offset = b + 8;
+        self.write_u8(MSG_REMAINING_HEADER_SIZE);
+        self.write_u8(read_attr);
+        self.write_u8(write_attr);
+        self.write_u8(info_attr);
+        self.write_u8(txn_attr);
+        self.write_u8(0); // result code
+        self.write_u32(0); // generation
+        self.write_u32(expiration);
+        self.write_u32(0); // timeout, written when the command is sent
+        self.write_u16(field_count);
+        self.write_u16(operation_count);
+        self.data_offset = b + MSG_TOTAL_HEADER_SIZE as usize;
+    }
+
     /// Write the txn monitor record header (simple header without policy-driven flags).
     fn write_txn_monitor(
         &mut self,
@@ -2831,19 +3027,7 @@ impl Buffer {
         op_count: u16,
     ) -> Result<()> {
         self.size_buffer()?;
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(read_attr);
-        self.write_u8(write_attr);
-        self.write_u8(0); // info3
-        self.write_u8(0); // info4
-        self.write_u8(0); // unused
-        self.write_u32(0); // generation
-        self.write_u32(0); // expiration
-        self.write_u32(0); // timeout
-        self.write_u16(field_count);
-        self.write_u16(op_count);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(read_attr, write_attr, 0, 0, 0, field_count, op_count);
         self.write_key(key, false)?;
         Ok(())
     }
@@ -2864,19 +3048,15 @@ impl Buffer {
 
         self.size_buffer()?;
 
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(INFO1_READ | INFO1_NOBINDATA);
-        self.write_u8(0);
-        self.write_u8(INFO3_SC_READ_TYPE);
-        self.write_u8(INFO4_MRT_VERIFY_READ);
-        self.write_u8(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u16(field_count);
-        self.write_u16(0);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(
+            INFO1_READ | INFO1_NOBINDATA,
+            0,
+            INFO3_SC_READ_TYPE,
+            INFO4_MRT_VERIFY_READ,
+            0,
+            field_count,
+            0,
+        );
 
         self.write_key(key, false)?;
         self.write_field_version(ver);
@@ -2894,19 +3074,15 @@ impl Buffer {
 
         self.size_buffer()?;
 
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(0);
-        self.write_u8(INFO2_WRITE | INFO2_DURABLE_DELETE);
-        self.write_u8(0);
-        self.write_u8(txn_attr);
-        self.write_u8(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u32(0);
-        self.write_u16(field_count);
-        self.write_u16(0);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(
+            0,
+            INFO2_WRITE | INFO2_DURABLE_DELETE,
+            0,
+            txn_attr,
+            0,
+            field_count,
+            0,
+        );
 
         self.write_key(key, false)?;
         self.write_txn(Some(txn), version, false);
@@ -2958,19 +3134,15 @@ impl Buffer {
 
         self.size_buffer()?;
 
-        self.data_offset = 8;
-        self.write_u8(MSG_REMAINING_HEADER_SIZE);
-        self.write_u8(0); // read_attr from args
-        self.write_u8(INFO2_WRITE | INFO2_RESPOND_ALL_OPS); // write_attr from args
-        self.write_u8(0);
-        self.write_u8(0);
-        self.write_u8(0);
-        self.write_u32(0);
-        self.write_u32(policy.expiration.into());
-        self.write_u32(0);
-        self.write_u16(field_count);
-        self.write_u16(Self::count_u16(operations.len(), "operations")?);
-        self.data_offset = MSG_TOTAL_HEADER_SIZE as usize;
+        self.write_header_txn(
+            0,
+            INFO2_WRITE | INFO2_RESPOND_ALL_OPS,
+            0,
+            0,
+            policy.expiration.into(),
+            field_count,
+            Self::count_u16(operations.len(), "operations")?,
+        );
 
         self.write_key(key, false)?;
 
@@ -2982,6 +3154,293 @@ impl Buffer {
         Ok(())
     }
 }
+
+/// Proofs by Kani (`cargo kani`) of how a buffer leases from the pool: see
+/// `proofs/client/README.md` at the workspace root.
+///
+/// The decision of a resize ([`lease_plan`]) is proved for every size,
+/// capacity and threshold. What a resize then does to the bytes is three
+/// arms of a few `Vec` calls, on which Kani does not finish even for
+/// buffers of five bytes: that part is tested, over every combination of
+/// the sizes around each boundary
+/// (`tests::pooled_and_plain_resize_agree_at_every_boundary`).
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::net::buffer_pool::TieredBufferPool;
+
+    /// A read of `N` bytes at any place of any reply of up to eight bytes:
+    /// it gives the bytes that are there exactly when all of them are, and
+    /// nothing otherwise. No place and no width makes it panic or overflow.
+    fn a_read_gives_the_bytes_that_are_there<const N: usize>() {
+        let reply: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= reply.len());
+        let at: usize = kani::any();
+        let read = bytes_at::<N>(&reply[..len], at);
+        match read {
+            Some(bytes) => {
+                assert!(at <= len && N <= len - at);
+                let mut i = 0;
+                while i < N {
+                    assert_eq!(bytes[i], reply[at + i]);
+                    i += 1;
+                }
+            }
+            None => assert!(at > len || N > len - at),
+        }
+    }
+
+    /// The body of a reply is what its size leaves after its header, and a
+    /// reply smaller than its header has none: no header underflows.
+    #[kani::proof]
+    fn the_body_of_a_reply_is_its_size_less_its_header() {
+        let proto: u64 = kani::any();
+        let header_length: u8 = kani::any();
+        let size = proto & 0xFFFF_FFFF_FFFF;
+        match body_size_of(proto, header_length) {
+            Some(body) => assert!(body as u64 + header_length as u64 == size),
+            None => assert!(size < header_length as u64),
+        }
+    }
+
+    /// The first word of a request is its version, its type and the size
+    /// of what follows the word, for a request of any size a buffer holds,
+    /// with and without the room kept for compression.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn the_first_word_of_a_request_is_its_version_type_and_size() {
+        let compress: bool = kani::any();
+        let mut buffer = Buffer::for_proof(24);
+        buffer.set_compress(compress, 0);
+        let start = buffer.compress_offset;
+        let end: usize = kani::any();
+        kani::assume(end >= start + 8 && end <= MAX_BUFFER_SIZE);
+        buffer.data_offset = end;
+        buffer.end();
+        let mut word: u64 = 0;
+        let mut i = 0;
+        while i < 8 {
+            word = (word << 8) | buffer.data_buffer[start + i] as u64;
+            i += 1;
+        }
+        assert_eq!(word >> 56, CL_MSG_VERSION as u64);
+        assert_eq!((word >> 48) & 0xff, AS_MSG_TYPE as u64);
+        assert_eq!(word & 0xFFFF_FFFF_FFFF, (end - start - 8) as u64);
+    }
+
+    /// The header of a field declares the field's data and its type byte,
+    /// for data of any size a buffer holds.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_field_header_declares_its_data_and_its_type_byte() {
+        let mut buffer = Buffer::for_proof(5);
+        let size: usize = kani::any();
+        kani::assume(size <= MAX_BUFFER_SIZE);
+        buffer.write_field_header(size, FieldType::Namespace);
+        assert_eq!(buffer.data_offset, 5);
+        let declared = u32::from_be_bytes([
+            buffer.data_buffer[0],
+            buffer.data_buffer[1],
+            buffer.data_buffer[2],
+            buffer.data_buffer[3],
+        ]);
+        assert_eq!(declared as usize, size + 1);
+        assert_eq!(buffer.data_buffer[4], FieldType::Namespace as u8);
+        // And it is the header the reader of fields takes.
+        assert_eq!(field_at(&buffer.data_buffer, 0).is_some(), size == 0);
+    }
+
+    /// A field that is read is in the reply, all of it, and it is the field
+    /// the bytes say: no length, at no place, reads outside the reply or
+    /// overflows.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_field_that_is_read_is_all_in_the_reply() {
+        let reply: [u8; 12] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= reply.len());
+        let at: usize = kani::any();
+        if let Some((field_type, data_size)) = field_at(&reply[..len], at) {
+            assert!(at <= len && 5 <= len - at && data_size <= len - at - 5);
+            assert_eq!(field_type, reply[at + 4]);
+            let declared = u32::from_be_bytes([
+                reply[at],
+                reply[at + 1],
+                reply[at + 2],
+                reply[at + 3],
+            ]);
+            assert_eq!(declared as usize, data_size + 1);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_one_byte_gives_the_byte_that_is_there() {
+        a_read_gives_the_bytes_that_are_there::<1>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_two_bytes_gives_the_bytes_that_are_there() {
+        a_read_gives_the_bytes_that_are_there::<2>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_four_bytes_gives_the_bytes_that_are_there() {
+        a_read_gives_the_bytes_that_are_there::<4>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn a_read_of_eight_bytes_gives_the_bytes_that_are_there() {
+        a_read_gives_the_bytes_that_are_there::<8>();
+    }
+
+    /// The capacity of the buffer a `GiveBack` leaves.
+    const fn kept(size: usize) -> usize {
+        if size > INITIAL_BUFFER_SIZE {
+            size
+        } else {
+            INITIAL_BUFFER_SIZE
+        }
+    }
+
+    /// B14. A size that fits never takes a buffer; the buffer is given up
+    /// only for a size at or under the threshold, and only where it is
+    /// above both the threshold and the size a connection starts with: the
+    /// buffer of its own is never given up, whatever the threshold.
+    #[kani::proof]
+    fn a_size_that_fits_keeps_the_buffer_unless_a_lease_is_given_up() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        let plan = lease_plan(size, capacity, threshold);
+
+        if size <= capacity {
+            assert!(plan != LeasePlan::Lease);
+        }
+        if plan == LeasePlan::GiveBack {
+            assert!(size <= threshold && capacity > threshold);
+            assert!(capacity > INITIAL_BUFFER_SIZE);
+        }
+        if capacity <= INITIAL_BUFFER_SIZE && size <= capacity {
+            assert!(plan == LeasePlan::Keep);
+        }
+    }
+
+    /// B10. A buffer is taken from the pool exactly when the size does not
+    /// fit and is above the threshold; so a buffer above the threshold is
+    /// never grown in place, where its capacity would stop being a class's.
+    #[kani::proof]
+    fn a_size_above_the_threshold_that_does_not_fit_is_leased() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        let plan = lease_plan(size, capacity, threshold);
+
+        assert!((plan == LeasePlan::Lease) == (size > capacity && size > threshold));
+        // Growing in place is for sizes at or under the threshold only.
+        if plan == LeasePlan::Keep && size > capacity {
+            assert!(size <= threshold);
+        }
+    }
+
+    /// B11. Nothing above the threshold is held for a size at or under it,
+    /// but the buffer a connection starts with.
+    #[kani::proof]
+    fn a_lease_is_given_up_for_a_small_size() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        kani::assume(size <= threshold);
+        kani::assume(capacity > threshold && capacity > INITIAL_BUFFER_SIZE);
+
+        assert!(lease_plan(size, capacity, threshold) == LeasePlan::GiveBack);
+    }
+
+    /// B14. No churn: after a lease or a give-back, the next resize to any
+    /// size that fits what is then held does neither again, unless it
+    /// crosses the threshold the other way.
+    #[kani::proof]
+    fn the_plan_settles() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        let next: usize = kani::any();
+
+        match lease_plan(size, capacity, threshold) {
+            LeasePlan::GiveBack => {
+                // What is kept is small: no size makes it be given up.
+                assert!(lease_plan(next, kept(size), threshold) != LeasePlan::GiveBack);
+            }
+            LeasePlan::Lease => {
+                // The pool gives at least the size asked.
+                let leased: usize = kani::any();
+                kani::assume(leased >= size);
+                if next <= leased && next > threshold {
+                    assert!(lease_plan(next, leased, threshold) == LeasePlan::Keep);
+                }
+            }
+            LeasePlan::Keep => {
+                // Grown in place where the size does not fit: still its own.
+                if size > capacity {
+                    let grown = grown_capacity(size, capacity, threshold);
+                    assert!(lease_plan(next, grown, threshold) != LeasePlan::GiveBack);
+                }
+            }
+        }
+    }
+
+    /// B14. Growing in place gives room for the size, at least doubles the
+    /// buffer while the limit allows (so that growth stays amortized), and
+    /// stays at or under the limit of a buffer of its own.
+    #[kani::proof]
+    fn growth_in_place_stays_under_the_limit() {
+        let (size, capacity, threshold): (usize, usize, usize) = kani::any();
+        kani::assume(lease_plan(size, capacity, threshold) == LeasePlan::Keep && size > capacity);
+
+        let grown = grown_capacity(size, capacity, threshold);
+
+        assert!(grown >= size && grown > capacity);
+        assert!(grown <= own_limit(threshold));
+        assert!(grown >= capacity.saturating_mul(2) || grown == own_limit(threshold));
+    }
+
+    /// B15. A buffer that is dropped gives what it holds to the pool, once:
+    /// the pool keeps it where it is of a class. A pool of the classes 2
+    /// and 4, any length in the buffer.
+    fn drop_gives_the_buffer_back(capacity: usize) {
+        let pool = TieredBufferPool::for_proofs();
+        let mut buffer = Buffer::with_pool(kani::any(), pool.clone());
+        let len: usize = kani::any();
+        kani::assume(len <= capacity);
+        let mut data = vec![0u8; capacity];
+        // SAFETY: within what was allocated and written.
+        unsafe { data.set_len(len) };
+        buffer.data_buffer = data;
+
+        drop(buffer);
+
+        assert!(pool.held(2) == usize::from(capacity == 2));
+        assert!(pool.held(4) == usize::from(capacity == 4));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn drop_gives_a_small_lease_back() {
+        drop_gives_the_buffer_back(2);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn drop_gives_a_large_lease_back() {
+        drop_gives_the_buffer_back(4);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn drop_of_a_buffer_of_no_class_gives_nothing() {
+        drop_gives_the_buffer_back(3);
+    }
+}
+
+#[cfg(test)]
+#[path = "request_tests.rs"]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3027,6 +3486,102 @@ mod tests {
         // The returned lease is reused by the next big growth.
         buf.resize_buffer(100_000).unwrap();
         assert_eq!(buf.data_buffer.as_ptr(), leased_ptr);
+    }
+
+    /// A threshold below the size of the buffer a connection starts with must
+    /// not make every resize allocate: the small buffer is not a lease.
+    #[test]
+    fn pooled_resize_of_a_small_buffer_does_not_allocate() {
+        let mut buf = Buffer::with_pool(512, test_pool());
+
+        buf.resize_buffer(100).unwrap();
+        let ptr = buf.data_buffer.as_ptr();
+        for size in [200, 50, 400, 100] {
+            buf.resize_buffer(size).unwrap();
+            assert_eq!(
+                buf.data_buffer.as_ptr(),
+                ptr,
+                "a resize to {size} bytes that fits the buffer must keep it"
+            );
+        }
+    }
+
+    /// B9, by enumeration (Kani does not finish on it). A buffer with a pool
+    /// and one without, after the same three resizes, for every combination
+    /// of the sizes around each boundary and every threshold below: the
+    /// same length and the same bytes, what was written kept as far as
+    /// every resize reached and zero where a resize added bytes. And the
+    /// accounting: a buffer above the threshold is a lease of the class of
+    /// its size, and nothing above the threshold is held for a size under.
+    #[test]
+    fn pooled_and_plain_resize_agree_at_every_boundary() {
+        const SIZES: [usize; 14] = [
+            0, 1, 512, 1023, 1024, 1025, 8191, 8192, 8193, 16_384, 16_385, 70_000, 1_048_576,
+            1_048_577,
+        ];
+        const THRESHOLDS: [usize; 7] = [0, 512, 1024, 2000, 8192, 10_000, 65_536];
+        let fill = |data: &mut Vec<u8>| {
+            for (i, byte) in data.iter_mut().enumerate() {
+                *byte = (i % 251) as u8 + 1;
+            }
+        };
+        let class = |size: usize| {
+            if size > 1_048_576 {
+                size
+            } else {
+                size.max(8192).next_power_of_two()
+            }
+        };
+
+        for threshold in THRESHOLDS {
+            for first in SIZES {
+                for second in SIZES {
+                    for third in SIZES {
+                        let pool = test_pool();
+                        let mut pooled = Buffer::with_pool(threshold, pool.clone());
+                        let mut plain = Buffer::new(threshold);
+                        pooled.resize_buffer(first).unwrap();
+                        plain.resize_buffer(first).unwrap();
+                        fill(&mut pooled.data_buffer);
+                        fill(&mut plain.data_buffer);
+
+                        let mut written = first;
+                        for size in [second, third] {
+                            let before = pooled.data_buffer.capacity();
+                            pooled.resize_buffer(size).unwrap();
+                            plain.resize_buffer(size).unwrap();
+                            written = written.min(size);
+                            let case = (threshold, first, second, third);
+
+                            assert_eq!(pooled.data_buffer.len(), size, "{case:?}");
+                            assert!(pooled.data_buffer == plain.data_buffer, "{case:?}");
+                            assert!(
+                                pooled.data_buffer[..written]
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(i, byte)| *byte == (i % 251) as u8 + 1),
+                                "{case:?}: bytes written are kept"
+                            );
+                            assert!(
+                                pooled.data_buffer[written..].iter().all(|byte| *byte == 0),
+                                "{case:?}: bytes added are zero"
+                            );
+
+                            let capacity = pooled.data_buffer.capacity();
+                            if size > threshold && size > before {
+                                assert_eq!(capacity, class(size), "{case:?}: a lease");
+                            }
+                            if size <= threshold {
+                                assert!(
+                                    capacity <= threshold.max(INITIAL_BUFFER_SIZE),
+                                    "{case:?}: {capacity} bytes held for a size under the threshold"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3661,6 +4216,72 @@ mod tests {
         assert!(buf.read_str(4).is_err());
         assert_eq!(buf.read_blob(3).unwrap(), vec![2, 3, 4]);
         assert_eq!(buf.remaining(), 0);
+    }
+
+    #[test]
+    fn a_skip_past_the_reply_is_an_error_and_moves_nothing() {
+        let mut buf = Buffer::new(0);
+        buf.data_buffer = vec![1, 2, 3, 4];
+        buf.data_offset = 1;
+        assert!(buf.skip(4).is_err());
+        assert!(buf.skip(usize::MAX).is_err());
+        assert_eq!(buf.data_offset, 1);
+        buf.skip(3).unwrap();
+        assert_eq!(buf.data_offset, 4);
+        buf.skip(0).unwrap();
+        assert!(buf.skip(1).is_err());
+    }
+
+    #[test]
+    fn a_reply_smaller_than_its_header_has_no_body() {
+        // The first nine bytes of a reply: version 2, type 3, the size of
+        // what follows the first eight bytes, then the header's length.
+        let header = |size: u64, header_length: u8| {
+            let mut buf = Buffer::new(0);
+            buf.data_buffer = ((2 << 56) | (3 << 48) | size).to_be_bytes().to_vec();
+            buf.data_buffer.push(header_length);
+            buf
+        };
+        assert_eq!(header(22, 22).body_size().unwrap(), 0);
+        assert_eq!(header(100, 22).body_size().unwrap(), 78);
+        for size in [0, 21] {
+            let err = header(size, 22).body_size().expect_err("smaller than its header");
+            assert!(matches!(err.kind(), crate::ErrorKind::BadResponse), "{err}");
+        }
+        // A header that is not all there.
+        let mut cut = header(100, 22);
+        cut.data_buffer.truncate(8);
+        assert!(cut.body_size().is_err());
+    }
+
+    /// The fields of a reply, damaged in every small way, walked the three
+    /// ways the client walks them: the cursor stays in the reply.
+    #[test]
+    fn any_field_section_is_walked_or_refused() {
+        use crate::commands::as_msg_fields::AsMsgFields;
+
+        let fields: Vec<u8> = [
+            encode_field(FieldType::RecordVersion as u8, &[9, 0, 0, 0, 0, 0, 0]),
+            encode_field(99, &[1, 2, 3]),
+            encode_field(FieldType::ErrorMessage as u8, &[0x81, 0x01, 0x07]),
+        ]
+        .concat();
+        let mut buf = Buffer::new(0);
+        for damaged in crate::mangle::mangled(&fields) {
+            for field_count in [3, 4] {
+                buf.data_buffer.clone_from(&damaged);
+                buf.data_offset = 0;
+                let _ = buf.parse_response_fields(field_count);
+                assert!(buf.data_offset <= damaged.len(), "{damaged:?}");
+
+                buf.data_offset = 0;
+                if buf.parse_fields_for_version(field_count).is_ok() {
+                    assert!(buf.data_offset <= damaged.len(), "{damaged:?}");
+                }
+
+                let _ = AsMsgFields::from_buffer(&damaged, 0, field_count);
+            }
+        }
     }
 
     #[test]

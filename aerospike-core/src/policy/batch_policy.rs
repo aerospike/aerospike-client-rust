@@ -31,8 +31,8 @@ pub struct BatchPolicy {
     #[cfg_attr(feature = "dynamic-config", config(flatten))]
     pub base_policy: BasePolicy,
 
-    /// Concurrency mode for batch requests: one node after another, or all
-    /// nodes at once. Default: `Parallel`.
+    /// How the nodes of the batch are asked: from the task of the caller,
+    /// or from one task for each node. See [`Concurrency`]. Default: `Parallel`.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub concurrency: Concurrency,
 
@@ -70,9 +70,8 @@ pub struct BatchPolicy {
     ///
     /// If false, the server will stop the batch to its node on most key specific errors.
     /// The exceptions are `ResultCode::KeyNotFoundError` and `ResultCode::FilteredOut` which never stop the batch.
-    /// The client will stop the entire batch on node specific errors for sync commands
-    /// that are run in sequence ([`Concurrency::Sequential`]). The client will not stop
-    /// the entire batch for async commands or sync commands run in parallel.
+    /// The client never stops the batch on a node specific error, whatever the
+    /// [`Concurrency`]: the keys of the other nodes are still processed.
     ///
     /// Server versions < 6.0 do not support this field and treat this value as false
     /// for key specific errors.

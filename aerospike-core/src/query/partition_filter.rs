@@ -101,7 +101,7 @@ impl PartitionFilter {
     /// This method only works for scan or query with nil filter (primary index query).
     /// This method does not work for a secondary index query because the digest alone
     /// is not sufficient to determine a cursor in a secondary index query.   
-    pub fn by_key(key: &Key) -> Self {
+    pub const fn by_key(key: &Key) -> Self {
         PartitionFilter {
             begin: key.partition_id(),
             count: 1,
@@ -264,7 +264,7 @@ impl<'de> Deserialize<'de> for PartitionFilter {
             partitions,
         } = FilterRepr::deserialize(deserializer)?;
 
-        if count == 0 || begin >= node::PARTITIONS || begin + count > node::PARTITIONS {
+        if !crate::query::round_rules::range_fits(begin, count, node::PARTITIONS) {
             return Err(D::Error::custom(format!(
                 "invalid partition range ({begin},{count})"
             )));
@@ -639,6 +639,10 @@ mod tests {
             "begin past the last partition"
         );
         assert!(parse(json(4000, 97, &[])).is_err(), "range past the end");
+        assert!(
+            parse(json(1, usize::MAX, &[])).is_err(),
+            "a count that wraps the end of the range"
+        );
         assert!(parse(json(0, 0, &[])).is_err(), "empty range");
     }
 }

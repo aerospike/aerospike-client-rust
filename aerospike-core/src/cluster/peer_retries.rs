@@ -26,6 +26,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Poll, Waker};
 
 use aerospike_rt::time::{Duration, Instant};
 use futures::channel::oneshot;
@@ -53,9 +54,18 @@ pub enum Retry {
     Pending,
 }
 
+/// The attempts of every peer that have not ended, and the close that waits
+/// for the last of them.
+#[derive(Default)]
+struct Running {
+    count: AtomicUsize,
+    waiter: Mutex<Option<Waker>>,
+}
+
 /// One background attempt against a peer. Dropping it frees its in-flight
 /// slot.
 pub struct Attempt {
+    running: Arc<Running>,
     in_flight: Arc<AtomicUsize>,
     found: Arc<Mutex<Option<Found>>>,
     stop: Shared<oneshot::Receiver<()>>,
@@ -84,6 +94,12 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        if self.running.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let waiter = lock(&self.running.waiter).take();
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
     }
 }
 
@@ -103,6 +119,7 @@ struct Entry {
 #[derive(Default)]
 pub struct PeerRetries {
     entries: Mutex<HashMap<String, Entry>>,
+    running: Arc<Running>,
 }
 
 impl fmt::Debug for PeerRetries {
@@ -110,6 +127,7 @@ impl fmt::Debug for PeerRetries {
         let peers: Vec<String> = lock(&self.entries).keys().cloned().collect();
         f.debug_struct("PeerRetries")
             .field("peers", &peers)
+            .field("running", &self.running.count.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -134,7 +152,9 @@ impl PeerRetries {
         {
             entry.in_flight.fetch_add(1, Ordering::Relaxed);
             entry.started = Instant::now();
+            self.running.count.fetch_add(1, Ordering::SeqCst);
             spawn(Attempt {
+                running: self.running.clone(),
                 in_flight: entry.in_flight.clone(),
                 found: entry.found.clone(),
                 stop: entry.stopped.clone(),
@@ -167,9 +187,26 @@ impl PeerRetries {
         lock(&self.entries).retain(|_, entry| std::mem::take(&mut entry.seen));
     }
 
-    /// Stops every attempt in flight.
-    pub fn clear(&self) {
+    /// Stops every attempt in flight and returns when the last has ended:
+    /// from then on none of them calls into the cluster, or into the address
+    /// translator a validation asks. An attempt ends at its next wait, so
+    /// this is short unless the attempt is inside a call that blocks. For
+    /// the close of a client, which starts no attempt after it; one caller
+    /// at a time, since one waiter is woken.
+    pub async fn stop(&self) {
         lock(&self.entries).clear();
+        std::future::poll_fn(|cx| {
+            // The waker first, the count after it: an attempt that ends in
+            // between finds the waker, and one that ended before is seen in
+            // the count.
+            *lock(&self.running.waiter) = Some(cx.waker().clone());
+            if self.running.count.load(Ordering::SeqCst) == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
@@ -200,6 +237,23 @@ mod tests {
         assert!(matches!(retry, Retry::Pending));
         retries.next("BB9A", Duration::from_secs(60), |a| attempts.push(a));
         assert_eq!(attempts.len(), 1, "the second pass is inside the interval");
+    }
+
+    /// The interval runs from the start of the last attempt, not from the
+    /// first failure: once it has passed, one attempt starts, and the passes
+    /// right after it start none.
+    #[aerospike_macro::test]
+    async fn the_interval_runs_from_the_last_attempt() {
+        let retries = PeerRetries::default();
+        retries.failed("BB9A");
+        let interval = Duration::from_millis(200);
+        aerospike_rt::sleep(interval + Duration::from_millis(50)).await;
+        let mut attempts = Vec::new();
+        retries.next("BB9A", interval, |a| attempts.push(a));
+        assert_eq!(attempts.len(), 1, "the interval since the failure has passed");
+        retries.next("BB9A", interval, |a| attempts.push(a));
+        retries.next("BB9A", interval, |a| attempts.push(a));
+        assert_eq!(attempts.len(), 1, "an attempt has just started");
     }
 
     #[aerospike_macro::test]
@@ -255,6 +309,40 @@ mod tests {
         let retry = retries.next("BB9A", Duration::ZERO, |_| panic!("the peer validated"));
         assert!(matches!(retry, Retry::Found(_)));
         assert!(!stuck.await, "taking the result stopped the stuck attempt");
+    }
+
+    /// `stop` returns only when every attempt has ended, also one that is
+    /// inside a call that does not look at the stop.
+    #[aerospike_macro::test]
+    async fn stop_waits_for_the_attempts_in_flight() {
+        let retries = Arc::new(PeerRetries::default());
+        retries.stop().await;
+
+        retries.failed("BB9A");
+        let mut attempts = Vec::new();
+        retries.next("BB9A", Duration::ZERO, |a| attempts.push(a));
+        let attempt = attempts.pop().expect("one attempt");
+        let (release, released) = oneshot::channel::<()>();
+        // An attempt in a call that blocks its task, as a translator may.
+        let busy = aerospike_rt::spawn(async move {
+            let _ = released.await;
+            drop(attempt);
+        });
+
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopping = aerospike_rt::spawn({
+            let (retries, stopped) = (retries.clone(), stopped.clone());
+            async move {
+                retries.stop().await;
+                stopped.store(true, Ordering::SeqCst);
+            }
+        });
+        aerospike_rt::sleep(Duration::from_millis(50)).await;
+        assert!(!stopped.load(Ordering::SeqCst), "an attempt is still in flight");
+        release.send(()).unwrap();
+        let _ = busy.await;
+        let _ = stopping.await;
+        assert!(stopped.load(Ordering::SeqCst));
     }
 
     #[aerospike_macro::test]

@@ -34,34 +34,32 @@ pub struct ResultStream(Arc<ResultSet>);
 /// consumes them through [`ResultSet::into_stream`]. Most aggregations
 /// produce a single final value; a UDF whose last operation is a `map` or
 /// `filter` can produce many.
+///
+/// Dropping the last handle to a result set closes it, as
+/// [`close`](Self::close) does: the tasks that feed it stop.
 #[derive(Debug)]
 pub struct ResultSet {
+    /// What the tasks of the aggregation hold. They do not hold the result
+    /// set itself, so that its last handle going away is something they
+    /// see.
+    queue: Arc<ResultQueue>,
+}
+
+/// The queue between the tasks of an aggregation and the consumer. The
+/// tasks hold this; the caller holds the [`ResultSet`] around it.
+#[derive(Debug)]
+pub struct ResultQueue {
     rx: Receiver<Result<Value>>,
     tx: Sender<Result<Value>>,
     active: AtomicBool,
 }
 
-impl ResultSet {
-    pub(crate) fn new(queue_size: usize) -> Self {
-        let (tx, rx) = async_channel::bounded(queue_size.max(1));
-        ResultSet {
-            rx,
-            tx,
-            active: AtomicBool::new(true),
-        }
-    }
-
-    /// Close the result set. Further values are discarded.
-    pub fn close(&self) {
+impl ResultQueue {
+    pub(crate) fn close(&self) {
         self.active.store(false, Ordering::Relaxed);
         // Close the channel so consumers observe the end of the stream;
         // buffered values can still be drained.
         self.rx.close();
-    }
-
-    /// Check whether the aggregation is still producing values.
-    pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn push(&self, value: Result<Value>) -> Result<()> {
@@ -70,12 +68,51 @@ impl ResultSet {
             Err(_) => Err(crate::Error::stream_terminated(None)),
         }
     }
+}
+
+impl Drop for ResultSet {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl ResultSet {
+    pub(crate) fn new(queue_size: usize) -> Self {
+        let (tx, rx) = async_channel::bounded(queue_size.max(1));
+        Self {
+            queue: Arc::new(ResultQueue {
+                rx,
+                tx,
+                active: AtomicBool::new(true),
+            }),
+        }
+    }
+
+    /// The side of the result set the tasks of the aggregation hold.
+    pub(crate) const fn queue(&self) -> &Arc<ResultQueue> {
+        &self.queue
+    }
+
+    /// Close the result set. Further values are discarded.
+    pub fn close(&self) {
+        self.queue.close();
+    }
+
+    /// Check whether the aggregation is still producing values.
+    pub fn is_active(&self) -> bool {
+        self.queue.active.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn push(&self, value: Result<Value>) -> Result<()> {
+        self.queue.push(value).await
+    }
 
     #[cfg(feature = "sync")]
     /// Returns a result from the queue if one is available. Otherwise,
     /// returns None. Available via the blocking `aerospike-sync` client.
     pub fn next_value(&self) -> Option<Result<Value>> {
-        self.rx.try_recv().ok()
+        self.queue.rx.try_recv().ok()
     }
 
     /// Converts a reference to a [`ResultSet`] into a [`ResultStream`] that
@@ -93,7 +130,7 @@ impl Iterator for &ResultSet {
     /// arrives; ends once the result set is closed and drained. Available
     /// via the blocking `aerospike-sync` client.
     fn next(&mut self) -> Option<Result<Value>> {
-        self.rx.recv_blocking().ok()
+        self.queue.rx.recv_blocking().ok()
     }
 }
 
@@ -104,7 +141,7 @@ impl futures::Stream for ResultStream {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        match self.0.rx.try_recv() {
+        match self.0.queue.rx.try_recv() {
             Ok(r) => std::task::Poll::Ready(Some(r)),
             // Channel closed and drained: the stream has ended.
             Err(e) if e.is_closed() => std::task::Poll::Ready(None),
@@ -173,6 +210,27 @@ mod tests {
         let rs = ResultSet::new(8);
         rs.close();
         assert!(block_on(rs.push(Ok(Value::Int(1)))).is_err());
+    }
+
+    /// A task of the aggregation that waits for room in the queue is let
+    /// go when the caller drops the result set. (The tasks held the result
+    /// set itself, which has both ends of the queue, so a result set
+    /// dropped with values to come left them waiting for good.)
+    #[test]
+    fn a_push_that_waits_for_room_ends_when_the_result_set_is_dropped() {
+        let rs = Arc::new(ResultSet::new(1));
+        let queue = rs.queue().clone();
+        block_on(queue.push(Ok(Value::Int(1)))).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(block_on(queue.push(Ok(Value::Int(2)))).is_err());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(done_rx.try_recv().is_err(), "the queue had room");
+        drop(rs);
+        assert!(done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the push still waits"));
     }
 
     #[test]

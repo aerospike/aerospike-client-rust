@@ -15,6 +15,8 @@
 use std::sync::Arc;
 
 use crate::cluster::{Cluster, Node};
+use crate::commands::buffer::Buffer;
+use crate::commands::field_type::FieldType;
 use crate::commands::{Command, SingleCommand};
 use crate::errors::{Error, Result};
 use crate::net::Connection;
@@ -88,6 +90,17 @@ impl Command for TxnAddKeysCommand<'_> {
         true
     }
 
+    /// A write of the monitor record: its failure can be in doubt.
+    fn is_write(&self) -> bool {
+        true
+    }
+
+    /// Sent and not answered, by a failure or by a dropped call: the monitor
+    /// record may be there, and the client has no deadline to know it by.
+    fn on_in_doubt(&self) {
+        self.txn.on_monitor_in_doubt();
+    }
+
     fn prepare_retry(&mut self, is_client_timeout: bool) {
         self.single_command.prepare_retry(is_client_timeout);
     }
@@ -99,7 +112,7 @@ impl Command for TxnAddKeysCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13)));
+        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
 
         if result_code != ResultCode::Ok {
             let detail = SingleCommand::read_error_detail(conn).await?;
@@ -107,35 +120,104 @@ impl Command for TxnAddKeysCommand<'_> {
         }
 
         // Parse the deadline from the response fields.
-        let sz = conn.buffer.read_i64(None);
-        let header_length = i64::from(conn.buffer.read_u8(None));
-        let receive_size = ((sz & 0xFFFF_FFFF_FFFF) - header_length) as usize;
+        let receive_size = conn.buffer.body_size()?;
 
         conn.buffer.reset_offset();
-        let field_count = conn.buffer.read_u16(Some(26)) as usize;
+        let field_count = conn.buffer.read_u16(Some(26))? as usize;
 
         if receive_size > 0 {
             conn.buffer.resize_buffer(receive_size)?;
             conn.read_body(receive_size).await?;
             conn.buffer.reset_offset();
 
-            // Parse MRT_DEADLINE from fields.
-            for _ in 0..field_count {
-                let field_len = conn.buffer.read_i32(None) as usize;
-                let field_type = conn.buffer.read_u8(None);
-                let data_size = field_len - 1;
-
-                if field_type == crate::commands::field_type::FieldType::MrtDeadline as u8
-                    && data_size == 4
-                {
-                    let deadline = conn.buffer.read_u32_little_endian(None) as i32;
-                    self.txn.set_deadline(deadline);
-                } else {
-                    conn.buffer.data_offset += data_size;
-                }
+            if let Some(deadline) = deadline_in(&mut conn.buffer, field_count)? {
+                self.txn.set_deadline(deadline);
             }
         }
 
         Ok(())
+    }
+}
+
+/// The transaction's deadline among the `field_count` fields at the cursor,
+/// when the server sent one.
+fn deadline_in(buffer: &mut Buffer, field_count: usize) -> Result<Option<i32>> {
+    let mut deadline = None;
+    for _ in 0..field_count {
+        let (field_type, data_size) = buffer.read_field_header()?;
+        if field_type == FieldType::MrtDeadline as u8 && data_size == 4 {
+            deadline = Some(buffer.read_u32_little_endian(None)? as i32);
+        } else {
+            buffer.skip(data_size)?;
+        }
+    }
+    Ok(deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deadline_in;
+    use crate::commands::buffer::Buffer;
+    use crate::commands::field_type::FieldType;
+    use crate::ErrorKind;
+
+    fn reply(bytes: &[u8]) -> Buffer {
+        let mut buffer = Buffer::new(0);
+        buffer.data_buffer = bytes.to_vec();
+        buffer.data_offset = 0;
+        buffer
+    }
+
+    /// One field as it is on the wire, with the length given, right or wrong.
+    fn field(len: u32, field_type: u8, data: &[u8]) -> Vec<u8> {
+        let mut bytes = len.to_be_bytes().to_vec();
+        bytes.push(field_type);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    #[test]
+    fn the_deadline_is_read_among_the_fields() {
+        let deadline = FieldType::MrtDeadline as u8;
+        let mut bytes = field(3, 200, &[1, 2]);
+        bytes.extend(field(5, deadline, &77i32.to_le_bytes()));
+        assert_eq!(deadline_in(&mut reply(&bytes), 2).unwrap(), Some(77));
+        assert_eq!(deadline_in(&mut reply(&field(3, 200, &[1, 2])), 1).unwrap(), None);
+        // A deadline that is not four bytes is not a deadline.
+        assert_eq!(deadline_in(&mut reply(&field(3, deadline, &[1, 2])), 1).unwrap(), None);
+    }
+
+    #[test]
+    fn any_fields_give_a_deadline_or_an_error() {
+        let mut bytes = field(3, 200, &[1, 2]);
+        bytes.extend(field(5, FieldType::MrtDeadline as u8, &77i32.to_le_bytes()));
+        for damaged in crate::mangle::mangled(&bytes) {
+            for field_count in [2, 3] {
+                let mut buffer = reply(&damaged);
+                if deadline_in(&mut buffer, field_count).is_ok() {
+                    assert!(buffer.data_offset <= damaged.len(), "{damaged:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_that_is_not_all_there_is_an_error() {
+        let deadline = FieldType::MrtDeadline as u8;
+        for bytes in [
+            // A field of no length: the length counts the type byte.
+            field(0, deadline, &77i32.to_le_bytes()),
+            // A field longer than the reply.
+            field(9, 200, &[1, 2]),
+            field(u32::MAX, 200, &[1, 2]),
+            // A reply that ends in a field's header.
+            vec![0, 0, 0],
+        ] {
+            let err = deadline_in(&mut reply(&bytes), 1).expect_err("a field cut short");
+            assert!(matches!(err.kind(), ErrorKind::BadResponse), "{err}");
+        }
+        // More fields declared than the reply holds.
+        let err = deadline_in(&mut reply(&field(3, 200, &[1, 2])), 2).expect_err("a missing field");
+        assert!(matches!(err.kind(), ErrorKind::BadResponse), "{err}");
     }
 }

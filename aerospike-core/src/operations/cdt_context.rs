@@ -104,11 +104,11 @@ pub fn ctx_from_bytes(bytes: &[u8]) -> Result<Vec<CdtContext>> {
     buf.data_offset = 0;
 
     // Top-level array of (id, value) pairs.
-    let header = buf.read_u8(None);
+    let header = buf.read_u8(None)?;
     let total = match header {
         0x90..=0x9f => (header & 0x0f) as usize,
-        0xdc => buf.read_u16(None) as usize,
-        0xdd => buf.read_u32(None) as usize,
+        0xdc => buf.read_u16(None)? as usize,
+        0xdd => buf.read_u32(None)? as usize,
         _ => {
             return Err(Error::bad_response(format!(
                 "Invalid CTX array header: 0x{header:02x}"
@@ -125,7 +125,7 @@ pub fn ctx_from_bytes(bytes: &[u8]) -> Result<Vec<CdtContext>> {
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let id = read_msgpack_uint(&mut buf)?;
-        let next = buf.peek();
+        let next = buf.peek()?;
         // bin8/bin16/bin32 → packed expression bytes. Anything else → value.
         if matches!(next, 0xc4..=0xc6) {
             let exp_bytes = read_msgpack_bin(&mut buf)?;
@@ -161,30 +161,30 @@ pub fn ctx_from_base64(b64: &str) -> Result<Vec<CdtContext>> {
 /// type (full 32-bit range, including the high `CTX_AND` bit). We narrow
 /// to `u16` because that's what the Rust `CdtContext::id` field carries.
 fn read_msgpack_uint(buf: &mut Buffer) -> Result<u16> {
-    let header = buf.read_u8(None);
+    let header = buf.read_u8(None)?;
     let v: u32 = match header {
         // positive fixint
         0x00..=0x7f => u32::from(header),
-        0xcc => u32::from(buf.read_u8(None)),
-        0xcd => u32::from(buf.read_u16(None)),
-        0xce => buf.read_u32(None),
+        0xcc => u32::from(buf.read_u8(None)?),
+        0xcd => u32::from(buf.read_u16(None)?),
+        0xce => buf.read_u32(None)?,
         // signed forms — only positive values make sense for a CTX id.
         0xd0 => {
-            let v = i64::from(buf.read_u8(None) as i8);
+            let v = i64::from(buf.read_u8(None)? as i8);
             if v < 0 {
                 return Err(Error::bad_response(format!("Negative CTX id: {v}")));
             }
             v as u32
         }
         0xd1 => {
-            let v = i64::from(buf.read_u16(None) as i16);
+            let v = i64::from(buf.read_u16(None)? as i16);
             if v < 0 {
                 return Err(Error::bad_response(format!("Negative CTX id: {v}")));
             }
             v as u32
         }
         0xd2 => {
-            let v = i64::from(buf.read_u32(None) as i32);
+            let v = i64::from(buf.read_u32(None)? as i32);
             if v < 0 {
                 return Err(Error::bad_response(format!("Negative CTX id: {v}")));
             }
@@ -207,11 +207,11 @@ fn read_msgpack_uint(buf: &mut Buffer) -> Result<u16> {
 /// Read a msgpack `bin8/bin16/bin32` body. Caller must have already
 /// confirmed the prefix byte is one of `0xc4 / 0xc5 / 0xc6`.
 fn read_msgpack_bin(buf: &mut Buffer) -> Result<Vec<u8>> {
-    let header = buf.read_u8(None);
+    let header = buf.read_u8(None)?;
     let len = match header {
-        0xc4 => buf.read_u8(None) as usize,
-        0xc5 => buf.read_u16(None) as usize,
-        0xc6 => buf.read_u32(None) as usize,
+        0xc4 => buf.read_u8(None)? as usize,
+        0xc5 => buf.read_u16(None)? as usize,
+        0xc6 => buf.read_u32(None)? as usize,
         _ => unreachable!("caller already peeked a bin prefix"),
     };
     if buf.data_offset + len > buf.data_buffer.len() {

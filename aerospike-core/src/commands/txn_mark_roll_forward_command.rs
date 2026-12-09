@@ -81,6 +81,11 @@ impl Command for TxnMarkRollForwardCommand<'_> {
         true
     }
 
+    /// A write of the monitor record: its failure can be in doubt.
+    fn is_write(&self) -> bool {
+        true
+    }
+
     fn prepare_retry(&mut self, is_client_timeout: bool) {
         self.single_command.prepare_retry(is_client_timeout);
     }
@@ -92,7 +97,7 @@ impl Command for TxnMarkRollForwardCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13)));
+        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
         self.result_code = Some(result_code);
 
         // `MRT_COMMITTED` means a previous attempt already notified the

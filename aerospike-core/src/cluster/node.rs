@@ -13,6 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+use super::tend_rules::{self, PeersGeneration};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::fmt;
@@ -27,16 +28,19 @@ use aerospike_rt::Mutex as AsyncMutex;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hazarc::AtomicArc;
 
-use crate::cluster::node_validator::{normalize_cluster_name, NodeValidator};
+use crate::cluster::node_validator::{no_node_name, normalize_cluster_name, NodeValidator};
 use crate::cluster::peers::{Peer, Peers};
 use crate::cluster::peers_parser::PeersParser;
 use crate::cluster::Cluster;
 use crate::discovery::{Endpoint, SourceList};
 use crate::cluster::CLIENT_VERSION;
-use crate::commands::Message;
+use crate::commands::{retry_rules, Message};
 use crate::errors::{Error, Result};
 use crate::metrics::{CloseReason, NodeMetrics, PoolGauges};
-use crate::net::{Connection, ConnectionPool, Host, PooledConnection, TailVerdict};
+use crate::net::{
+    sweep_queues, Connection, ConnectionPool, Host, Look, PasswordHash, PooledConnection,
+    TailVerdict,
+};
 use crate::policy::{AdminPolicy, ClientPolicy};
 use crate::Version;
 
@@ -50,6 +54,48 @@ pub const REBALANCE_GENERATION: &str = "rebalance-generation";
 /// or skipped tend pass cannot let it expire in the pool.
 const KEEPALIVE_MARGIN: Duration = Duration::from_secs(1);
 
+/// What the opens of a node's connections last showed: the failure of an
+/// open, kept until the node answers. An open that began before the node
+/// last answered says nothing of the node now, so its failure is dropped.
+#[derive(Debug, Default)]
+struct OpenVerdict {
+    /// How often the node has answered, and the failure of an open that
+    /// began after the last of those times.
+    state: std::sync::Mutex<(u64, Option<Error>)>,
+}
+
+impl OpenVerdict {
+    fn state(&self) -> std::sync::MutexGuard<'_, (u64, Option<Error>)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An open begins: what it gives back to [`failed`](Self::failed).
+    fn begin(&self) -> u64 {
+        self.state().0
+    }
+
+    /// The node answered: an open of a connection or a refresh succeeded.
+    fn answered(&self) {
+        let mut state = self.state();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+    }
+
+    /// An open that began at `began` failed.
+    fn failed(&self, began: u64, err: Error) {
+        let mut state = self.state();
+        if state.0 == began {
+            state.1 = Some(err);
+        }
+    }
+
+    fn failure(&self) -> Option<Error> {
+        self.state().1.clone()
+    }
+}
+
 /// The node instance holding connections and node settings.
 /// Exposed for usage in the sync client interface.
 #[derive(Debug)]
@@ -61,6 +107,9 @@ pub struct Node {
     address: String,
 
     connection_pool: ConnectionPool,
+    /// The client's one password hash, read when the tend connection logs
+    /// in. The pool has the same one.
+    password_hash: PasswordHash,
     /// Long-lived dedicated socket used by `tend()` and friends:
     /// `refresh`, `refresh_peers`, partition map fetch, rack-ids fetch.
     /// Lazy-opened on first use and reused on subsequent tends so we don't
@@ -112,9 +161,13 @@ pub struct Node {
     error_rate_count: AtomicUsize,
     node_max_error_rate: AtomicUsize,
     /// Why the last background connection open failed, until an open or a
-    /// refresh succeeds. While it is set, a command that finds the pool
-    /// empty fails with it instead of waiting for a connection.
-    conn_fill_error: Arc<std::sync::Mutex<Option<Error>>>,
+    /// refresh succeeds. While it is set and the node holds no open
+    /// connection, a command that finds the pool empty fails with it
+    /// instead of waiting for a connection.
+    conn_fill_error: Arc<OpenVerdict>,
+    /// Background opens under way for this node. Each holds a pool slot
+    /// without being a connection yet.
+    fills_in_flight: Arc<OpeningCount>,
     /// Cached hostname that resolves to this node's IP. Populated by
     /// `Cluster::peer_exists` on the first successful DNS-aware match, so
     /// subsequent tends can short-circuit the lookup.
@@ -130,7 +183,61 @@ pub struct Node {
     /// fill tasks. Shared across every node of the cluster and checked against
     /// `ClientPolicy::opening_connection_threshold` before spawning a fill —
     /// mirrors the Go client's `Cluster.connectionThreshold`.
-    opening_connections: Arc<AtomicUsize>,
+    opening_connections: Arc<OpeningCount>,
+}
+
+/// The cluster-wide count of connections being opened in the background. The
+/// atomic is the one the proof tools can stand in for (`net/sync.rs`).
+pub type OpeningCount = crate::net::sync::AtomicUsize;
+
+/// One place in the cluster-wide count of connections being opened in the
+/// background ([`ClientPolicy::opening_connection_threshold`]). The place is
+/// given up when this is dropped, so an open that fails, panics or is dropped
+/// with its task cannot hold it for good.
+struct OpeningPlace(Option<Arc<OpeningCount>>);
+
+impl OpeningPlace {
+    /// `None` when `threshold` opens are under way already. A threshold of
+    /// zero is no limit, and nothing is counted.
+    fn take(opening: &Arc<OpeningCount>, threshold: usize) -> Option<Self> {
+        if threshold == 0 {
+            return Some(Self(None));
+        }
+        opening
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < threshold).then(|| count + 1)
+            })
+            .ok()
+            .map(|_| Self(Some(opening.clone())))
+    }
+}
+
+impl Drop for OpeningPlace {
+    fn drop(&mut self) {
+        if let Some(opening) = &self.0 {
+            opening.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One background open in a node's count of them. It leaves the count when
+/// this is dropped, so an open that panics or is dropped with its task is
+/// not counted for good: the count would then say that the node's
+/// connections are opens under way, and a healthy node would fail commands
+/// that should wait.
+struct FillInFlight(Arc<OpeningCount>);
+
+impl FillInFlight {
+    fn begin(count: &Arc<OpeningCount>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for FillInFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Await a spawned probe task. A panicked task degrades to a failed probe
@@ -154,7 +261,6 @@ impl Drop for Node {
     fn drop(&mut self) {
         debug!("Node closed {self}");
         self.close();
-        self.connection_pool.close();
         // The tend socket (if any) is held inside `tend_connection` and
         // will be torn down by `Connection`'s own `Drop` impl when this
         // `Node` drops — no manual close needed here.
@@ -163,12 +269,29 @@ impl Drop for Node {
 
 impl Node {
     #![allow(missing_docs)]
+    /// A node with a password hash of its own, for a test that has no
+    /// cluster to take one from.
+    #[cfg(test)]
     pub(crate) fn new(
         client_policy: ClientPolicy,
         nv: Arc<NodeValidator>,
         metrics: Arc<NodeMetrics>,
-        opening_connections: Arc<AtomicUsize>,
+        opening_connections: Arc<OpeningCount>,
         buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+    ) -> Self {
+        let password_hash = PasswordHash::of_tested(&client_policy);
+        Self::with_password_hash(client_policy, nv, metrics, opening_connections, buffer_pool, password_hash)
+    }
+
+    /// A node that logs in with the cluster's password hash, on its tend
+    /// connection and on every connection of its pool.
+    pub(crate) fn with_password_hash(
+        client_policy: ClientPolicy,
+        nv: Arc<NodeValidator>,
+        metrics: Arc<NodeMetrics>,
+        opening_connections: Arc<OpeningCount>,
+        buffer_pool: Option<Arc<crate::net::buffer_pool::TieredBufferPool>>,
+        password_hash: PasswordHash,
     ) -> Self {
         Node {
             opening_connections,
@@ -183,7 +306,7 @@ impl Node {
             // ones; it keeps the node's TLS address and the token from
             // validation so it can renew the session over TLS without ever
             // logging in on a clear socket.
-            connection_pool: ConnectionPool::new(
+            connection_pool: ConnectionPool::with_password_hash(
                 nv.aliases[0].clone(),
                 client_policy.clone(),
                 nv.login_host.clone().map(|tls_host| crate::net::LoginOnly {
@@ -192,7 +315,9 @@ impl Node {
                 }),
                 Some(metrics.clone()),
                 buffer_pool,
+                password_hash.clone(),
             ),
+            password_hash,
             metrics,
             tend_connection: AsyncMutex::new(None),
             failures: AtomicUsize::new(0),
@@ -201,7 +326,8 @@ impl Node {
             move_tries: AtomicUsize::new(0),
             error_rate_count: AtomicUsize::new(0),
             node_max_error_rate: AtomicUsize::new(client_policy.max_error_rate),
-            conn_fill_error: Arc::new(std::sync::Mutex::new(None)),
+            conn_fill_error: Arc::new(OpenVerdict::default()),
+            fills_in_flight: Arc::new(OpeningCount::new(0)),
             partition_generation: AtomicIsize::new(-1),
             peers_generation: AtomicIsize::new(-1),
             peers_count: AtomicUsize::new(0),
@@ -240,7 +366,8 @@ impl Node {
     }
 
     /// Consecutive tends in which this node's refresh failed.
-    pub(crate) fn failed_tends(&self) -> usize {
+    #[doc(hidden)] // test support, not a stable API
+    pub fn failed_tends(&self) -> usize {
         self.failed_tends.load(Ordering::Relaxed)
     }
 
@@ -416,33 +543,33 @@ impl Node {
             Ok(map) => map,
             Err(e) => {
                 // On failure, force re-discovery on the next tend cycle.
-                peers.set_gen_changed(true);
+                peers.raise_gen_changed();
                 self.refresh_failed();
                 return Err(e.chain_error("Info command failed"));
             }
         };
 
         if let Err(e) = self.validate_node(&info_map) {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.refresh_failed();
             return Err(e.chain_error("Failed to validate node"));
         }
 
         if let Err(e) = self.verify_peers_generation(&info_map, peers) {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.refresh_failed();
             return Err(e.chain_error("Failed to verify peers generation"));
         }
 
         if let Err(e) = self.verify_partition_generation(&info_map) {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.refresh_failed();
             return Err(e.chain_error("Failed to verify partition generation"));
         }
 
         if rack_aware {
             if let Err(e) = self.verify_rebalance_generation(&info_map) {
-                peers.set_gen_changed(true);
+                peers.raise_gen_changed();
                 self.refresh_failed();
                 return Err(e.chain_error("Failed to verify rebalance generation"));
             }
@@ -453,7 +580,7 @@ impl Node {
         // Reload peers, partitions and racks if there were failures on the
         // previous tend (mirror Java's behavior).
         if self.failures() > 0 {
-            peers.set_gen_changed(true);
+            peers.raise_gen_changed();
             self.partition_changed.store(true, Ordering::Relaxed);
             if rack_aware {
                 self.rebalance_changed.store(true, Ordering::Relaxed);
@@ -463,7 +590,7 @@ impl Node {
         self.reset_failures();
         // The node answers again: the next command waits for a fresh
         // connection instead of failing on an open that failed earlier.
-        self.set_conn_fill_error(None);
+        self.conn_fill_error.answered();
         self.responded.store(true, Ordering::Relaxed);
         self.refresh_count.fetch_add(1, Ordering::Relaxed);
 
@@ -581,7 +708,12 @@ impl Node {
                     source_list,
                 );
                 match cluster.translate_endpoint(&endpoint) {
-                    Ok(host) => translated.push(host),
+                    Ok(to) => {
+                        if to.name != host.name || to.port != host.port {
+                            peer.translated.push(to.clone());
+                        }
+                        translated.push(to);
+                    }
                     Err(e) => warn!("{e}"),
                 }
             }
@@ -650,10 +782,11 @@ impl Node {
         let gen = gen_str.parse::<isize>()?;
 
         let stored = self.peers_generation.load(Ordering::Relaxed);
-        if stored != gen {
-            peers.set_gen_changed(true);
-
-            if stored > gen && stored != -1 {
+        match tend_rules::peers_generation(stored, gen) {
+            PeersGeneration::Same => {}
+            PeersGeneration::Changed => peers.raise_gen_changed(),
+            PeersGeneration::Restarted => {
+                peers.raise_gen_changed();
                 info!("Quick node restart detected: node={self} oldgen={stored} newgen={gen}");
                 // Drop accumulated failure count so the freshly-restarted
                 // node is treated like a healthy peer until proven
@@ -695,7 +828,7 @@ impl Node {
 
     fn verify_node_name(&self, info_map: &IndexMap<String, String>) -> Result<()> {
         match info_map.get("node") {
-            None => Err(Error::invalid_node("Missing node name".to_string())),
+            None => Err(no_node_name(info_map)),
             Some(info_name) if info_name == &self.name => Ok(()),
             Some(info_name) => {
                 self.inactivate();
@@ -828,27 +961,30 @@ impl Node {
         // command's latency. Mirrors the Go client's `makeConnectionForPool`.
         self.metrics.incr_connections_pool_empty();
         self.spawn_background_conn_fill(hint);
-        // The last open failed and none has succeeded since, so no
-        // connection is on its way: fail like a direct connect would. The
-        // open spawned above still runs, and clears this once it succeeds.
-        if let Some(err) = self.conn_fill_error() {
-            return Err(err);
+        // The last open failed, none has succeeded since and the node holds
+        // no open connection, so no connection is on its way: fail like a
+        // direct connect would. The open spawned above still runs, and
+        // clears this once it succeeds. While the node does hold
+        // connections, one failed open says nothing of the node (the open
+        // may have failed here, on the limit of open files), and a
+        // connection in use will come back to the pool: wait for it.
+        match self.conn_fill_error() {
+            Some(err) if !self.holds_connections() => Err(err),
+            _ => Err(Error::pool_empty()),
         }
-        Err(Error::pool_empty())
+    }
+
+    /// Whether a pool slot of the node is more than a background open under
+    /// way: a connection, idle, in use or being recovered. An open leaves
+    /// the count before it gives up or fills its slot, so the count is never
+    /// more than the slots that opens hold, and a wrong answer is "yes": the
+    /// command waits.
+    fn holds_connections(&self) -> bool {
+        self.connection_pool.total_reserved() > self.fills_in_flight.load(Ordering::Relaxed)
     }
 
     fn conn_fill_error(&self) -> Option<Error> {
-        self.conn_fill_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    fn set_conn_fill_error(&self, err: Option<Error>) {
-        *self
-            .conn_fill_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = err;
+        self.conn_fill_error.failure()
     }
 
     /// Spawns a detached task that opens one connection and parks it in the
@@ -858,39 +994,42 @@ impl Node {
     /// capacity (all slots hold live or in-flight connections — the retrying
     /// caller will pick one up as it is returned).
     fn spawn_background_conn_fill(&self, hint: u8) {
-        let threshold = self.client_policy.opening_connection_threshold;
-        let opening = self.opening_connections.clone();
-        if threshold > 0 && opening.fetch_add(1, Ordering::Relaxed) + 1 > threshold {
-            opening.fetch_sub(1, Ordering::Relaxed);
+        let Some(place) = OpeningPlace::take(
+            &self.opening_connections,
+            self.client_policy.opening_connection_threshold,
+        ) else {
             return;
-        }
+        };
 
-        let Some(queue) = self.connection_pool.reserve_queue(usize::from(hint)) else {
-            if threshold > 0 {
-                opening.fetch_sub(1, Ordering::Relaxed);
-            }
+        let Some(slot) = self.connection_pool.reserve_queue(usize::from(hint)) else {
             return;
         };
 
         let fill_error = self.conn_fill_error.clone();
+        let began = fill_error.begin();
+        let counted = FillInFlight::begin(&self.fills_in_flight);
         aerospike_rt::spawn(async move {
-            // The slot was reserved above; settle it either way. `make_conn`
-            // records the attempt/success/failure connection metrics itself.
-            let outcome = match queue.make_conn().await {
+            // Held until the open is over, however it ends.
+            let _place = place;
+            // The slot was reserved above; it goes back to its queue unless
+            // a connection is parked on it. `make_conn` records the
+            // attempt/success/failure connection metrics itself.
+            let slot = slot;
+            // Declared after the slot, so that a task that is dropped
+            // leaves the count before it gives the slot back.
+            let counted = counted;
+            let opened = slot.queue().make_conn().await;
+            // The open is over: out of the count before its slot is settled.
+            drop(counted);
+            match opened {
                 Ok(conn) => {
-                    queue.put_back(conn);
-                    None
+                    slot.park(conn);
+                    fill_error.answered();
                 }
                 Err(err) => {
-                    queue.reduce_capacity();
-                    Some(err)
+                    drop(slot);
+                    fill_error.failed(began, err);
                 }
-            };
-            *fill_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome;
-            if threshold > 0 {
-                opening.fetch_sub(1, Ordering::Relaxed);
             }
         });
     }
@@ -918,25 +1057,14 @@ impl Node {
         }
     }
 
-    /// Closes every idle pooled connection, counting each as closed because
-    /// the node left the cluster. Called by the cluster when it removes the
-    /// node, before the node's final metrics drain, so the closes are not
-    /// lost to the deferred pool teardown in `Drop`.
-    pub(crate) fn close_idle_connections(&self) {
-        self.connection_pool.clear_all();
-    }
-
-    // Put a connection to the node back in the connection pool
+    /// Puts a connection to the node back in the connection pool. A node
+    /// that is not active keeps none: the connection is closed.
     pub(crate) fn put_connection(&self, mut pconn: PooledConnection) {
-        if self.is_active() {
-            if let Some(conn) = pconn.conn.take() {
-                pconn.queue.put_back(conn);
-            }
-        } else {
-            // Inactive: do not return a Ready connection to the pool — `PooledConnection`'s
-            // `Drop` would otherwise `put_back` it.
+        if !self.is_active() {
             pconn.invalidate();
         }
+        // The drop settles the connection's slot.
+        drop(pconn);
     }
 
     // Amount of failures
@@ -967,10 +1095,14 @@ impl Node {
         self.aliases.load().to_vec()
     }
 
-    // Add an alias to the node
-    // Set the node inactive and close all connections in the pool
+    /// Sets the node inactive and closes its connection pool: the idle
+    /// connections are closed now, each counted as closed because the node
+    /// left the cluster, and one out with a command is closed as it comes
+    /// back. The cluster calls this when it removes the node, before the
+    /// node's final metrics drain.
     pub(crate) fn close(&self) {
         self.inactivate();
+        self.connection_pool.close();
     }
 
     /// Send info commands to this node and return the parsed key/value
@@ -1049,7 +1181,7 @@ impl Node {
             let conn = Connection::open(
                 &self.host,
                 &self.client_policy,
-                self.client_policy.hashed_pass().ok().flatten().as_ref(),
+                self.password_hash.login().as_ref(),
                 session.as_ref(),
             )
             .await
@@ -1119,8 +1251,10 @@ impl Node {
     /// the cluster-level threshold.
     #[doc(hidden)] // test support, not a stable API
     pub fn error_rate_within_limit(&self) -> bool {
-        let cluster_max = self.client_policy.max_error_rate;
-        cluster_max == 0 || self.error_rate_count.load(Ordering::Relaxed) <= cluster_max
+        retry_rules::breaker_admits(
+            self.client_policy.max_error_rate,
+            self.error_rate_count.load(Ordering::Relaxed),
+        )
     }
 
     /// Returns `Err(MaxErrorRate(addr))` when the breaker has tripped.
@@ -1148,13 +1282,7 @@ impl Node {
         }
         let count = self.error_rate_count.swap(0, Ordering::Relaxed);
         let prev_ceiling = self.node_max_error_rate.load(Ordering::Relaxed);
-        let next_ceiling = if count <= prev_ceiling {
-            prev_ceiling.saturating_mul(2).min(cluster_max)
-        } else if prev_ceiling >= 2 {
-            prev_ceiling / 2
-        } else {
-            1
-        };
+        let next_ceiling = retry_rules::next_ceiling(cluster_max, prev_ceiling, count);
         self.node_max_error_rate
             .store(next_ceiling, Ordering::Relaxed);
     }
@@ -1212,13 +1340,9 @@ impl Node {
     /// Returns the number of connections processed (reaped + refreshed).
     pub(crate) async fn reap_and_refresh_idle_connections(&self) -> usize {
         let policy = &self.client_policy;
-        if policy.conn_pools_per_node == 0 {
-            return 0;
-        }
-
         // Global budget shared across queues: how many may be closed without
         // taking the node below `min_conns_per_node`.
-        let mut droppable = self
+        let droppable = self
             .connection_pool
             .total_reserved()
             .saturating_sub(policy.min_conns_per_node);
@@ -1233,34 +1357,30 @@ impl Node {
             timeout: policy.timeout.min(2000),
         };
 
-        // Cycle through queues one verdict at a time so the retire budget is spread
-        // evenly instead of draining queues in order. A full lap of quiet verdicts
-        // (fresh, empty, or contended) ends the sweep. With no queues, cycle() is empty.
-        //
-        // Probed connections are put back only after this loop. Putting one back here
-        // could make it immediately eligible again—especially when
-        // idle_timeout <= tend_interval + KEEPALIVE_MARGIN—and cause an infinite sweep.
-        // `take` is the safety bound: capacity-bounded pops should terminate normally;
-        // it only protects against an accidental non-terminating sweep.
+        // Probed connections are put back only after the sweep. Putting one back
+        // during it could make it immediately eligible again, especially when
+        // idle_timeout <= tend_interval + KEEPALIVE_MARGIN, and the sweep would
+        // not end. The limit on looks is the safety bound: a sweep that nothing
+        // is returned to ends by itself, well inside it.
         let mut probe_handles = Vec::new();
         let mut total_processed = 0usize;
         let queues = self.connection_pool.queues();
-        let max_probe_attempts = queues.len() * (policy.max_conns_per_node + 1);
-        let mut queues_without_work = 0;
-        for queue in queues.iter().cycle().take(max_probe_attempts) {
-            match queue.inspect_tail(droppable > 0, expiry_horizon) {
-                Some(TailVerdict::Retire(conn)) => {
+        let max_looks = queues
+            .len()
+            .saturating_mul(policy.max_conns_per_node.saturating_add(1));
+        sweep_queues(queues.len(), max_looks, droppable, |queue, may_retire| {
+            match queues[queue].inspect_tail(may_retire, expiry_horizon) {
+                Some(TailVerdict::Retire(conn, slot)) => {
                     drop(conn);
-                    queue.reduce_capacity();
-                    droppable = droppable.saturating_sub(1);
+                    drop(slot);
                     self.metrics.incr_connections_closed(CloseReason::Idle);
                     total_processed += 1;
-                    queues_without_work = 0;
+                    Look::Retired
                 }
-                Some(TailVerdict::KeepAlive(conn)) => {
+                Some(TailVerdict::KeepAlive(conn, slot)) => {
                     // Probe runs concurrently from here; pool mutation waits below.
-                    // The queue stays outside the task so its slot can be freed
-                    // even if the task dies.
+                    // The slot stays outside the task so that it is freed
+                    // even if the task dies, or if this pass does.
                     let pp = probe_policy;
                     let handle = aerospike_rt::spawn(async move {
                         let mut conn = conn;
@@ -1269,30 +1389,25 @@ impl Node {
                             Err(_) => None,
                         }
                     });
-                    probe_handles.push((queue.clone(), handle));
-                    queues_without_work = 0;
+                    probe_handles.push((slot, handle));
+                    Look::KeptAlive
                 }
                 // Settled (front is fresh, so everything behind it is fresher) or
                 // contended (leave it for traffic and re-check it on the next lap).
-                None | Some(TailVerdict::Settled) => {
-                    queues_without_work += 1;
-                    if queues_without_work == queues.len() {
-                        break;
-                    }
-                }
+                None | Some(TailVerdict::Settled) => Look::Quiet,
             }
-        }
+        });
 
         // Each handle is paired with the queue its connection came from, and
         // the task returns the connection itself on success. The probes have
         // been running since spawn, so awaiting them in order costs only the
         // slowest one. A healed connection re-pools into its own queue, and a
         // failed one frees that queue's reserved slot.
-        for (queue, handle) in probe_handles {
+        for (slot, handle) in probe_handles {
             if let Some(conn) = await_spawned_task(handle).await {
-                queue.put_back(conn);
+                slot.park(conn);
             } else {
-                queue.reduce_capacity();
+                drop(slot);
                 self.metrics.incr_connections_closed(CloseReason::Error);
             }
             total_processed += 1;
@@ -1361,11 +1476,20 @@ pub fn test_node_with_version(version: crate::Version) -> Node {
 
 #[cfg(test)]
 fn test_node_named(name: &str, version: crate::Version) -> Node {
-    let policy = ClientPolicy::default();
-    let nv = Arc::new(NodeValidator {
+    test_node_at(name, &Host::new("127.0.0.1", 3000), version)
+}
+
+#[cfg(test)]
+pub fn test_validator(
+    name: &str,
+    host: &Host,
+    policy: &ClientPolicy,
+    version: crate::Version,
+) -> NodeValidator {
+    NodeValidator {
         name: name.to_string(),
-        aliases: vec![Host::new("127.0.0.1", 3000)],
-        address: "127.0.0.1:3000".to_string(),
+        aliases: vec![host.clone()],
+        address: host.address(),
         client_policy: policy.clone(),
         version,
         cluster_name: None,
@@ -1376,11 +1500,17 @@ fn test_node_named(name: &str, version: crate::Version) -> Node {
         alternate_missing: false,
 
         hostname: None,
-    });
+    }
+}
+
+#[cfg(test)]
+fn test_node_at(name: &str, host: &Host, version: crate::Version) -> Node {
+    let policy = ClientPolicy::default();
+    let nv = Arc::new(test_validator(name, host, &policy, version));
     let metrics = Arc::new(crate::metrics::NodeMetrics::new(
         crate::metrics::MetricsPolicy::default(),
     ));
-    Node::new(policy, nv, metrics, Arc::new(AtomicUsize::new(0)), None)
+    Node::new(policy, nv, metrics, Arc::new(OpeningCount::new(0)), None)
 }
 
 #[cfg(test)]
@@ -1389,6 +1519,26 @@ impl Node {
     /// compares or files nodes without talking to one.
     pub(crate) fn test_node(name: &str) -> Node {
         test_node_named(name, crate::Version::default())
+    }
+
+    /// The password hash the tend connection logs in with, then the one of
+    /// each connection queue.
+    pub(crate) fn password_hashes(&self) -> Vec<Option<String>> {
+        let mut hashes = vec![self.password_hash.get()];
+        hashes.extend(self.connection_pool.password_hashes());
+        hashes
+    }
+
+    /// What the tend connection logs in with, then each connection queue.
+    pub(crate) fn logins(&self) -> Vec<Option<crate::net::Login>> {
+        let mut logins = vec![self.password_hash.login()];
+        logins.extend(self.connection_pool.logins());
+        logins
+    }
+
+    /// As [`test_node`](Self::test_node), at an address of its own.
+    pub(crate) fn test_node_on(name: &str, host: &Host) -> Node {
+        test_node_at(name, host, crate::Version::default())
     }
 }
 
@@ -1407,6 +1557,36 @@ mod node_tests {
         Node::test_node("test-node")
     }
 
+    /// A node moves to another address of its hostname. The name may have
+    /// one address only, and not the node's: the node was given a new
+    /// address and the old one is gone from the name. That one address is
+    /// the one to move to, each time it is asked for.
+    #[test]
+    fn a_node_moves_to_the_one_other_address_of_its_name() {
+        let own = Host::new("10.0.0.1", 3000);
+        let addresses = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+        let node = Node::test_node_on("A1", &own);
+        let moved = addresses(&["10.0.0.2"]);
+        assert_eq!(node.next_move_address(&moved).as_deref(), Some("10.0.0.2"));
+        assert_eq!(node.next_move_address(&moved).as_deref(), Some("10.0.0.2"));
+
+        // The name still has the node's own address, alone or with the
+        // other: the node's own is never the one to move to.
+        let node = Node::test_node_on("A1", &own);
+        assert_eq!(node.next_move_address(&addresses(&["10.0.0.1"])), None);
+        assert_eq!(node.next_move_address(&[]), None);
+        let both = addresses(&["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(node.next_move_address(&both).as_deref(), Some("10.0.0.2"));
+        assert_eq!(node.next_move_address(&both).as_deref(), Some("10.0.0.2"));
+
+        // With more, each in its turn.
+        let node = Node::test_node_on("A1", &own);
+        let three = addresses(&["10.0.0.2", "10.0.0.1", "10.0.0.3"]);
+        let tried: Vec<_> = (0..4).map(|_| node.next_move_address(&three).unwrap()).collect();
+        assert_eq!(tried, ["10.0.0.2", "10.0.0.3", "10.0.0.2", "10.0.0.3"]);
+    }
+
     /// One idle connection in the pool, using the test [`crate::net::Connection`] (no real socket).
     async fn create_node_with_connection() -> Node {
         let node = test_node();
@@ -1423,7 +1603,6 @@ mod node_tests {
     #[aerospike_macro::test]
     async fn get_connection_returns_invalid_node_when_inactive() {
         let node = create_node_with_connection().await;
-        let before = node.connection_pool.num_conns();
         node.close();
         assert!(!node.is_active());
 
@@ -1434,9 +1613,9 @@ mod node_tests {
         );
         assert!(err.to_string().contains("inactive"), "unexpected: {err}");
         assert_eq!(
-            node.connection_pool.num_conns(),
-            before,
-            "inactive node must not open or hand out pool connections"
+            (node.connection_pool.num_conns(), node.connection_pool.total_reserved()),
+            (0, 0),
+            "inactive node must not keep, open or hand out pool connections"
         );
     }
 
@@ -1488,7 +1667,12 @@ mod node_tests {
         );
     }
 
-    #[aerospike_macro::test]
+    // On one thread: the opens that the misses start run only where this
+    // test waits. On the shared runtime an open could finish between two
+    // misses and park its connection, which the next call then takes from
+    // the other queue, as it should, where this test expects a miss.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
     async fn get_connection_miss_uses_hint_to_select_queue() {
         // A pool miss must report `ConnectionPoolEmpty` and hand the open to a
         // background task, honoring the hint for queue selection.
@@ -1519,7 +1703,7 @@ mod node_tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(super::OpeningCount::new(0)),
             None,
         );
 
@@ -1559,9 +1743,10 @@ mod node_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_pool_miss_after_a_failed_open_reports_that_failure_until_an_open_succeeds() {
         let node = test_node();
-        node.set_conn_fill_error(Some(crate::errors::Error::connection(
-            "Could not open network connection".to_string(),
-        )));
+        node.conn_fill_error.failed(
+            node.conn_fill_error.begin(),
+            crate::errors::Error::connection("Could not open network connection".to_string()),
+        );
 
         let err = node.get_connection(0).unwrap_err();
         assert!(
@@ -1591,6 +1776,81 @@ mod node_tests {
         );
     }
 
+    /// A failed background open does not fail a pool miss while the node
+    /// still holds an open connection: one failed open says nothing of a
+    /// node that has connections, and the command waits for one to come
+    /// back. Once the node holds none, the miss fails with the open's
+    /// failure.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pool_miss_after_a_failed_open_waits_while_the_node_holds_a_connection() {
+        let refused = || crate::errors::Error::connection("Could not open network connection".to_string());
+        let node = test_node();
+        assert!(node.get_connection(0).unwrap_err().is_pool_empty());
+        let mut held = None;
+        for _ in 0..20 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if let Ok(conn) = node.get_connection(0) {
+                held = Some(conn);
+                break;
+            }
+        }
+        let mut held = held.expect("the opened connection is in the pool");
+
+        node.conn_fill_error.failed(node.conn_fill_error.begin(), refused());
+        let err = node.get_connection(0).unwrap_err();
+        assert!(err.is_pool_empty(), "expected ConnectionPoolEmpty, got {err:?}");
+
+        // The connection fails in use and is closed, and the opens the
+        // misses started are over: the node holds none.
+        held.invalidate();
+        drop(held);
+        for _ in 0..20 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if node.fills_in_flight.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                break;
+            }
+        }
+        while let Ok(mut conn) = node.connection_pool.get(0) {
+            conn.invalidate();
+        }
+        assert_eq!(node.connection_pool.total_reserved(), 0);
+        node.conn_fill_error.failed(node.conn_fill_error.begin(), refused());
+        let err = node.get_connection(0).unwrap_err();
+        assert!(
+            matches!(err.kind(), crate::ErrorKind::Connection),
+            "expected the open's failure, got {err:?}"
+        );
+    }
+
+    /// An open that began while the node was down and fails after the node
+    /// has answered again is no word on the node: the next command waits
+    /// for a connection.
+    #[cfg(feature = "rt-tokio")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_open_that_fails_after_the_node_answered_again_fails_no_command() {
+        let refused = || crate::errors::Error::connection("Could not open network connection".to_string());
+        let node = test_node();
+        let verdict = &node.conn_fill_error;
+
+        let slow = verdict.begin();
+        verdict.failed(verdict.begin(), refused());
+        assert!(node.conn_fill_error().is_some());
+        // The tend's refresh succeeds, then the slow open gives up.
+        verdict.answered();
+        verdict.failed(slow, refused());
+        assert!(node.conn_fill_error().is_none(), "a failure of before the node answered");
+        assert!(node.get_connection(0).unwrap_err().is_pool_empty());
+
+        // An open of after that time counts, also beside one that succeeds later.
+        let (first, second) = (verdict.begin(), verdict.begin());
+        verdict.failed(first, refused());
+        assert!(node.conn_fill_error().is_some());
+        verdict.answered();
+        verdict.failed(second, refused());
+        assert!(node.conn_fill_error().is_none(), "an open succeeded since this one began");
+    }
+
     /// A pool miss spawns a background fill; a subsequent `get_connection`
     /// (after the fill lands) succeeds from the pool — the retry pattern the
     /// command loops rely on.
@@ -1614,6 +1874,118 @@ mod node_tests {
             .get_connection(0)
             .expect("retry must pick up the background-filled connection");
         drop(conn);
+    }
+
+    fn node_with_policy(policy: ClientPolicy, opening: Arc<super::OpeningCount>) -> Node {
+        let nv = Arc::new(NodeValidator {
+            name: "test-node".to_string(),
+            aliases: vec![Host::new("127.0.0.1", 3000)],
+            address: "127.0.0.1:3000".to_string(),
+            client_policy: policy.clone(),
+            version: Version::default(),
+            cluster_name: None,
+            session: None,
+            login_host: None,
+            detect_load_balancer: false,
+            seed: false,
+            alternate_missing: false,
+
+            hostname: None,
+        });
+        let metrics = Arc::new(crate::metrics::NodeMetrics::new(
+            crate::metrics::MetricsPolicy::default(),
+        ));
+        Node::new(policy, nv, metrics, opening, None)
+    }
+
+    /// A node that has left the cluster keeps no connection: one that was
+    /// out with a command when the node closed is closed as it comes back,
+    /// not parked in a pool no command will take it from.
+    #[aerospike_macro::test]
+    async fn a_connection_returned_to_a_closed_node_is_closed() {
+        let node = test_node();
+        let idle = node.connection_pool.make_conn(0).await.expect("open");
+        let on_loan = node.connection_pool.make_conn(0).await.expect("open");
+        drop(idle);
+        assert_eq!(node.connection_pool.num_conns(), 1);
+        assert_eq!(node.connection_pool.total_reserved(), 2);
+
+        node.close();
+        assert_eq!(node.connection_pool.num_conns(), 0, "the idle one is closed");
+        assert_eq!(node.connection_pool.total_reserved(), 1, "the one on loan is still out");
+
+        drop(on_loan);
+        assert_eq!(node.connection_pool.num_conns(), 0);
+        assert_eq!(node.connection_pool.total_reserved(), 0);
+        assert!(node.connection_pool.make_conn(0).await.is_err(), "a closed pool opens nothing");
+        assert!(node.connection_pool.reserve_queue(0).is_none());
+    }
+
+    /// An open under way in the background when the node closes is not
+    /// kept either.
+    #[aerospike_macro::test]
+    async fn an_open_that_ends_after_the_node_closed_is_not_kept() {
+        let node = test_node();
+        let err = node.get_connection(0).unwrap_err();
+        assert!(err.is_pool_empty());
+        assert_eq!(node.connection_pool.total_reserved(), 1, "the open holds a slot");
+
+        node.close();
+        for _ in 0..50 {
+            aerospike_rt::sleep(aerospike_rt::time::Duration::from_millis(1)).await;
+            if node.connection_pool.total_reserved() == 0 {
+                break;
+            }
+        }
+        assert_eq!(node.connection_pool.num_conns(), 0);
+        assert_eq!(node.connection_pool.total_reserved(), 0);
+    }
+
+    /// A background open that never gets to finish (its task is dropped with
+    /// the runtime, or it panics) used to keep its place in the cluster-wide
+    /// count of opens for good: with a threshold of 1, no node of the cluster
+    /// would open a connection in the background again. It leaves the node's
+    /// own count of opens under way the same way.
+    #[cfg(feature = "rt-tokio")]
+    #[test]
+    fn a_background_open_that_never_finishes_gives_up_its_slot_and_its_place() {
+        let opening = Arc::new(super::OpeningCount::new(0));
+        let policy = ClientPolicy {
+            opening_connection_threshold: 1,
+            ..ClientPolicy::default()
+        };
+        let node = node_with_policy(policy, opening.clone());
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // The open is spawned and not run: nothing awaits on this runtime.
+        runtime.block_on(async {
+            let _ = node.get_connection(0).unwrap_err();
+        });
+        assert_eq!(opening.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(node.connection_pool.total_reserved(), 1);
+        assert_eq!(node.fills_in_flight.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!node.holds_connections(), "an open under way is no connection");
+
+        drop(runtime);
+        assert_eq!(node.connection_pool.total_reserved(), 0, "the slot");
+        assert_eq!(opening.load(std::sync::atomic::Ordering::Relaxed), 0, "the place");
+        assert_eq!(node.fills_in_flight.load(std::sync::atomic::Ordering::Relaxed), 0, "the count");
+    }
+
+    /// "No limit" written as the largest count: the bound on the sweep used
+    /// to overflow.
+    #[aerospike_macro::test]
+    async fn the_idle_sweep_runs_with_no_practical_limit_on_connections() {
+        let policy = ClientPolicy {
+            max_conns_per_node: usize::MAX,
+            conn_pools_per_node: 2,
+            ..ClientPolicy::default()
+        };
+        let node = node_with_policy(policy, Arc::new(super::OpeningCount::new(0)));
+        assert_eq!(node.reap_and_refresh_idle_connections().await, 0);
     }
 
     /// `opening_connection_threshold` caps concurrent background opens
@@ -1648,7 +2020,7 @@ mod node_tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(super::OpeningCount::new(0)),
             None,
         );
 
@@ -1696,7 +2068,7 @@ mod node_tests {
             policy,
             nv,
             metrics,
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(super::OpeningCount::new(0)),
             None,
         );
 
@@ -1733,7 +2105,7 @@ mod node_tests {
 #[cfg(all(test, feature = "rt-tokio"))]
 mod pool_health_tests {
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     use aerospike_rt::net::TcpListener;
@@ -1811,7 +2183,7 @@ mod pool_health_tests {
         let metrics = Arc::new(crate::metrics::NodeMetrics::new(
             crate::metrics::MetricsPolicy::default(),
         ));
-        Node::new(policy, nv, metrics, Arc::new(AtomicUsize::new(0)), None)
+        Node::new(policy, nv, metrics, Arc::new(super::OpeningCount::new(0)), None)
     }
 
     /// Park `n` real TCP conns (`make_conn`'s test shim has no socket).
@@ -2067,5 +2439,70 @@ mod pool_health_tests {
                  one-per-queue, not drained queue-by-queue"
             );
         }
+    }
+}
+
+/// Every interleaving of a few threads on the count of background opens:
+/// see `proofs/client/README.md` at the workspace root.
+#[cfg(all(test, aerospike_loom))]
+mod loom_tests {
+    use super::{OpeningCount, OpeningPlace};
+    use loom::thread;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// Two commands miss the pool at once under a threshold of one: no more
+    /// than one open is ever under way, one of them gets the place, and
+    /// every place is given back.
+    #[test]
+    fn loom_background_opens_never_pass_the_threshold() {
+        loom::model(|| {
+            let opening = Arc::new(OpeningCount::new(0));
+            let commands: Vec<_> = (0..2)
+                .map(|_| {
+                    let opening = opening.clone();
+                    thread::spawn(move || {
+                        let place = OpeningPlace::take(&opening, 1);
+                        assert!(opening.load(Ordering::Relaxed) <= 1);
+                        usize::from(place.is_some())
+                    })
+                })
+                .collect();
+            let taken: usize = commands.into_iter().map(|c| c.join().unwrap()).sum();
+            assert!(taken >= 1, "a place that is free is taken");
+            assert_eq!(opening.load(Ordering::Relaxed), 0);
+        });
+    }
+}
+
+/// Proofs by the Kani model checker: see `proofs/client/README.md` at the
+/// workspace root.
+#[cfg(kani)]
+mod proofs {
+    use super::{OpeningCount, OpeningPlace};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    /// A place is taken exactly when fewer opens than the threshold are
+    /// under way, the count then goes up by one, and dropping the place
+    /// brings it back. A threshold of zero counts nothing and refuses
+    /// nobody.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_place_is_taken_under_the_threshold_and_given_back() {
+        let under_way: usize = kani::any();
+        let threshold: usize = kani::any();
+        let opening = Arc::new(OpeningCount::new(under_way));
+        let place = OpeningPlace::take(&opening, threshold);
+        if threshold == 0 {
+            assert!(place.is_some());
+            assert_eq!(opening.load(Ordering::Relaxed), under_way);
+        } else {
+            assert_eq!(place.is_some(), under_way < threshold);
+            let counted = usize::from(place.is_some());
+            assert_eq!(opening.load(Ordering::Relaxed), under_way + counted);
+        }
+        drop(place);
+        assert_eq!(opening.load(Ordering::Relaxed), under_way);
     }
 }

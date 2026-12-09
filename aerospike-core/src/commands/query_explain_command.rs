@@ -119,6 +119,10 @@ impl Command for QueryExplainCommand<'_> {
         true
     }
 
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        false
+    }
+
     async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
         if let Err(err) = conn.read_header().await {
             debug!("Parse query explain result error: {err}");
@@ -126,10 +130,10 @@ impl Command for QueryExplainCommand<'_> {
         }
 
         conn.buffer.reset_offset();
-        let sz = conn.buffer.read_u64(Some(0));
-        let header_length = usize::from(conn.buffer.read_u8(Some(8)));
-        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13)));
-        let field_count = conn.buffer.read_u16(Some(26)) as usize;
+        let sz = conn.buffer.read_u64(Some(0))?;
+        let header_length = usize::from(conn.buffer.read_u8(Some(8))?);
+        let result_code = ResultCode::from(conn.buffer.read_u8(Some(13))?);
+        let field_count = conn.buffer.read_u16(Some(26))? as usize;
 
         let header_size = buffer::MSG_TOTAL_HEADER_SIZE as usize;
         let body_size = ((sz & 0xFFFF_FFFF_FFFF) as usize).saturating_sub(header_length);

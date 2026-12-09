@@ -118,6 +118,10 @@ impl Command for QueryCommand<'_> {
         false
     }
 
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        false
+    }
+
     async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
         StreamCommand::parse_result(&mut self.stream_command, conn).await
     }

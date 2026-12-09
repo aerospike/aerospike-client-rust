@@ -24,8 +24,12 @@ use std::pin::Pin;
 #[cfg(not(test))]
 use crate::commands::admin_command::AdminCommand;
 use crate::commands::buffer::{self, Buffer, MAX_BUFFER_SIZE};
+#[cfg(feature = "tls")]
+use crate::commands::error_rules;
+use crate::commands::retry_rules::{self, Left};
 use crate::errors::{Error, Result};
-use crate::net::Host;
+use crate::net::recovery_rules::{self, Reading};
+use crate::net::{Host, Login};
 #[cfg(not(test))]
 use crate::policy::AuthMode;
 use crate::policy::ClientPolicy;
@@ -85,6 +89,19 @@ pub enum IdleStatus {
     ExpiringSoon,
     /// The deadline has passed.
     Expired,
+}
+
+/// Where a connection with an idle deadline stands: `left` is the time to
+/// the deadline in nanoseconds, `None` once it has passed, and `horizon`
+/// the time within which a deadline counts as expiring. A function of the
+/// two numbers alone, with no clock in it: as time passes `left` only
+/// shrinks, so the status only moves from fresh towards expired.
+const fn idle_status_with(left: Option<u128>, horizon: u128) -> IdleStatus {
+    match left {
+        None | Some(0) => IdleStatus::Expired,
+        Some(left) if left <= horizon => IdleStatus::ExpiringSoon,
+        Some(_) => IdleStatus::Fresh,
+    }
 }
 
 /// Underlying socket type for a connection (TCP or TLS).
@@ -195,12 +212,24 @@ impl Netsocket {
     }
 }
 
+/// What the deadline on a connection bounds.
+#[derive(Debug, Clone, Copy)]
+enum Bounds {
+    /// The reads and writes up to the first that succeeds, which is the
+    /// write of the request.
+    FirstStep,
+    /// Every read and write of the command that has the connection.
+    WholeAnswer,
+}
+
 #[derive(Debug)]
-#[allow(clippy::struct_field_names)]
+// The flags are independent facts about the socket, not one state.
+#[allow(clippy::struct_field_names, clippy::struct_excessive_bools)]
 pub struct Connection {
     pub(crate) addr: String,
     socket_timeout: u32,
     deadline: Option<Instant>,
+    deadline_bounds: Bounds,
     timeout_delay: u32,
     // duration after which connection is considered idle
     idle_timeout: Option<Duration>,
@@ -214,6 +243,11 @@ pub struct Connection {
     /// transition resets it. Not a per-command total — see
     /// [`bytes_received`](Self::bytes_received) for that.
     bytes_read: usize,
+    /// The bytes a read that is still running has taken off the socket.
+    /// They are added to `bytes_read` when the read returns. A read whose
+    /// future is dropped does not return: the count stays here, where the
+    /// recovery of the connection finds it.
+    reading: usize,
 
     /// Bytes actually read from the socket since the current command started
     /// (its `flush`), across all read phases, **including** bytes read before
@@ -221,6 +255,12 @@ pub struct Connection {
     /// bytes-received metrics; reset only when the next command starts
     /// writing.
     bytes_received: usize,
+    /// Whether the peer ever sent a byte of application data on this
+    /// connection, the answer to a login included.
+    answered: bool,
+    /// Set when the first read of the connection ended in a fatal TLS
+    /// alert under TLS 1.3. See [`refused_unread`](Self::refused_unread).
+    refused_unread: bool,
 
     /// Bytes actually accepted by the socket for the current command,
     /// including a partial write before a timeout or I/O error. Reported to
@@ -335,6 +375,7 @@ impl Connection {
         host: &Host,
         policy: &ClientPolicy,
         use_tls: bool,
+        left: Duration,
     ) -> Result<Netsocket> {
         if !use_tls {
             return Ok(Netsocket::Tcp(stream));
@@ -348,7 +389,18 @@ impl Connection {
             let domain = ServerName::try_from(server_name.as_str())
                 .map_err(|e| Error::client_error(e.to_string()))?
                 .to_owned();
-            Ok(Netsocket::Tls(connector.connect(domain, stream).await?))
+            // The handshake ends with the connect timeout, of which it has
+            // what the TCP connect left: a peer that takes the connection
+            // and never answers the hello would hold its caller for good,
+            // and the tend with it when that is a seed or the node's own
+            // tend connection.
+            match aerospike_rt::timeout(left, connector.connect(domain, stream)).await {
+                Ok(tls) => Ok(Netsocket::Tls(tls?)),
+                Err(_) => Err(Error::connection(format!(
+                    "TLS handshake with {host} did not finish within connect timeout {}ms",
+                    policy.connect_timeout().as_millis()
+                ))),
+            }
         } else {
             Ok(Netsocket::Tcp(stream))
         }
@@ -361,6 +413,7 @@ impl Connection {
         _host: &Host,
         _policy: &ClientPolicy,
         _use_tls: bool,
+        _left: Duration,
     ) -> Result<Netsocket> {
         Ok(Netsocket::Tcp(stream))
     }
@@ -381,7 +434,7 @@ impl Connection {
     pub async fn new(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> Result<Self> {
         Self::open(host, policy, hashed_pass, None)
             .await
@@ -402,7 +455,7 @@ impl Connection {
     pub(crate) async fn open(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
         session: Option<&crate::commands::admin_command::SessionInfo>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
@@ -413,7 +466,24 @@ impl Connection {
         // would put credentials on a cleartext socket, which is precisely
         // what the setting exists to avoid, so it is refused.
         let login_only = policy.login_only_active();
-        Self::open_inner(host, policy, hashed_pass, session, !login_only, !login_only).await
+        Self::open_inner(host, policy, hashed_pass, session, !login_only, !login_only, None).await
+    }
+
+    /// As [`new`](Self::new), on a TCP connection to `host` that is already
+    /// made when there is one: node validation hands over the connect that
+    /// completed first among a name's addresses instead of making another.
+    #[cfg(not(test))]
+    pub(crate) async fn new_on(
+        host: &Host,
+        policy: &ClientPolicy,
+        hashed_pass: Option<&Login>,
+        stream: Option<TcpStream>,
+    ) -> Result<Self> {
+        let login_only = policy.login_only_active();
+        Self::open_inner(host, policy, hashed_pass, None, !login_only, !login_only, stream)
+            .await
+            .map(|(conn, _session)| conn)
+            .map_err(Error::from)
     }
 
     /// Opens a **TLS** connection and performs the full credential exchange,
@@ -424,43 +494,54 @@ impl Connection {
     pub(crate) async fn open_tls_login(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
+        stream: Option<TcpStream>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
     > {
-        Self::open_inner(host, policy, hashed_pass, None, true, true).await
+        Self::open_inner(host, policy, hashed_pass, None, true, true, stream).await
     }
 
     #[cfg(not(test))]
     async fn open_inner(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
         session: Option<&crate::commands::admin_command::SessionInfo>,
         use_tls: bool,
         allow_full_login: bool,
+        connected: Option<TcpStream>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
     > {
         let addr = host.address();
-        let stream =
-            aerospike_rt::timeout(policy.connect_timeout(), TcpStream::connect(addr.clone())).await;
-        let stream = match stream {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(io)) => return Err(ConnectError::new(ConnectPhase::Tcp, Error::from(io))),
-            Err(_) => {
-                return Err(ConnectError::new(
-                    ConnectPhase::Tcp,
-                    Error::connection("Could not open network connection".to_string()),
-                ))
+        // One connect timeout for the TCP connect and the TLS handshake
+        // together. A stream that was handed in is connected already, and
+        // its handshake has the whole of it.
+        let limit = policy.connect_timeout();
+        let opening = Instant::now();
+        let stream = if let Some(stream) = connected {
+            stream
+        } else {
+            let connect = TcpStream::connect(addr.clone());
+            match aerospike_rt::timeout(limit, connect).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(io)) => return Err(ConnectError::new(ConnectPhase::Tcp, Error::from(io))),
+                Err(_) => {
+                    return Err(ConnectError::new(
+                        ConnectPhase::Tcp,
+                        Error::connection("Could not open network connection".to_string()),
+                    ))
+                }
             }
         };
 
         Self::set_nodelay(&stream);
 
-        let stream = Self::get_netsocket(stream, host, policy, use_tls)
+        let left = limit.saturating_sub(opening.elapsed());
+        let stream = Self::get_netsocket(stream, host, policy, use_tls, left)
             .await
             .map_err(|err| ConnectError::new(ConnectPhase::Tls, err))?;
 
@@ -474,7 +555,10 @@ impl Connection {
             addr,
             buffer: Buffer::new(policy.buffer_reclaim_threshold),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: stream,
             // Governs the login/authenticate I/O below (the only I/O before a
@@ -483,6 +567,7 @@ impl Connection {
             socket_timeout: policy.login_timeout().as_millis() as u32,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout,
             idle_deadline: idle_timeout.map(|timeout| Instant::now() + timeout),
             state: ConnectionState::Ready,
@@ -521,10 +606,37 @@ impl Connection {
                     ),
                 ));
             }
-            new_session = conn
-                .authenticate(&policy.auth_mode, hashed_pass)
-                .await
-                .map_err(|err| ConnectError::new(ConnectPhase::Auth, err))?;
+            new_session = match conn.authenticate(&policy.auth_mode, hashed_pass).await {
+                Ok(session) => session,
+                // A TLS 1.3 server that refuses the client's certificate
+                // says so on the first read, and with access control on
+                // that read is the login's. It is the handshake that
+                // failed, not the credentials.
+                Err(err) if conn.refused_unread() => {
+                    return Err(ConnectError::new(ConnectPhase::Tls, err));
+                }
+                Err(err) => return Err(ConnectError::new(ConnectPhase::Auth, err)),
+            };
+        }
+        // A TLS 1.3 server looks at the client's certificate after the
+        // client's handshake is over, so the connection is open here before
+        // the server has accepted it. One small exchange settles it now: a
+        // server that refuses the certificate fails this open, as it fails
+        // the handshake under TLS 1.2, and no command is ever written to a
+        // connection the server will not read. A login is such an exchange
+        // already.
+        #[cfg(feature = "tls")]
+        {
+            let presents = policy
+                .tls_policy
+                .as_ref()
+                .is_some_and(|tls| tls.config.client_auth_cert_resolver.has_certs());
+            if conn.needs_confirmation(presents) {
+                if let Err(err) = conn.confirm_accepted().await {
+                    conn.close();
+                    return Err(ConnectError::new(ConnectPhase::Tls, err));
+                }
+            }
         }
         conn.refresh();
         Ok((conn, new_session))
@@ -541,7 +653,8 @@ impl Connection {
     pub(crate) async fn open_tls_login(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
+        _stream: Option<TcpStream>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
         ConnectError,
@@ -549,11 +662,23 @@ impl Connection {
         Self::open(host, policy, hashed_pass, None).await
     }
 
+    /// `cfg(test)` twin of [`new_on`](Self::new_on): the dummy connection
+    /// has no socket to take over.
+    #[cfg(test)]
+    pub(crate) async fn new_on(
+        host: &Host,
+        policy: &ClientPolicy,
+        hashed_pass: Option<&Login>,
+        _stream: Option<TcpStream>,
+    ) -> Result<Self> {
+        Self::new(host, policy, hashed_pass).await
+    }
+
     #[cfg(test)]
     pub(crate) async fn open(
         host: &Host,
         policy: &ClientPolicy,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
         _session: Option<&crate::commands::admin_command::SessionInfo>,
     ) -> std::result::Result<
         (Self, Option<crate::commands::admin_command::SessionInfo>),
@@ -570,7 +695,7 @@ impl Connection {
     pub async fn new(
         host: &Host,
         policy: &ClientPolicy,
-        _hashed_pass: Option<&String>,
+        _hashed_pass: Option<&Login>,
     ) -> Result<Self> {
         let addr = host.address();
         let stream = Netsocket::TestDummy;
@@ -585,12 +710,16 @@ impl Connection {
             addr,
             buffer: Buffer::new(policy.buffer_reclaim_threshold),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: stream,
             socket_timeout: policy.login_timeout().as_millis() as u32,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout,
             idle_deadline: idle_timeout.map(|timeout| Instant::now() + timeout),
             state: ConnectionState::Ready,
@@ -623,12 +752,16 @@ impl Connection {
             addr: "127.0.0.1:0".into(),
             buffer: Buffer::new(policy.buffer_reclaim_threshold),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
             socket_timeout: 5_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout,
             idle_deadline: idle_timeout.map(|timeout| Instant::now() + timeout),
             state: ConnectionState::Ready,
@@ -701,11 +834,13 @@ impl Connection {
     pub(crate) const fn set_state(&mut self, state: ConnectionState) {
         self.state = state;
         self.bytes_read = 0;
+        self.reading = 0;
     }
 
     pub(crate) const fn reset_state(&mut self) {
         self.state = ConnectionState::Ready;
         self.bytes_read = 0;
+        self.reading = 0;
         // `bytes_received` is deliberately left alone: parsers call this as
         // their last step and the metrics code reads the total *after* the
         // parse returns. The next command's `flush` clears it.
@@ -726,37 +861,34 @@ impl Connection {
     /// Sets the timeout for the connection.
     pub const fn set_socket_timeout(&mut self, deadline: Option<Instant>, socket_timeout: u32) {
         self.deadline = deadline;
-        if socket_timeout > 0 {
-            self.socket_timeout = socket_timeout;
-        } else {
-            self.socket_timeout = 30_000; // 30 secs
-        }
+        self.deadline_bounds = Bounds::FirstStep;
+        // No socket timeout is `retry_rules::DEFAULT_SOCKET_TIMEOUT` for a read.
+        self.socket_timeout = socket_timeout;
+    }
+
+    /// The deadline given with the socket timeout stays for every read and
+    /// write that follows, until the next command sets its own: the reads
+    /// of one answer end at the deadline together. Without this a deadline
+    /// is dropped at the first read or write that succeeds, which is what
+    /// the stream of a query needs: it may go on past the total timeout of
+    /// its query between two reads.
+    pub(crate) const fn hold_deadline(&mut self) {
+        self.deadline_bounds = Bounds::WholeAnswer;
+    }
+
+    /// The deadline of the last command is not the next one's: a command
+    /// that sets no timeout of its own takes the connection without it.
+    pub(crate) const fn forget_deadline(&mut self) {
+        self.deadline = None;
+        self.deadline_bounds = Bounds::FirstStep;
     }
 
     /// Per-IO deadline. Returns `Duration::ZERO` when the command deadline has
     /// already elapsed; the per-IO `Sleep::reset` then fires immediately and the
     /// IO returns `Err(Timeout)` (avoids `Instant::sub` panic in that case).
     pub fn deadline(&self) -> Duration {
-        let now = Instant::now();
-        let socket_deadline = now + self.socket_timeout();
-
-        let deadline = self
-            .deadline
-            .map_or(socket_deadline, |deadline| min(deadline, socket_deadline));
-
-        deadline
-            .checked_duration_since(now)
-            .unwrap_or(Duration::ZERO)
-    }
-
-    /// Reads the socket timeout for the connection.
-    /// If the timeout is zero, it will return the default (30 000 ms)
-    pub fn socket_timeout(&self) -> Duration {
-        if self.socket_timeout > 0 {
-            Duration::from_millis(u64::from(self.socket_timeout))
-        } else {
-            Duration::from_secs(30) // 30 secs
-        }
+        let socket = Duration::from_millis(u64::from(retry_rules::read_timeout(self.socket_timeout)));
+        retry_rules::io_wait(socket, Left::now(self.deadline))
     }
 
     // This function validates the message header.
@@ -787,7 +919,7 @@ impl Connection {
         let res = self.read_buffer(header_size).await?;
         self.set_state(ConnectionState::Ready);
 
-        let proto = self.buffer.read_u64(Some(0));
+        let proto = self.buffer.read_u64(Some(0))?;
         self.validate_header(proto)?;
 
         let msg_type = ((proto >> 48) & 0xFF) as u8;
@@ -812,7 +944,7 @@ impl Connection {
 
         // Read the 8-byte uncompressed size (already in the header buffer at offset 8..16,
         // but we already read 30 bytes; the uncompressed size is at bytes 8..16)
-        let uncompressed_size = self.buffer.read_u64(Some(8)) as usize;
+        let uncompressed_size = self.buffer.read_u64(Some(8))? as usize;
 
         // The remaining compressed data to read from the network:
         // We already read 30 bytes (MSG_TOTAL_HEADER_SIZE). The full message is
@@ -859,18 +991,19 @@ impl Connection {
             )));
         }
         let mut decoder = ZlibDecoder::new(compressed_data);
-        let mut decompressed = vec![0u8; uncompressed_size];
-        decoder
-            .read_exact(&mut decompressed)
-            .map_err(|e| Error::client_error(format!("Decompression error: {e}")))?;
+        let mut decompressed = self.buffer.zeroed(uncompressed_size);
+        if let Err(e) = decoder.read_exact(&mut decompressed) {
+            self.buffer.recycle(decompressed);
+            return Err(Error::client_error(format!("Decompression error: {e}")));
+        }
 
         // Replace buffer with decompressed data (which includes the inner proto header)
-        self.buffer.data_buffer = decompressed;
+        self.buffer.replace_data(decompressed);
         self.buffer.data_offset = 0;
         self.response_decompressed = true;
 
         // Validate the inner header
-        let inner_proto = self.buffer.read_u64(Some(0));
+        let inner_proto = self.buffer.read_u64(Some(0))?;
         self.validate_header(inner_proto)?;
 
         Ok(())
@@ -911,22 +1044,26 @@ impl Connection {
         self.buffer.resize_buffer(size + pos)?;
 
         let timeout = self.deadline();
-        let mut got = 0usize;
         let read_result = io_with_timeout!(
             self,
             timeout,
             self.conn
-                .read_counted(&mut self.buffer.data_buffer[pos..], &mut got)
+                .read_counted(&mut self.buffer.data_buffer[pos..], &mut self.reading)
         );
+        let got = std::mem::take(&mut self.reading);
         // Exact on every outcome. `bytes_read` advancing by the partial count
         // is also what lets timeout recovery resume from the right offset
         // (`ConnectionRecovery` reads `total - bytes_read` more).
         self.bytes_read += got;
         self.bytes_received += got;
+        self.answered |= got > 0;
 
         match read_result {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => return Err(Error::connection(format!("read: {e}"))),
+            Ok(Err(e)) => {
+                self.note_read_error(&e);
+                return Err(Error::connection(format!("read: {e}")));
+            }
             Err(()) => {
                 return Err(Error::timeout(
                     "Timeout reading from the network connection",
@@ -971,14 +1108,18 @@ impl Connection {
         self.state = ConnectionState::ReadingBody(buf.len());
 
         let timeout = self.deadline();
-        let mut got = 0usize;
-        let res = io_with_timeout!(self, timeout, self.conn.read_counted(buf, &mut got));
+        let res = io_with_timeout!(self, timeout, self.conn.read_counted(buf, &mut self.reading));
+        let got = std::mem::take(&mut self.reading);
         self.bytes_read += got;
         self.bytes_received += got;
+        self.answered |= got > 0;
 
         match res {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => return Err(Error::connection(format!("read_all: {e}"))),
+            Ok(Err(e)) => {
+                self.note_read_error(&e);
+                return Err(Error::connection(format!("read_all: {e}")));
+            }
             Err(()) => {
                 return Err(Error::timeout(
                     "Timeout reading from the network connection".to_string(),
@@ -993,11 +1134,12 @@ impl Connection {
     /// Where this connection stands relative to its idle deadline. A deadline
     /// within `expiry_horizon` counts as expiring.
     pub(crate) fn idle_status(&self, now: Instant, expiry_horizon: Duration) -> IdleStatus {
-        match self.idle_deadline {
-            Some(deadline) if now >= deadline => IdleStatus::Expired,
-            Some(deadline) if now + expiry_horizon >= deadline => IdleStatus::ExpiringSoon,
-            _ => IdleStatus::Fresh,
-        }
+        self.idle_deadline.map_or(IdleStatus::Fresh, |deadline| {
+            idle_status_with(
+                deadline.checked_duration_since(now).map(|left| left.as_nanos()),
+                expiry_horizon.as_nanos(),
+            )
+        })
     }
 
     /// What a one-byte peek says about a socket.
@@ -1066,9 +1208,11 @@ impl Connection {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         self.idle_deadline = None;
-        self.deadline = None;
+        if matches!(self.deadline_bounds, Bounds::FirstStep) {
+            self.deadline = None;
+        }
         if let Some(idle_to) = self.idle_timeout {
             self.idle_deadline = Some(Instant::now().add(idle_to));
         }
@@ -1078,7 +1222,7 @@ impl Connection {
     async fn authenticate(
         &mut self,
         auth_mode: &AuthMode,
-        hashed_pass: Option<&String>,
+        hashed_pass: Option<&Login>,
     ) -> Result<Option<crate::commands::admin_command::SessionInfo>> {
         self.state = ConnectionState::Writing;
         match AdminCommand::authenticate(self, auth_mode, hashed_pass).await {
@@ -1140,6 +1284,69 @@ impl Connection {
         self.bytes_received
     }
 
+    /// Whether the server refused this connection before it read anything
+    /// from it: the first read of the connection ended in a fatal TLS alert
+    /// under TLS 1.3.
+    ///
+    /// A TLS 1.3 handshake is over for the client before the server has
+    /// looked at the client's certificate, so a server that rejects the
+    /// certificate says so only afterwards, and the client learns of it when
+    /// it reads the answer to the first request it wrote. The server sent
+    /// the alert in place of reading: the request was not applied, and the
+    /// try counts as one whose request never left the client.
+    pub(crate) const fn refused_unread(&self) -> bool {
+        self.refused_unread
+    }
+
+    /// Whether the server may still refuse this connection: it negotiated
+    /// TLS 1.3, the client presented a certificate (`presents`), and the
+    /// server has sent nothing on it yet.
+    #[cfg(feature = "tls")]
+    fn needs_confirmation(&self, presents: bool) -> bool {
+        let Netsocket::Tls(ref stream) = self.conn else {
+            return false;
+        };
+        let tls13 = stream.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+        error_rules::needs_confirmation(tls13, presents, self.answered)
+    }
+
+    /// Asks the server for its node name and reads the answer, within the
+    /// timeout of a login. Any answer shows that the server accepted the
+    /// connection; a server that refused it answers with a TLS alert.
+    #[cfg(feature = "tls")]
+    async fn confirm_accepted(&mut self) -> Result<()> {
+        let policy = crate::policy::AdminPolicy { timeout: self.socket_timeout };
+        crate::commands::info_command::Message::info(&policy, self, &["node"])
+            .await
+            .map(|_| ())
+            .map_err(|err| err.chain_error("The server did not accept the TLS connection"))
+    }
+
+    /// Marks the connection as one the server refused before reading from
+    /// it, for tests of the retry loops whose connections have no socket.
+    #[cfg(test)]
+    pub(crate) const fn test_refuse_unread(&mut self) {
+        self.refused_unread = true;
+    }
+
+    /// Records what a failed read says about the connection.
+    #[cfg_attr(not(feature = "tls"), allow(clippy::unused_self, clippy::missing_const_for_fn, clippy::needless_pass_by_ref_mut))]
+    fn note_read_error(&mut self, e: &std::io::Error) {
+        #[cfg(feature = "tls")]
+        if let Netsocket::Tls(ref stream) = self.conn {
+            let tls13 = stream.get_ref().1.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_3);
+            let alert = matches!(
+                e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                Some(rustls::Error::AlertReceived(_))
+            );
+            // A connection that was refused stays refused, whatever a later
+            // read on it fails with.
+            self.refused_unread |= error_rules::refused_unread(tls13, self.answered, alert);
+        }
+        #[cfg(not(feature = "tls"))]
+        let _ = e;
+    }
+
     /// Bytes the socket accepted for the current command so far — the
     /// per-command total the bytes-sent metrics report. Exact on every
     /// outcome: a write cut short by a timeout or I/O error leaves the bytes
@@ -1149,6 +1356,11 @@ impl Connection {
         self.bytes_sent
     }
 
+    /// The time a late answer is waited for, in milliseconds.
+    pub(crate) const fn timeout_delay(&self) -> u32 {
+        self.timeout_delay
+    }
+
     pub(crate) const fn should_attempt_recovery(&self) -> bool {
         self.can_recover_connection && self.timeout_delay > 0
     }
@@ -1156,10 +1368,15 @@ impl Connection {
     // reads the rest of the message to empty the connection buffer
     // before returning the connection back to the pool.
     async fn drain(&mut self, limit: usize, timeout: Duration) -> Result<()> {
-        let mut got = 0usize;
-        let res = io_with_timeout!(self, timeout, self.conn.discard_counted(limit, &mut got));
+        let res = io_with_timeout!(
+            self,
+            timeout,
+            self.conn.discard_counted(limit, &mut self.reading)
+        );
+        let got = std::mem::take(&mut self.reading);
         self.bytes_read += got;
         self.bytes_received += got;
+        self.answered |= got > 0;
         match res {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(Error::timeout(format!(
@@ -1312,20 +1529,24 @@ impl<'a> BufferedConn<'a> {
         self.conn.refresh();
 
         let deadline = self.conn.deadline();
-        let mut got = 0usize;
         let read_result = io_with_timeout!(
             self.conn,
             deadline,
-            self.conn.conn.read_counted(&mut self.cache, &mut got)
+            self.conn.conn.read_counted(&mut self.cache, &mut self.conn.reading)
         );
+        let got = std::mem::take(&mut self.conn.reading);
         // Exact on every outcome (see `Netsocket::read_counted`).
         self.limit -= got;
         self.conn.bytes_read += got;
         self.conn.bytes_received += got;
+        self.conn.answered |= got > 0;
 
         match read_result {
             Ok(Ok(())) => (),
-            Ok(Err(e)) => return Err(Error::connection(format!("buffered_read: {e}"))),
+            Ok(Err(e)) => {
+                self.conn.note_read_error(&e);
+                return Err(Error::connection(format!("buffered_read: {e}")));
+            }
             Err(()) => {
                 return Err(Error::timeout(
                     "Timeout reading from the network connection",
@@ -1356,16 +1577,17 @@ impl<'a> BufferedConn<'a> {
             return Ok(());
         }
 
-        let mut got = 0usize;
         let res = io_with_timeout!(
             self.conn,
             timeout,
-            self.conn.conn.discard_counted(self.limit, &mut got)
+            self.conn.conn.discard_counted(self.limit, &mut self.conn.reading)
         );
+        let got = std::mem::take(&mut self.conn.reading);
         self.limit -= got;
         self.bytes_read += got;
         self.conn.bytes_read += got;
         self.conn.bytes_received += got;
+        self.conn.answered |= got > 0;
         match res {
             Ok(Ok(())) => (),
             Ok(Err(e)) => {
@@ -1484,6 +1706,23 @@ impl<'a> BufferedConn<'a> {
     }
 }
 
+#[cfg(test)]
+impl<'a> BufferedConn<'a> {
+    /// A reader over `reply`, as if a node had sent it compressed. The
+    /// parsers of a stream then run on a reply the test wrote, with no
+    /// socket: in this mode every byte comes from the decoder.
+    pub(crate) fn over(conn: &'a mut Connection, reply: &[u8]) -> Self {
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(reply).expect("compress the reply");
+        let compressed = encoder.finish().expect("compress the reply");
+        let decoder = ZlibDecoder::new(std::io::Cursor::new(compressed));
+        Self::new_with_decoder(conn, decoder, reply.len())
+    }
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         self.close();
@@ -1498,6 +1737,9 @@ pub struct ConnectionRecovery<'a> {
 
 impl<'a> ConnectionRecovery<'a> {
     pub const fn new(conn: &'a mut Connection) -> Self {
+        // What a read that was dropped had taken off the socket.
+        conn.bytes_read += conn.reading;
+        conn.reading = 0;
         let compressed_msg = conn.compressed_stream_body;
         Self {
             conn,
@@ -1511,6 +1753,20 @@ impl<'a> ConnectionRecovery<'a> {
         }
 
         self.conn.set_socket_timeout(None, self.conn.timeout_delay);
+        // The reader of a batch answer keeps what it read in a buffer of its
+        // own, and that buffer is gone. With a part of a message head read
+        // (the eight bytes that give its length, or the bytes that say
+        // whether it is the last message), the end of the answer cannot be
+        // found from what is left on the wire: the connection is not
+        // recovered, and is closed.
+        let reading = match self.conn.state {
+            ConnectionState::ReadingStreamHeader(_) => Reading::MessageHead,
+            ConnectionState::ReadingStreamBody(_) => Reading::MessageBody,
+            _ => Reading::Single,
+        };
+        if !recovery_rules::can_resume(reading, self.conn.bytes_read, self.compressed_msg) {
+            return;
+        }
         match self.conn.state {
             ConnectionState::Ready | ConnectionState::Closed | ConnectionState::Writing => (),
             ConnectionState::ReadingHeader(total_size) => {
@@ -1596,7 +1852,7 @@ impl<'a> ConnectionRecovery<'a> {
         }
 
         self.conn.buffer.reset_offset();
-        let proto = self.conn.buffer.read_u64(Some(0));
+        let proto = self.conn.buffer.read_u64(Some(0))?;
         let msg_type = ((proto >> 48) & 0xFF) as u8;
         let proto_size = (proto & 0xFFFF_FFFF_FFFF) as usize;
 
@@ -1608,7 +1864,7 @@ impl<'a> ConnectionRecovery<'a> {
             let receive_size = proto_size.saturating_sub(already_consumed);
             Ok(receive_size)
         } else {
-            let header_length = self.conn.buffer.read_u8(Some(8));
+            let header_length = self.conn.buffer.read_u8(Some(8))?;
             let receive_size = proto_size
                 .checked_sub(usize::from(header_length))
                 .ok_or_else(|| Error::bad_response("proto size shorter than its header"))?;
@@ -1632,12 +1888,16 @@ impl<'a> ConnectionRecovery<'a> {
             }
         }
 
-        assert!(self.conn.bytes_read == total_size);
+        if self.conn.bytes_read != total_size {
+            return Err(Error::bad_response("recovery read past the end of a message"));
+        }
         Ok(())
     }
 
     async fn read_stream_header(&mut self, total_size: usize) -> Result<usize> {
-        assert_eq!(total_size, 8);
+        if total_size != recovery_rules::MESSAGE_HEAD {
+            return Err(Error::bad_response("a message head is eight bytes"));
+        }
         if total_size > self.conn.bytes_read {
             // read the rest of the header
             if let Err(cause) = self
@@ -1650,7 +1910,10 @@ impl<'a> ConnectionRecovery<'a> {
             };
         }
 
-        let proto = self.conn.buffer.read_u64(Some(0));
+        let proto = self.conn.buffer.read_u64(Some(0))?;
+        // Bytes that are not the head of a message: the place in the answer
+        // is lost.
+        self.conn.validate_header(proto)?;
         let msg_type = ((proto >> 48) & 0xFF) as u8;
         self.compressed_msg = msg_type == buffer::AS_MSG_TYPE_COMPRESSED;
 
@@ -1676,7 +1939,9 @@ impl<'a> ConnectionRecovery<'a> {
                 }
             }
 
-            assert!(self.conn.bytes_read == total_size);
+            if self.conn.bytes_read != total_size {
+                return Err(Error::bad_response("recovery read past the end of a message"));
+            }
             self.compressed_msg = false;
             return Ok(false);
         }
@@ -1699,17 +1964,17 @@ impl<'a> ConnectionRecovery<'a> {
                 }
             }
 
-            assert!(self.conn.bytes_read == total_size);
+            if self.conn.bytes_read != total_size {
+                return Err(Error::bad_response("recovery read past the end of a message"));
+            }
             return Ok(false);
         }
 
         // Still the header portion, so we need to read the rest of it and
-        // figure out if this is the last message in the stream.
+        // figure out if this is the last message in the stream. No more than
+        // the message has: the bytes after it are the next message's.
         if usize::from(crate::commands::buffer::MSG_TOTAL_HEADER_SIZE) > self.conn.bytes_read {
-            let remaining = min(
-                total_size,
-                usize::from(crate::commands::buffer::MSG_TOTAL_HEADER_SIZE) - self.conn.bytes_read,
-            );
+            let remaining = recovery_rules::head_left(total_size, self.conn.bytes_read);
             if let Err(cause) = self
                 .conn
                 .read_buffer_at(self.conn.bytes_read, remaining)
@@ -1720,7 +1985,7 @@ impl<'a> ConnectionRecovery<'a> {
             }
         }
 
-        let info3 = self.conn.buffer.read_u8(Some(3));
+        let info3 = self.conn.buffer.read_u8(Some(3))?;
         let last_record =
             info3 & crate::commands::buffer::INFO3_LAST == crate::commands::buffer::INFO3_LAST;
 
@@ -1739,8 +2004,116 @@ impl<'a> ConnectionRecovery<'a> {
             }
         }
 
-        assert!(self.conn.bytes_read == total_size);
+        if self.conn.bytes_read != total_size {
+            return Err(Error::bad_response("recovery read past the end of a message"));
+        }
         Ok(last_record)
+    }
+}
+
+#[cfg(test)]
+mod inflate_tests {
+    use super::*;
+    use crate::policy::ClientPolicy;
+    use std::io::Write;
+
+    /// A whole reply as a node sends it: the 8 bytes of the proto, the 22
+    /// of the header, then `body`.
+    fn reply(body: &[u8]) -> Vec<u8> {
+        let size = u64::from(buffer::MSG_REMAINING_HEADER_SIZE) + body.len() as u64;
+        let mut reply = ((2 << 56) | (3 << 48) | size).to_be_bytes().to_vec();
+        reply.push(buffer::MSG_REMAINING_HEADER_SIZE);
+        reply.extend([0; 21]);
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    /// A compressed reply, damaged in every small way and inflated to the
+    /// size it has, to less and to more: a reply the parsers can go on with,
+    /// or an error.
+    #[aerospike_macro::test]
+    async fn any_compressed_reply_is_inflated_or_refused() {
+        let body = b"twenty bytes of body";
+        let plain = reply(body);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&plain).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut conn = Connection::new(&Host::new("127.0.0.1", 0), &ClientPolicy::default(), None)
+            .await
+            .unwrap();
+        conn.inflate(&compressed, plain.len()).expect("the sample inflates");
+        assert_eq!(conn.buffer.data_buffer, plain);
+        assert_eq!(conn.buffer.body_size().unwrap(), body.len());
+        assert_eq!(conn.read_body(body.len()).await.unwrap(), body.len());
+        assert_eq!(conn.buffer.data_buffer, body);
+
+        let sizes = [0, 1, 7, 8, 9, 29, 30, plain.len() - 1, plain.len(), plain.len() + 1];
+        for damaged in crate::mangle::mangled(&compressed) {
+            for size in sizes {
+                if conn.inflate(&damaged, size).is_ok() {
+                    // What a parser does next: the size of the body from
+                    // the header, then the body.
+                    if let Ok(body) = conn.buffer.body_size() {
+                        let _ = conn.read_body(body).await;
+                    }
+                }
+                conn.response_decompressed = false;
+            }
+        }
+        // A size past the largest buffer is refused before any allocation.
+        assert!(conn.inflate(&compressed, usize::MAX).is_err());
+    }
+}
+
+#[cfg(test)]
+mod buffer_lease_tests {
+    use super::*;
+    use crate::policy::ClientPolicy;
+    use std::io::Write;
+
+    /// A compressed reply is inflated into the connection's buffer. The buffer
+    /// held before is a lease from the pool and must go back to it, and the one
+    /// the reply is inflated into must be a lease too, or every compressed reply
+    /// costs the pool a buffer and the allocator two.
+    #[aerospike_macro::test]
+    async fn inflating_a_reply_keeps_the_buffer_lease() {
+        let policy = ClientPolicy::default();
+        let pool = crate::net::buffer_pool::TieredBufferPool::from_policy(&policy)
+            .expect("pool enabled by default");
+        let mut conn = Connection::new(&Host::new("127.0.0.1", 0), &policy, None)
+            .await
+            .unwrap();
+        conn.attach_buffer_pool(pool.clone());
+
+        // The reply's compressed bytes are read into a leased buffer.
+        conn.buffer.resize_buffer(100_000).unwrap();
+        assert_eq!(conn.buffer.data_buffer.capacity(), 128 * 1024);
+        assert_eq!(pool.retained_bytes(), 0);
+
+        // A reply of 200,000 bytes: a proto header (version 2, type 3), zeros.
+        let mut reply = vec![0u8; 200_000];
+        reply[0] = 2;
+        reply[1] = 3;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&reply).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        conn.inflate(&compressed, reply.len()).unwrap();
+
+        assert_eq!(conn.buffer.data_buffer.len(), reply.len());
+        assert_eq!(
+            pool.retained_bytes(),
+            128 * 1024,
+            "the buffer held before the reply was inflated must return to the pool"
+        );
+        assert_eq!(
+            conn.buffer.data_buffer.capacity(),
+            256 * 1024,
+            "the reply must be inflated into a buffer leased from the pool"
+        );
     }
 }
 
@@ -1754,6 +2127,34 @@ mod idle_status_tests {
             .unwrap();
         c.idle_deadline = deadline.map(|d| Instant::now() + d);
         c
+    }
+
+    /// One read or write waits for the socket timeout the command set, or
+    /// for the time to the command's deadline when that is less.
+    #[aerospike_macro::test]
+    async fn an_io_waits_for_the_socket_timeout_or_the_time_to_the_deadline() {
+        let mut c = conn_with_deadline(None).await;
+        c.set_socket_timeout(None, 5_000);
+        assert_eq!(c.deadline(), Duration::from_secs(5));
+        c.set_socket_timeout(None, 0);
+        assert_eq!(c.deadline(), Duration::from_secs(30));
+
+        c.set_socket_timeout(Some(Instant::now() + Duration::from_secs(2)), 5_000);
+        let wait = c.deadline();
+        assert!(wait <= Duration::from_secs(2) && wait > Duration::from_secs(1), "{wait:?}");
+        c.set_socket_timeout(Some(Instant::now() + Duration::from_secs(60)), 5_000);
+        assert_eq!(c.deadline(), Duration::from_secs(5));
+
+        let now = Instant::now();
+        c.set_socket_timeout(Some(now), 5_000);
+        while Instant::now() == now {
+            std::hint::spin_loop();
+        }
+        assert_eq!(c.deadline(), Duration::ZERO);
+
+        // A connection that goes back to work forgets the last deadline.
+        c.refresh();
+        assert_eq!(c.deadline(), Duration::from_secs(5));
     }
 
     #[aerospike_macro::test]
@@ -1878,12 +2279,16 @@ mod liveness_probe_tests {
             addr: "127.0.0.1:0".into(),
             buffer: Buffer::new(0),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
             socket_timeout: 5_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout: None,
             idle_deadline: None,
             state: ConnectionState::Ready,
@@ -1971,12 +2376,16 @@ mod tests_eof_loopback {
             addr: "127.0.0.1:0".into(),
             buffer: Buffer::new(0),
             bytes_read: 0,
+            reading: 0,
             bytes_received: 0,
+            answered: false,
+            refused_unread: false,
             bytes_sent: 0,
             conn: Netsocket::Tcp(stream),
             socket_timeout: 5_000,
             timeout_delay: 0,
             deadline: None,
+            deadline_bounds: Bounds::FirstStep,
             idle_timeout: None,
             idle_deadline: None,
             state: ConnectionState::Ready,
@@ -2382,6 +2791,34 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
         rx
     }
 
+    /// A `Connection` over a TLS stream that is already open.
+    fn over_tls(addr: SocketAddr, tls: TlsStream<TcpStream>) -> Connection {
+        let mut conn = Connection {
+            addr: addr.to_string(),
+            buffer: Buffer::new(0),
+            bytes_read: 0,
+            reading: 0,
+            bytes_received: 0,
+            answered: false,
+            refused_unread: false,
+            bytes_sent: 0,
+            conn: Netsocket::Tls(tls),
+            socket_timeout: 30_000,
+            timeout_delay: 0,
+            deadline: None,
+            deadline_bounds: Bounds::FirstStep,
+            idle_timeout: None,
+            idle_deadline: None,
+            state: ConnectionState::Ready,
+            can_recover_connection: false,
+            response_decompressed: false,
+            compressed_stream_body: false,
+            sleep: Box::pin(aerospike_rt::tokio::time::sleep(Duration::from_secs(3600))),
+        };
+        conn.refresh();
+        conn
+    }
+
     /// A `Connection` over a real TLS stream to a slow-reading peer.
     async fn tls_pair() -> (Connection, oneshot::Receiver<usize>) {
         let (server_config, roots) = self_signed();
@@ -2402,26 +2839,7 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             .await
             .unwrap();
 
-        let mut conn = Connection {
-            addr: addr.to_string(),
-            buffer: Buffer::new(0),
-            bytes_read: 0,
-            bytes_received: 0,
-            bytes_sent: 0,
-            conn: Netsocket::Tls(tls),
-            socket_timeout: 30_000,
-            timeout_delay: 0,
-            deadline: None,
-            idle_timeout: None,
-            idle_deadline: None,
-            state: ConnectionState::Ready,
-            can_recover_connection: false,
-            response_decompressed: false,
-            compressed_stream_body: false,
-            sleep: Box::pin(aerospike_rt::tokio::time::sleep(Duration::from_secs(3600))),
-        };
-        conn.refresh();
-        (conn, reader)
+        (over_tls(addr, tls), reader)
     }
 
     /// The invariant the flush exists for: nothing the peer still needs may be
@@ -2495,5 +2913,255 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
             usize::from(buffer::MSG_TOTAL_HEADER_SIZE),
             "a full response header must have been read"
         );
+    }
+
+    /// A verifier that asks every client for a certificate and refuses the
+    /// one it is shown, as a server does for a certificate on its blacklist.
+    #[derive(Debug)]
+    struct RefuseEveryClient(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::server::danger::ClientCertVerifier for RefuseEveryClient {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::Revoked))
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// Connects, with a client certificate, to a peer that refuses every
+    /// client certificate and speaks `version` only. `Err` is a handshake
+    /// that failed.
+    async fn connect_to_a_peer_that_refuses_the_client(
+        version: &'static rustls::SupportedProtocolVersion,
+    ) -> std::io::Result<Connection> {
+        let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM).expect("test certificate");
+        let builder = ServerConfig::builder_with_protocol_versions(&[version]);
+        let provider = builder.crypto_provider().clone();
+        let server = builder
+            .with_client_cert_verifier(Arc::new(RefuseEveryClient(provider)))
+            .with_single_cert(vec![cert.clone()], PrivateKeyDer::from_pem_slice(TEST_KEY_PEM).expect("test key"))
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        aerospike_rt::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            // The handshake fails on the client's certificate, and the
+            // alert that says so is written before this returns. Nothing
+            // the client wrote after its handshake is read.
+            let refused = acceptor.accept(sock).await;
+            assert!(refused.is_err(), "the peer accepted the client");
+            aerospike_rt::sleep(READ_STALL).await;
+        });
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert], PrivateKeyDer::from_pem_slice(TEST_KEY_PEM).expect("test key"))
+            .unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await?;
+        Ok(over_tls(addr, tls))
+    }
+
+    /// Under TLS 1.3 the client's handshake is over before the server has
+    /// looked at the client's certificate. A server that refuses it reads
+    /// nothing: the request is written with no error, and the alert comes
+    /// back in place of the answer. The connection says the request was
+    /// never read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tls13_alert_on_the_first_read_says_the_request_was_never_read() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("a TLS 1.3 handshake is over for the client before the server refuses it");
+        assert!(!conn.refused_unread());
+
+        conn.write_all(&[0xAB; 64]).await.expect("the request is written with no error");
+        conn.set_socket_timeout(None, 2_000);
+        let err = conn.read_header().await.expect_err("no answer comes back");
+
+        assert!(err.to_string().contains("alert"), "not an alert: {err}");
+        assert!(conn.refused_unread(), "the connection does not say it was refused: {err}");
+    }
+
+    /// The same holds for a reply read through a `BufferedConn`, as a batch
+    /// reads its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tls13_alert_on_the_first_buffered_read_says_the_same() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("handshake");
+        conn.write_all(&[0xAB; 64]).await.expect("write");
+        conn.set_socket_timeout(None, 2_000);
+        {
+            let mut reply = BufferedConn::new(&mut conn);
+            reply.set_limit_header(8).expect("limit");
+            reply.read_buffer(8).await.expect_err("no answer comes back");
+        }
+        assert!(conn.refused_unread());
+    }
+
+    /// Only the first read of a connection can show the refusal: a server
+    /// that answered before has accepted the client, and an alert after
+    /// that says nothing about the request before it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_alert_after_an_answer_is_not_a_refusal() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("handshake");
+        // As if the server had answered a request on this connection.
+        conn.answered = true;
+
+        conn.write_all(&[0xAB; 64]).await.expect("write");
+        conn.set_socket_timeout(None, 2_000);
+        conn.read_header().await.expect_err("no answer comes back");
+
+        assert!(!conn.refused_unread());
+    }
+
+    /// The exchange that confirms a new connection meets the refusal
+    /// itself: the open fails, and no command is given the connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_confirmation_of_a_refused_connection_fails() {
+        let mut conn = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS13)
+            .await
+            .expect("handshake");
+        assert!(conn.needs_confirmation(true));
+        assert!(!conn.needs_confirmation(false), "a client with no certificate has none to refuse");
+
+        conn.set_socket_timeout(None, 2_000);
+        let err = conn.confirm_accepted().await.expect_err("the server refused the connection");
+        assert!(err.to_string().contains("did not accept"), "{err}");
+    }
+
+    /// A server that accepts the connection answers, and from then on the
+    /// connection needs no confirmation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_confirmation_of_an_accepted_connection_succeeds() {
+        let (server_config, roots) = self_signed();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        aerospike_rt::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            // The request: an info header and the name `node`.
+            let mut request = [0_u8; 13];
+            tls.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[8..], b"node\n");
+            let answer = b"node\tA1\n";
+            let mut reply = vec![2, 1, 0, 0, 0, 0, 0, answer.len() as u8];
+            reply.extend_from_slice(answer);
+            tls.write_all(&reply).await.unwrap();
+            tls.flush().await.unwrap();
+            aerospike_rt::sleep(READ_STALL).await;
+        });
+
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+            .unwrap();
+        let mut conn = over_tls(addr, tls);
+        assert!(conn.needs_confirmation(true), "TLS 1.3 is what the two ends pick");
+
+        conn.set_socket_timeout(None, 2_000);
+        conn.confirm_accepted().await.expect("the server answered");
+        assert!(!conn.needs_confirmation(true));
+        assert!(!conn.refused_unread());
+    }
+
+    /// Under TLS 1.2 the server refuses the certificate inside the
+    /// handshake, so the connection never opens and no request is written
+    /// to it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tls12_peer_refuses_the_client_inside_the_handshake() {
+        let refused = connect_to_a_peer_that_refuses_the_client(&rustls::version::TLS12).await;
+        assert!(refused.is_err(), "the TLS 1.2 handshake did not fail");
+    }
+}
+
+/// Proofs by the Kani model checker: see `proofs/client/README.md` at the
+/// workspace root.
+#[cfg(kani)]
+mod proofs {
+    use super::{idle_status_with, IdleStatus};
+
+    const fn rank(status: IdleStatus) -> u8 {
+        match status {
+            IdleStatus::Fresh => 0,
+            IdleStatus::ExpiringSoon => 1,
+            IdleStatus::Expired => 2,
+        }
+    }
+
+    /// The status says exactly where the deadline is: passed, inside the
+    /// horizon, or beyond it.
+    #[kani::proof]
+    fn the_idle_status_is_where_the_deadline_is() {
+        let left: Option<u128> = kani::any();
+        let horizon: u128 = kani::any();
+        let status = idle_status_with(left, horizon);
+        match left {
+            None | Some(0) => assert!(matches!(status, IdleStatus::Expired)),
+            Some(left) => assert_eq!(rank(status), u8::from(left <= horizon)),
+        }
+    }
+
+    /// A connection never gets fresher by waiting: with less time left, or
+    /// none, its status is the same or nearer to expired. A wider horizon
+    /// never makes it fresher either.
+    #[kani::proof]
+    fn the_idle_status_only_moves_towards_expired() {
+        let horizon: u128 = kani::any();
+        let earlier: u128 = kani::any();
+        let later: Option<u128> = kani::any();
+        if let Some(later) = later {
+            kani::assume(later <= earlier);
+        }
+        assert!(rank(idle_status_with(later, horizon)) >= rank(idle_status_with(Some(earlier), horizon)));
+
+        let left: Option<u128> = kani::any();
+        let wider: u128 = kani::any();
+        kani::assume(wider >= horizon);
+        assert!(rank(idle_status_with(left, wider)) >= rank(idle_status_with(left, horizon)));
     }
 }

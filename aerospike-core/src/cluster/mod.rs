@@ -21,6 +21,7 @@ mod peer_retries;
 pub mod peers;
 pub mod peers_parser;
 pub mod seed_refresher;
+mod tend_rules;
 pub mod version_parser;
 
 use crate::locks::lock;
@@ -28,7 +29,7 @@ use aerospike_rt::time::{Duration, Instant};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::vec::Vec;
 
 pub use self::node::Node;
@@ -39,16 +40,15 @@ use self::peer_retries::{Attempt, Found, PeerRetries, Retry};
 use self::peers::{Peer, Peers};
 use self::seed_refresher::{Refresh, SeedRefresher};
 
-use crate::commands::admin_command::AdminCommand;
 #[cfg(feature = "dynamic-config")]
 use crate::config::{ConfigDocument, ConfigProvider, DynConfig, DynamicConfig};
 use crate::discovery::{
-    AddressTranslator, Endpoint, StaticMapAddressTranslator, StaticSeedCandidateProvider,
-    TranslationMissMode,
+    AddressTranslator, Endpoint, PassThroughMisses, StaticMapAddressTranslator,
+    StaticSeedCandidateProvider, TranslationMissMode,
 };
 use crate::errors::{Error, ErrorKind, Result};
 use crate::metrics::{Labels, MetricsPolicy, NodeMetrics, NodeMetricsSnapshot, PoolGauges};
-use crate::net::Host;
+use crate::net::{Host, PasswordHash};
 use crate::policy::{
     BatchPolicy, ClientPolicy, QueryPolicy, ReadPolicy, TxnRollPolicy, TxnVerifyPolicy, WritePolicy,
 };
@@ -61,12 +61,7 @@ use std::borrow::Cow;
 
 static CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Consecutive failed tends after which a node reached through a hostname is
-/// tried on another address of that name. Three tends tell a node that is
-/// gone from one that missed a beat; what keeps a move from disturbing an
-/// ordinary cluster is its bounds, one address a tend within half the tend
-/// interval, not a longer wait.
-const MOVE_FAILED_TENDS: usize = 3;
+use self::tend_rules::{Removal, Stabilization, Stabilized, TendView};
 
 /// Per-namespace partition data.
 /// Contains replicated node arrays, SC mode flag, and regime tracking.
@@ -120,12 +115,23 @@ pub struct Cluster {
     // What a translation miss does, fixed at construction.
     translation_on_miss: TranslationMissMode,
 
+    // The pass-through misses already warned of, kept only when the policy
+    // sets a translator: the default one, over `ip_map`, misses by design.
+    translation_misses: Option<PassThroughMisses>,
+    // Set by the one call that closes the translator.
+    translator_closed: AtomicBool,
+
     // Cluster view change counter passed to the address translator.
     view_change: AtomicU32,
 
     // Set once the constructor's stabilization tends are done: the seed
     // refresher and the view-change notifications start after that.
     initialized: AtomicBool,
+
+    // Up while a tend runs, and while the tend task clears the view as it
+    // ends: the only times the node list, the aliases and the partition map
+    // are written. See `begin_turn`.
+    tending: AtomicBool,
 
     // All aliases for all nodes in cluster.
     aliases: AtomicArc<HashMap<Host, Arc<Node>>>,
@@ -146,7 +152,7 @@ pub struct Cluster {
     pub(crate) replica_index: AtomicIsize,
 
     pub(crate) client_policy: AtomicArc<ClientPolicy>,
-    hashed_pass: AtomicArc<Option<String>>,
+    hashed_pass: PasswordHash,
 
     /// This cluster's tiered buffer pool, shared by all of its
     /// connections; `None` when `ClientPolicy::use_buffer_pool` is off.
@@ -165,6 +171,9 @@ pub struct Cluster {
     /// several.
     valid_addresses: std::sync::Mutex<HashMap<String, String>>,
     tend_channel: Mutex<Sender<()>>,
+    /// Held by a `close` from its first step to the end of the tend task: a
+    /// second `close` waits here, and returns when the client is closed.
+    closing: Mutex<()>,
     /// Peers that failed validation, retried in the background.
     peer_retries: PeerRetries,
     /// The tend task. `close()` awaits it so the node and alias cleanup the
@@ -203,7 +212,7 @@ pub struct Cluster {
     // Cluster-wide count of connections currently being opened by background
     // fill tasks; shared into every node and checked against
     // `ClientPolicy::opening_connection_threshold`.
-    opening_connections: Arc<std::sync::atomic::AtomicUsize>,
+    opening_connections: Arc<node::OpeningCount>,
 
     // ---- Dynamic configuration ----
     // Present only when a config provider is attached (env var or explicit
@@ -211,6 +220,16 @@ pub struct Cluster {
     // Set once during client construction, before the client is handed out.
     #[cfg(feature = "dynamic-config")]
     dyn_config: std::sync::OnceLock<Arc<DynConfig>>,
+}
+
+/// Whether `err` says the seed answered and is refused for what it
+/// advertises: no alternate address, or no translation for its own address.
+/// Java's `isSeedRejected`.
+fn seed_rejected(err: &Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::AlternateAddressMissing | ErrorKind::TranslationMiss
+    )
 }
 
 /// `true` when `node.host().name` parses to a loopback address, or is the
@@ -224,31 +243,138 @@ fn node_address_is_loopback(node: &Node) -> bool {
     matches!(name.as_str(), "localhost" | "::1")
 }
 
-/// A peer that connected during one tend: the node it reached, kept aside
-/// until the collision checks say it may join the cluster.
-struct Validated {
-    peer_name: String,
-    sources: Vec<String>,
-    host: Host,
-    replace_node: Option<Arc<Node>>,
-    node: Arc<Node>,
+/// What is already known of a peer's addresses when the peer is settled.
+enum Tried {
+    /// No address was connected: each one is validated as it is reached.
+    Nothing,
+    /// The peer's own addresses were validated ahead, in order: the one
+    /// that answered, if any. Those before it failed.
+    Ahead(Option<Box<Found>>),
 }
 
-/// Host equality as Java's `Host.equals`: name and port, not the TLS name.
+/// Whether two hosts are one address: the same port, and the same name
+/// without regard to case. Names are not resolved, and the TLS name is no
+/// part of an address.
 fn same_address(a: &Host, b: &Host) -> bool {
-    a.name == b.name && a.port == b.port
+    a.port == b.port && a.name.eq_ignore_ascii_case(&b.name)
 }
 
-/// The first of `all_peers`, other than the peer named `node_name`, that
-/// translates to `host`.
-pub fn peer_at_host<'a>(
-    node_name: &str,
+/// The name of another node that has `host` as well: a peer of the same
+/// reply other than `peer`, or a live node of another name (Java's
+/// `findSharedOwner`).
+pub fn shared_owner(
+    peer: &Peer,
     host: &Host,
-    all_peers: &'a [Peer],
-) -> Option<&'a Peer> {
-    all_peers.iter().find(|other| {
-        other.node_name != node_name && other.hosts.iter().any(|h| same_address(h, host))
-    })
+    all_peers: &[Peer],
+    known: &[Arc<Node>],
+) -> Option<String> {
+    let other = all_peers.iter().find(|other| {
+        other.node_name != peer.node_name && other.hosts.iter().any(|h| same_address(h, host))
+    });
+    if let Some(other) = other {
+        return Some(other.node_name.clone());
+    }
+    known
+        .iter()
+        .find(|node| {
+            node.is_active()
+                && node.failures() == 0
+                && node.name() != peer.node_name
+                && same_address(&node.host(), host)
+        })
+        .map(|node| node.name().to_string())
+}
+
+/// The name of a live node, other than the peer, that is already on the
+/// socket a peer's address answered at: two names on one socket, as behind
+/// a load balancer (Java's `findSocketOwner`).
+fn socket_owner(peer_name: &str, address: &str, known: &[Arc<Node>]) -> Option<String> {
+    known
+        .iter()
+        .find(|node| {
+            node.name() != peer_name
+                && node.is_active()
+                && node.failures() == 0
+                && node.address() == address
+        })
+        .map(|node| node.name().to_string())
+}
+
+/// `answered` when a peer's address answered under the name of another
+/// node the client knows: a node of the cluster, one added in this tend,
+/// or a peer of the same reply (Java's `findKnownName`).
+fn known_name(
+    peer_name: &str,
+    answered: &str,
+    all_peers: &[Peer],
+    known: &[Arc<Node>],
+) -> Option<String> {
+    if peer_name == answered {
+        return None;
+    }
+    let is_known = known.iter().any(|node| node.name() == answered)
+        || all_peers.iter().any(|peer| peer.node_name == answered);
+    is_known.then(|| answered.to_string())
+}
+
+/// The line logged for an address of `peer` that is skipped because
+/// `owner` has it as well, and its level: a warning when the address
+/// translator produced the address, information when it is the address
+/// the server advertised.
+#[must_use]
+pub fn skip_line(peer: &Peer, host: &Host, owner: &str, translator: &str) -> (log::Level, String) {
+    let translated = peer
+        .translated
+        .iter()
+        .any(|t| t.name == host.name && t.port == host.port);
+    let level = if translated {
+        log::Level::Warn
+    } else {
+        log::Level::Info
+    };
+    let line = format!(
+        "Skip address {}:{} of node {} because node {owner} also has it. Address translator \
+         {translator}",
+        host.name, host.port, peer.node_name
+    );
+    (level, line)
+}
+
+/// The addresses of one peer that another node has as well, gathered while
+/// the peer's addresses are walked in order.
+#[derive(Debug, Default)]
+pub struct SharedAddresses {
+    /// Each shared address with the node that also has it.
+    shared: Vec<(Host, String)>,
+    /// The addresses after the one the peer stopped on.
+    not_tried: Vec<Host>,
+    stopped: bool,
+}
+
+impl SharedAddresses {
+    /// Records an address that is skipped: the peer goes on to its next.
+    pub fn add(&mut self, host: &Host, owner: String) {
+        self.shared.push((host.clone(), owner));
+    }
+
+    /// Records the address the peer stops on, another node being on its
+    /// socket already, and the addresses that are left untried for it.
+    fn stop(&mut self, host: &Host, owner: String, not_tried: &[Host]) {
+        self.add(host, owner);
+        self.not_tried = not_tried.to_vec();
+        self.stopped = true;
+    }
+
+    /// The collision to report for `peer`: it stopped on another node's
+    /// socket, or every one of its addresses is shared. A peer that still
+    /// has an address of its own is no collision.
+    #[must_use]
+    pub fn collision(&self, peer: &Peer, translator: &str) -> Option<Error> {
+        let every = !self.shared.is_empty() && self.shared.len() == peer.hosts.len();
+        (self.stopped || every).then(|| {
+            Error::translation_collisions(&peer.node_name, &self.shared, &self.not_tried, translator)
+        })
+    }
 }
 
 /// The parts of the cluster view that must stop changing for initial
@@ -270,7 +396,38 @@ struct ConvergenceState {
     namespaces: usize,
 }
 
+/// One turn at writing the cluster's view: a tend, or the cleanup of the
+/// tend task. Ends when dropped, so a tend that fails, panics or is dropped
+/// part-way gives the turn up.
+struct TendTurn<'a>(&'a AtomicBool);
+
+impl Drop for TendTurn<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl Cluster {
+    /// Takes the turn at writing the node list, the aliases and the
+    /// partition map. They have one writer at a time and no lock: a write is
+    /// a read of the published value, a change to the copy and a store, and
+    /// two of them interleaved lose one of the changes. Debug builds, the
+    /// test suites among them, stop on a second turn taken while one is
+    /// held, and on a write with no turn held (`in_turn`).
+    fn begin_turn(&self) -> TendTurn<'_> {
+        let held = self.tending.swap(true, Ordering::AcqRel);
+        debug_assert!(!held, "two tends run at once");
+        TendTurn(&self.tending)
+    }
+
+    /// Stops a debug build that writes the view outside a turn.
+    fn in_turn(&self, what: &str) {
+        debug_assert!(
+            self.tending.load(Ordering::Acquire),
+            "{what} written outside a tend"
+        );
+    }
+
     pub async fn new(policy: ClientPolicy, hosts: &[Host]) -> Result<Arc<Self>> {
         let (tx, rx) = mpsc::channel(100);
 
@@ -285,18 +442,92 @@ impl Cluster {
         let refresher = SeedRefresher::new(provider, &policy, hosts.to_vec());
         let (discovered, discovery_error) = refresher.initial().await;
         let mut seeds = refresher.merge(&discovered, true);
-        if let Some(error) = discovery_error {
-            if seeds.is_empty() {
-                return Err(Error::seed_discovery_failed(format!(
-                    "Seed candidate provider {} failed and no seed host is left: {error}",
-                    refresher.provider_name()
-                )));
-            }
+        // No seed is left to try. That is the provider's doing when it
+        // failed, and also when it answered with no host: only the static
+        // provider, which is the configured seeds themselves, may leave none.
+        if seeds.is_empty() && (discovery_error.is_some() || !refresher.is_static()) {
+            let reason = discovery_error.map_or_else(
+                || "returned no hosts and no seed host is left".to_string(),
+                |error| format!("failed and no seed host is left: {error}"),
+            );
+            let error = Error::seed_discovery_failed(format!(
+                "Seed candidate provider {} {reason}. Merge policy: {}, configured seeds: {}",
+                refresher.provider_name(),
+                policy.discovery_merge_policy.as_str(),
+                hosts.len()
+            ));
+            // No client is returned to close the provider or the translator
+            // through.
+            refresher.close().await;
+            Self::close_unused_translator(&policy);
+            return Err(error);
         }
         Self::default_tls_names(&policy, &mut seeds);
-        refresher.start(seeds.clone());
 
-        let cluster = Self::assemble(policy, seeds, refresher, tx)?;
+        // Hashed before the cluster takes the provider: a failure here
+        // still has it to close.
+        let hashed_pass = match PasswordHash::of(&policy) {
+            Ok(hash) => hash,
+            Err(error) => {
+                refresher.close().await;
+                Self::close_unused_translator(&policy);
+                return Err(error);
+            }
+        };
+        let cluster = Self::assemble(policy, seeds, refresher, tx, hashed_pass);
+        // A construction that fails from here on has no tend task and
+        // returns no client: the cluster is closed here, and its provider
+        // and translator with it, as `Client::close` would.
+        if let Err(error) = Self::connect(&cluster).await {
+            let _ = cluster.close().await;
+            return Err(error);
+        }
+
+        // The tend does not keep the cluster alive: a client that is dropped
+        // without `close` ends it.
+        let handle = aerospike_rt::spawn(Cluster::tend_thread(Arc::downgrade(&cluster), rx));
+        *lock(&cluster.tend_task) = Some(handle);
+        debug!("New cluster initialized and ready to be used...");
+        Ok(cluster)
+    }
+
+    /// Closes the seed candidate provider and the translator of a policy
+    /// that no cluster was made from: a construction that fails before
+    /// [`new`](Self::new) is called, on its policy or on its seed hosts,
+    /// returns no client to close them through either.
+    pub(crate) async fn close_unused(policy: &ClientPolicy) {
+        if let Some(provider) = policy.discovery_provider() {
+            seed_refresher::close_provider_guarded(&*provider).await;
+        }
+        Self::close_unused_translator(policy);
+    }
+
+    /// Closes the translator of a policy that no cluster was made from.
+    fn close_unused_translator(policy: &ClientPolicy) {
+        if let Some(translator) = &policy.address_translator {
+            Self::close_guarded(&**translator);
+        }
+    }
+
+    /// Closes the address translator, once. Called when no tend runs any
+    /// more and the attempts at peers off the tend have ended, so never
+    /// while the translator is in another call.
+    fn close_translator(&self) {
+        if !self.translator_closed.swap(true, Ordering::SeqCst) {
+            Self::close_guarded(&*self.address_translator);
+        }
+    }
+
+    /// A translator's `close`. Its panic is a warning: the client closes
+    /// all the same.
+    fn close_guarded(translator: &dyn AddressTranslator) {
+        if let Err(panic) = crate::discovery::guarded(|| translator.close()) {
+            warn!("Address translator {} close panicked: {panic}", translator.name());
+        }
+    }
+
+    /// Seeds the cluster and applies the policy's rules to what it found.
+    async fn connect(cluster: &Arc<Self>) -> Result<()> {
         // Seed the cluster and tend until the partition table is fully
         // formed and stable, so the returned client can route its very
         // first command.
@@ -360,12 +591,7 @@ impl Cluster {
         // iterate nodes, add any whose host isn't already in the seed list.
         let discovered: Vec<Host> = cluster.nodes().iter().map(|n| n.host()).collect();
         cluster.merge_seeds(&discovered);
-
-        let cluster_for_tend = cluster.clone();
-        let handle = aerospike_rt::spawn(Cluster::tend_thread(cluster_for_tend, rx));
-        *lock(&cluster.tend_task) = Some(handle);
-        debug!("New cluster initialized and ready to be used...");
-        Ok(cluster)
+        Ok(())
     }
 
     /// Gives every seed a TLS name when TLS is on: the cluster name when
@@ -392,19 +618,26 @@ impl Cluster {
         seeds: Vec<Host>,
         seed_refresher: SeedRefresher,
         tx: Sender<()>,
-    ) -> Result<Arc<Self>> {
+        hashed_pass: PasswordHash,
+    ) -> Arc<Self> {
         let buffer_pool = crate::net::buffer_pool::TieredBufferPool::from_policy(&policy);
         let address_translator: Arc<dyn AddressTranslator> = policy
             .address_translator
             .clone()
             .unwrap_or_else(|| Arc::new(StaticMapAddressTranslator::new(policy.ip_map.clone())));
-        Ok(Arc::new(Cluster {
-            hashed_pass: AtomicArc::from(policy.hashed_pass()?),
+        Arc::new(Cluster {
+            hashed_pass,
             seed_refresher,
             address_translator,
             translation_on_miss: policy.translation_on_miss,
+            translation_misses: policy
+                .address_translator
+                .as_ref()
+                .map(|_| PassThroughMisses::default()),
+            translator_closed: AtomicBool::new(false),
             view_change: AtomicU32::new(0),
             initialized: AtomicBool::new(false),
+            tending: AtomicBool::new(false),
             client_policy: AtomicArc::from(policy),
             buffer_pool,
 
@@ -424,6 +657,7 @@ impl Cluster {
 
             valid_addresses: std::sync::Mutex::new(HashMap::new()),
             tend_channel: Mutex::new(tx),
+            closing: Mutex::new(()),
             peer_retries: PeerRetries::default(),
             tend_task: std::sync::Mutex::new(None),
             #[cfg(feature = "dynamic-config")]
@@ -437,11 +671,11 @@ impl Cluster {
             max_retries_exceeded_count: AtomicU64::new(0),
             total_timeout_exceeded_count: AtomicU64::new(0),
             nodes_invalid_count: AtomicU64::new(0),
-            opening_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            opening_connections: Arc::new(node::OpeningCount::new(0)),
 
             #[cfg(feature = "dynamic-config")]
             dyn_config: std::sync::OnceLock::new(),
-        }))
+        })
     }
 
     /// A cluster that has never tended: no nodes and an empty partition map.
@@ -449,24 +683,62 @@ impl Cluster {
     /// against it without a server.
     #[cfg(test)]
     pub(crate) fn new_unconnected(policy: ClientPolicy) -> Arc<Self> {
-        let (tx, _rx) = mpsc::channel(1);
-        let refresher = SeedRefresher::new(
-            Arc::new(StaticSeedCandidateProvider::new(Vec::new())),
-            &policy,
-            Vec::new(),
-        );
-        Self::assemble(policy, Vec::new(), refresher, tx).expect("default test policy assembles")
+        Self::new_untended(policy, Vec::new()).expect("default test policy assembles")
     }
 
-    async fn tend_thread(cluster: Arc<Cluster>, mut rx: Receiver<()>) {
+    /// As [`new_unconnected`](Self::new_unconnected), with these nodes in
+    /// its list.
+    #[cfg(test)]
+    pub(crate) fn new_unconnected_of(nodes: &[Arc<Node>]) -> Arc<Self> {
+        let cluster = Self::new_unconnected(ClientPolicy::default());
+        let turn = cluster.begin_turn();
+        cluster.add_nodes_and_aliases(nodes);
+        drop(turn);
+        cluster
+    }
+
+    /// A cluster with its seeds and no tend task: it has no node until
+    /// [`tend`](Self::tend) is called, and tends only when it is called. The
+    /// stepped tend tests drive one this way, a tend at a time.
+    pub(crate) fn new_untended(policy: ClientPolicy, seeds: Vec<Host>) -> Result<Arc<Self>> {
+        let (tx, _rx) = mpsc::channel(1);
+        let refresher = SeedRefresher::new(
+            Arc::new(StaticSeedCandidateProvider::new(seeds.clone())),
+            &policy,
+            seeds.clone(),
+        );
+        let hashed_pass = PasswordHash::of(&policy)?;
+        Ok(Self::assemble(policy, seeds, refresher, tx, hashed_pass))
+    }
+
+    /// The tend task. It holds the cluster only while a tend runs, so the
+    /// cluster goes away with its last user: a client that was dropped
+    /// without `close` leaves no task that asks the nodes for good. The
+    /// channel is the cluster's, and closes with it.
+    async fn tend_thread(weak: Weak<Cluster>, mut rx: Receiver<()>) {
         use futures::{FutureExt, StreamExt};
 
-        let tend_interval = cluster.client_policy.load().tend_interval;
+        let Some(tend_interval) = weak.upgrade().map(|c| c.client_policy.load().tend_interval)
+        else {
+            return;
+        };
 
+        // The cluster to close: the one `close` was called on, or the one
+        // whose last user went away while a tend ran.
+        let mut closing: Option<Arc<Cluster>> = None;
         loop {
             match rx.try_recv() {
                 Err(TryRecvError::Closed) => break,
                 Ok(()) | Err(TryRecvError::Empty) => {
+                    let Some(cluster) = weak.upgrade() else {
+                        break;
+                    };
+                    // A `close` whose future was dropped before it closed the
+                    // channel has still closed the cluster.
+                    if cluster.closed.load(Ordering::Relaxed) {
+                        closing = Some(cluster);
+                        break;
+                    }
                     // A panic inside one tend cycle (a malformed partition
                     // map, say) must not end the tend task: that would freeze
                     // the cluster view silently for the life of the client.
@@ -482,11 +754,16 @@ impl Cluster {
                             error!("Cluster tend cycle panicked; the cluster view was not refreshed");
                         }
                     }
+                    // The last client may have been dropped while this tend
+                    // ran: the cluster then goes away here, with its nodes
+                    // and their connections.
+                    drop(cluster);
                     // Sleep until the next cycle, but wake immediately when
                     // `close()` closes the channel — otherwise shutdown
                     // cleanup (clearing nodes/aliases below) would lag up to
                     // a full tend interval behind close() — or when a peer
-                    // validated in the background is waiting to be added.
+                    // validated in the background is waiting to be added,
+                    // or when the cluster is dropped.
                     let sleep =
                         aerospike_rt::sleep(Duration::from_millis(u64::from(tend_interval)));
                     futures::select! {
@@ -497,29 +774,40 @@ impl Cluster {
             }
         }
 
+        // A cluster that was dropped between two tends is gone with its
+        // nodes and its seed provider; there is nothing left to close.
+        let Some(cluster) = closing.or_else(|| weak.upgrade()) else {
+            return;
+        };
+
         // The provider is closed here, after the last refresh has returned
         // and never concurrently with one.
         cluster.seed_refresher.close().await;
-        cluster.peer_retries.clear();
+        // The attempts at peers that run off the tend ask the translator
+        // too: they are stopped and waited for before it is closed.
+        cluster.peer_retries.stop().await;
+        cluster.close_translator();
 
         // Cleanup is performed here — as the last act of the tend thread —
         // rather than in `close()`, so the "all node additions/deletions are
         // performed in tend thread" invariant (see `tend()`) is preserved.
         // This makes the cleanup race-free without any cross-thread sync.
+        let _turn = cluster.begin_turn();
         cluster.partition_map.store(Arc::new(HashMap::default()));
         *cluster.full_range_plans.write() = None;
-        cluster.hashed_pass.store(Arc::new(None));
+        cluster.hashed_pass.clear();
         cluster.set_nodes(vec![]);
         cluster.aliases.store(Arc::new(HashMap::new()));
         cluster.seeds.store(Arc::new(vec![]));
     }
 
-    async fn tend(self: &Arc<Self>) -> Result<()> {
+    pub(crate) async fn tend(self: &Arc<Self>) -> Result<()> {
         // If close() has been called, bail before any work — otherwise an
         // in-flight cycle would repopulate nodes after close() cleared them.
         if self.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let _turn = self.begin_turn();
 
         // Age this cluster's buffer pool. This plays the role the garbage
         // collector plays for Go's sync.Pool: idle oversized buffers are
@@ -532,10 +820,9 @@ impl Cluster {
         let seed_only = self.client_policy().seed_only_cluster;
         let metrics_enabled = self.metrics_enabled();
 
-        // Per-tend peer state. `gen_changed` is initialized to false (Java's
-        // default) and set to true if any node's peers-generation differs.
+        // Per-tend peer state. `gen_changed` starts false (Java's default)
+        // and is raised by any node whose peers generation differs.
         let peers = Peers::new(16, 16);
-        peers.set_gen_changed(false);
 
         let nodes = self.nodes();
         let names_before = Self::sorted_names(&nodes);
@@ -552,7 +839,7 @@ impl Cluster {
         // The latter is what gives `seed_only_cluster` its
         // "retain seeds despite connection failures" semantics.
         let seed_count = self.seeds.load().len();
-        let need_seed = nodes.is_empty() || (seed_only && nodes.len() < seed_count);
+        let need_seed = tend_rules::need_seed(nodes.len(), seed_only, seed_count);
 
         if need_seed {
             debug!(
@@ -572,6 +859,8 @@ impl Cluster {
         // Nodes this tend adds from the peers lists, exempt from the
         // split-cluster guard below.
         let mut added: Vec<Arc<Node>> = Vec::new();
+        // A node was tried on another address of its hostname.
+        let mut moved = false;
         if nodes.is_empty() {
             // Fall through to the non-refresh suffix (partition update).
         } else {
@@ -579,7 +868,7 @@ impl Cluster {
             // commands only) — mirrors the Go client's `ParDo` so tend
             // latency is bounded by the slowest node, not the sum of all
             // nodes. Safe to share `&peers` across the tasks: the phase-1
-            // `Peers` methods (`set_gen_changed`, `increment_refresh_count`)
+            // `Peers` methods (`raise_gen_changed`, `increment_refresh_count`)
             // are atomic, and each task touches only its own node.
             let refresh_tasks = nodes.iter().map(|node| {
                 let peers = &peers;
@@ -606,9 +895,23 @@ impl Cluster {
 
             // A node that has failed three tends running is tried on another
             // address of its hostname.
-            let moved = self.refresh_addresses(&nodes).await;
-            if moved && seed_only && self.initialized.load(Ordering::Relaxed) {
-                self.cluster_view_changed();
+            moved = self.refresh_addresses(&nodes).await;
+
+            if seed_only {
+                // A seed that fails is kept. A node that is not active any
+                // more is not a seed that fails: its address answers as
+                // another node, or as a node of another cluster, and it
+                // will never answer as this one again. It leaves the list,
+                // so that the list is short of a seed and the next tend
+                // validates the seed's address again.
+                let gone: Vec<Arc<Node>> = self
+                    .nodes()
+                    .into_iter()
+                    .filter(|node| !node.is_active())
+                    .collect();
+                if !gone.is_empty() {
+                    self.remove_nodes_and_aliases(gone);
+                }
             }
 
             // Phases 2 + 3 + commit are skipped under `seed_only_cluster`:
@@ -655,7 +958,8 @@ impl Cluster {
                     if drained.is_empty() {
                         break;
                     }
-                    self.add_nodes_and_aliases(&drained);
+                    let taken = self.add_nodes_and_aliases(&drained);
+                    self.name_client_to(&taken).await;
                     added.extend(drained.iter().cloned());
 
                     let peer_fetches = drained.iter().map(|node| {
@@ -675,19 +979,6 @@ impl Cluster {
                 // peers; one this tend skipped is no longer pending.
                 if peers.gen_changed() {
                     self.peer_retries.prune();
-                }
-
-                // A node added or removed, or a node advertising new
-                // addresses, is a cluster view change the translator may
-                // want to know about. The view established by the
-                // constructor's tends is the starting view and is not
-                // notified.
-                if self.initialized.load(Ordering::Relaxed)
-                    && (moved
-                        || peers.address_changed()
-                        || Self::sorted_names(&self.nodes()) != names_before)
-                {
-                    self.cluster_view_changed();
                 }
 
                 // Commit pending peers-generations: each parsing node's
@@ -711,6 +1002,20 @@ impl Cluster {
                     peers.invalid_hosts()
                 );
             }
+        }
+
+        // A node added or removed, or a node advertising new addresses, is a
+        // cluster view change the translator may want to know about. The
+        // view established by the constructor's tends is the starting view
+        // and is not notified. Told once a tend, here, where every way the
+        // list changes has run: the seeding above (of an empty list, and of
+        // a `seed_only_cluster` short of a seed) as much as the peers lists.
+        if self.initialized.load(Ordering::Relaxed)
+            && (moved
+                || peers.address_changed()
+                || Self::sorted_names(&self.nodes()) != names_before)
+        {
+            self.cluster_view_changed();
         }
 
         // Phase 4: refresh partition map / rack info for any node whose
@@ -742,10 +1047,12 @@ impl Cluster {
             // hold its partitions unowned for a tend or more after the old
             // owners gave them up.
             if partitions
-                && !seed_only
-                && node.peers_count() == 0
-                && peers_refresh_count > 1
-                && !added.iter().any(|n| Arc::ptr_eq(n, node))
+                && tend_rules::hold_back_partitions(
+                    seed_only,
+                    node.peers_count(),
+                    peers_refresh_count,
+                    added.iter().any(|n| Arc::ptr_eq(n, node)),
+                )
             {
                 debug!(
                     "Skipping partition update for node {node}: reports 0 peers in {}-node cluster (likely split)",
@@ -780,13 +1087,8 @@ impl Cluster {
                         Ok(tokens) => {
                             let shared = shared_map
                                 .expect("shared map initialized when any node refreshes partitions");
-                            // Merge into a scratch copy so a parse error part
-                            // way through cannot leave the shared map half
-                            // updated with this node's entries.
-                            let mut scratch = lock(shared).clone();
-                            match tokens.update_partition(&mut scratch, node) {
+                            match Self::merge_partitions(shared, &tokens, node) {
                                 Ok(()) => {
-                                    *lock(shared) = scratch;
                                     if metrics_enabled {
                                         node.metrics().incr_partition_map_update();
                                     }
@@ -813,6 +1115,7 @@ impl Cluster {
             let partition_map = shared_map
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.in_turn("the partition map");
             self.partition_map.store(Arc::new(partition_map));
         }
 
@@ -831,7 +1134,7 @@ impl Cluster {
             .wrapping_add(1);
         let policy = self.client_policy.load();
         let window = policy.error_rate_window;
-        if window > 0 && tend_count.is_multiple_of(window) {
+        if tend_rules::error_window_ends(tend_count, window) {
             for node in &active_nodes {
                 node.reset_error_rate();
             }
@@ -863,6 +1166,30 @@ impl Cluster {
         Ok(())
     }
 
+    /// Merges one node's `replicas` reply into the map the tend is building.
+    ///
+    /// All of the reply or none of it: the merge is made on a scratch copy,
+    /// so a reply that fails to parse part-way leaves in the map none of this
+    /// node's entries, and what other nodes merged stays. The node's
+    /// partition generation is committed only with its entries.
+    ///
+    /// Not `async` on purpose. The nodes' replies are fetched concurrently
+    /// and merged here one at a time: with no await between the copy and the
+    /// store, and the lock held from one to the other, no merge can be lost
+    /// to another node's.
+    fn merge_partitions(
+        shared: &std::sync::Mutex<PartitionTable>,
+        tokens: &PartitionTokenizer,
+        node: &Arc<Node>,
+    ) -> Result<()> {
+        let mut shared = lock(shared);
+        let mut scratch = shared.clone();
+        tokens.update_partition(&mut scratch, node)?;
+        *shared = scratch;
+        drop(shared);
+        Ok(())
+    }
+
     fn sorted_names(nodes: &[Arc<Node>]) -> Vec<String> {
         let mut names: Vec<String> = nodes.iter().map(|n| n.name().to_string()).collect();
         names.sort_unstable();
@@ -871,7 +1198,13 @@ impl Cluster {
 
     fn cluster_view_changed(&self) {
         let count = self.view_change.fetch_add(1, Ordering::Relaxed) + 1;
-        self.address_translator.on_cluster_view_changed(count);
+        let translator = &self.address_translator;
+        if let Err(panic) = crate::discovery::guarded(|| translator.on_cluster_view_changed(count)) {
+            warn!(
+                "Address translator {} panicked on view change {count}: {panic}",
+                translator.name()
+            );
+        }
     }
 
     /// The name the client logs for the address translator.
@@ -886,7 +1219,12 @@ impl Cluster {
     ///
     /// [`ErrorKind::TranslationMiss`] on a strict miss.
     pub fn translate_endpoint(&self, advertised: &Endpoint) -> Result<Host> {
-        crate::discovery::translate(&*self.address_translator, self.translation_on_miss, advertised)
+        crate::discovery::translate_noting(
+            &*self.address_translator,
+            self.translation_on_miss,
+            advertised,
+            self.translation_misses.as_ref(),
+        )
     }
 
     /// The current seed list.
@@ -911,7 +1249,7 @@ impl Cluster {
         lock(&self.valid_addresses).insert(key, address);
     }
 
-    /// Moves each node that has failed [`MOVE_FAILED_TENDS`] tends running
+    /// Moves each node that has failed [`tend_rules::MOVE_FAILED_TENDS`] tends running
     /// to another address of the hostname it was reached through, when one
     /// answers as the same node. Returns whether any node moved.
     ///
@@ -934,7 +1272,7 @@ impl Cluster {
 
         let attempts = nodes
             .iter()
-            .filter(|node| node.is_active() && node.failed_tends() >= MOVE_FAILED_TENDS)
+            .filter(|node| tend_rules::should_move(node.is_active(), node.failed_tends()))
             .map(|node| self.move_node(node, limit));
         let moves: Vec<(Arc<Node>, Arc<Node>)> = futures::future::join_all(attempts)
             .await
@@ -966,7 +1304,8 @@ impl Cluster {
             // The old node goes first, so no reader of the node list finds
             // two nodes of one name.
             self.remove_nodes_and_aliases(vec![old]);
-            self.add_nodes_and_aliases(&[new]);
+            let taken = self.add_nodes_and_aliases(&[new]);
+            self.name_client_to(&taken).await;
             moved = true;
         }
         moved
@@ -1023,7 +1362,7 @@ impl Cluster {
             return None;
         }
 
-        let moved = Arc::new(self.create_node(nv).await);
+        let moved = Arc::new(self.create_node(nv));
         if let Some(advertised) = node.advertised() {
             moved.update_advertised(advertised);
         }
@@ -1041,9 +1380,9 @@ impl Cluster {
     /// next tend will re-parse and retry.
     ///
     /// A peer without an alternate address (under `use_services_alternate`)
-    /// and a peer whose translated address collides with another peer's or
-    /// a live node's are logged and skipped the same way: no node, and the
-    /// parsing node's generation stays pending, so the next tend retries.
+    /// and a peer left with no address of its own (`settle_peer`) are
+    /// logged and skipped the same way: no node, and the parsing node's
+    /// generation stays pending, so the next tend retries.
     ///
     /// Only a peer's first validation is awaited here. A peer that failed is
     /// retried in the background, a fresh attempt each tend, and joins on the
@@ -1075,6 +1414,11 @@ impl Cluster {
                         rep.hosts.push(host);
                     }
                 }
+                for host in peer.translated {
+                    if !rep.translated.contains(&host) {
+                        rep.translated.push(host);
+                    }
+                }
                 rep.alternate_missing |= peer.alternate_missing;
             } else {
                 index_by_name.insert(peer.node_name.clone(), groups.len());
@@ -1085,64 +1429,85 @@ impl Cluster {
 
         let known: Vec<Arc<Node>> = self.nodes().into_iter().chain(peers.new_nodes()).collect();
         let all_peers: Vec<Peer> = groups.iter().map(|(p, _)| p.clone()).collect();
-        let peer_names: Vec<String> = all_peers.iter().map(|p| p.node_name.clone()).collect();
 
         // Validate/connect the distinct peers concurrently (Go's `ParDo`
-        // over `peers.peers()`). Tasks only append to the internally-synced
-        // `peers` accumulator; actual cluster membership is still committed
-        // afterwards by the tend task (add/remove stays single-flow).
-        let (all_peers, known) = (&all_peers, &known);
+        // over `peers.peers()`). Nothing joins here: what each peer found
+        // is settled afterwards, one peer at a time and in the order of the
+        // reply, as the collision rule needs.
+        let (all_peers, known_before) = (&all_peers, &known);
         let interval = Duration::from_millis(u64::from(self.client_policy.load().tend_interval));
         let materialize_tasks = groups.into_iter().map(|(mut peer, sources)| async move {
             if self.peer_exists(peers, &mut peer).await {
                 return None;
             }
 
-            // Before connecting: a peer with no alternate address, or one
-            // whose translated address another peer or a live node already
-            // answers at, never becomes a node.
+            // A peer with no alternate address never becomes a node.
             if peer.alternate_missing {
-                error!("{}", Error::alternate_address_missing(&peer.node_name, None));
+                // A warning: the cluster goes on with its other nodes. When
+                // it leaves none, the caller is given the error itself.
+                warn!("{}", Error::alternate_address_missing(&peer.node_name, None));
                 for source in &sources {
                     peers.invalidate_pending_generation(source);
                 }
                 return None;
             }
-            if let Some(collision) = self.collision_before_validation(&peer, all_peers, known) {
-                warn!("{collision}");
-                for source in &sources {
-                    peers.invalidate_pending_generation(source);
-                }
-                return None;
+
+            // An address another peer or a live node has as well is never
+            // connected: only the peer's own addresses are.
+            let own: Vec<Host> = peer
+                .hosts
+                .iter()
+                .filter(|host| shared_owner(&peer, host, all_peers, known_before).is_none())
+                .cloned()
+                .collect();
+            if own.is_empty() {
+                return Some((peer, sources, Tried::Ahead(None)));
             }
 
             let retry = self
                 .peer_retries
                 .next(&peer.node_name, interval, |attempt| {
-                    self.retry_peer(peer.hosts.clone(), attempt);
+                    self.retry_peer(own.clone(), attempt);
                 });
             let found = match retry {
                 Retry::First => {
-                    let found = self.validate_peer(&peer.hosts, Some(peers)).await;
+                    let found = self.validate_peer(&own, Some(peers), false).await;
                     if found.is_none() {
                         self.peer_retries.failed(&peer.node_name);
                     }
-                    found
+                    found.map(Box::new)
                 }
                 // A result for an address the peer no longer advertises is
                 // dropped; the peer starts over on the next tend.
-                Retry::Found(found) => Some(*found).filter(|(host, _)| peer.hosts.contains(host)),
+                Retry::Found(found) => Some(found).filter(|found| own.contains(&found.0)),
                 Retry::Pending => None,
             };
+            Some((peer, sources, Tried::Ahead(found)))
+        });
+        let connected: Vec<(Peer, Vec<String>, Tried)> =
+            futures::future::join_all(materialize_tasks)
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
 
-            // If none of the peer's hosts validated, invalidate every
+        // After connecting: an address that is the socket of a node already
+        // here, or that answers as one, is not the peer's. The nodes this
+        // pass adds count as it goes.
+        let mut known: Vec<Arc<Node>> =
+            self.nodes().into_iter().chain(peers.new_nodes()).collect();
+        for (peer, sources, ahead) in connected {
+            let settled = self
+                .settle_peer(&peer, all_peers, &known, ahead, peers, false)
+                .await;
+            // If the peer joined on none of its hosts, invalidate every
             // parsing node's pending generation so none of them commit at
             // the end of the tend. The peer will be re-parsed next tend.
-            let Some((host, nv)) = found else {
+            let Some((host, nv)) = settled else {
                 for source in &sources {
                     peers.invalidate_pending_generation(source);
                 }
-                return None;
+                continue;
             };
 
             if peer.node_name != nv.name {
@@ -1152,70 +1517,127 @@ impl Cluster {
                 );
             }
 
-            let node = Arc::new(self.create_node(nv).await);
+            let node = Arc::new(self.create_node(nv));
             node.update_advertised(peer.advertised.clone());
-            Some(Validated {
-                peer_name: peer.node_name.clone(),
-                sources,
-                host,
-                replace_node: peer.replace_node.clone(),
-                node,
-            })
-        });
-        let validated: Vec<Validated> = futures::future::join_all(materialize_tasks)
-            .await
-            .into_iter()
-            .flatten()
-            .collect();
-
-        // After connecting: two peers that validated as the same node, or a
-        // peer that validated as a node already in the cluster under another
-        // name, are collisions too. Neither becomes a node.
-        let known: Vec<Arc<Node>> = self.nodes().into_iter().chain(peers.new_nodes()).collect();
-        for v in &validated {
-            if let Some(other) = self.collision_after_validation(v, &validated, &known, &peer_names) {
-                warn!(
-                    "{}",
-                    Error::translation_collision(
-                        &v.peer_name,
-                        &other,
-                        &v.host,
-                        &self.translator_name()
-                    )
-                );
-                v.node.close();
-                for source in &v.sources {
-                    peers.invalidate_pending_generation(source);
-                }
-            } else {
-                peers.add_node(v.node.name().to_string(), v.node.clone());
-                if let Some(ref replace_node) = v.replace_node {
-                    if !peers.contains_node_to_remove(replace_node) {
-                        peers.add_node_to_remove(replace_node.clone());
-                    }
+            peers.add_node(node.name().to_string(), node.clone());
+            if let Some(ref replace_node) = peer.replace_node {
+                if !peers.contains_node_to_remove(replace_node) {
+                    peers.add_node_to_remove(replace_node.clone());
                 }
             }
+            known.push(node);
         }
     }
 
-    /// Validates `hosts` in order until one answers. In the tend, `peers`
-    /// skips a host another peer already failed on this tend and records
-    /// each failure.
-    async fn validate_peer(&self, hosts: &[Host], peers: Option<&Peers>) -> Option<Found> {
+    /// Walks the addresses of one peer in order, as Java's
+    /// `Node.refreshPeers` does, and returns the one the peer joins on.
+    ///
+    /// An address another node has as well is skipped and the next one is
+    /// tried: before connecting when a peer of the same reply or a live
+    /// node has the same host and port, after connecting when the address
+    /// answers under the name of a node the client knows. An address that
+    /// is the socket of another live node stops the peer: two names on one
+    /// socket, and the addresses after it are not tried. The peer is
+    /// reported as a collision only when it stopped, or when every one of
+    /// its addresses is shared.
+    async fn settle_peer(
+        &self,
+        peer: &Peer,
+        all_peers: &[Peer],
+        known: &[Arc<Node>],
+        ahead: Tried,
+        peers: &Peers,
+        seeding: bool,
+    ) -> Option<Found> {
+        let translator = self.translator_name();
+        let mut shared = SharedAddresses::default();
+        let mut ahead = match ahead {
+            Tried::Nothing => None,
+            Tried::Ahead(found) => Some(found),
+        };
+        let mut joined = None;
+        for (i, host) in peer.hosts.iter().enumerate() {
+            if let Some(owner) = shared_owner(peer, host, all_peers, known) {
+                let (level, line) = skip_line(peer, host, &owner, &translator);
+                log::log!(level, "{line}");
+                shared.add(host, owner);
+                continue;
+            }
+
+            let nv = match ahead.take() {
+                // Validated ahead, and this is the address that answered:
+                // the ones after it are validated here.
+                Some(Some(found)) if found.0 == *host => found.1,
+                // Validated ahead, and this address failed or none answered.
+                found @ Some(_) => {
+                    ahead = found;
+                    continue;
+                }
+                None => {
+                    let one = std::slice::from_ref(host);
+                    match self.validate_peer(one, Some(peers), seeding).await {
+                        Some((_, nv)) => nv,
+                        None => continue,
+                    }
+                }
+            };
+
+            if let Some(owner) = socket_owner(&peer.node_name, &nv.address, known) {
+                shared.stop(host, owner, &peer.hosts[i + 1..]);
+                break;
+            }
+            if let Some(owner) = known_name(&peer.node_name, &nv.name, all_peers, known) {
+                let (level, line) = skip_line(peer, host, &owner, &translator);
+                log::log!(level, "{line}");
+                shared.add(host, owner);
+                continue;
+            }
+            joined = Some((host.clone(), nv));
+            break;
+        }
+
+        if let Some(collision) = shared.collision(peer, &translator) {
+            warn!("{collision}");
+        }
+        joined
+    }
+
+    /// Validates `hosts` in order until one answers. In the tend and in the
+    /// seed pass, `peers` skips a host another peer already failed on and
+    /// records each failure; the seed pass (`seeding`) also keeps the error
+    /// for the caller of a construction that fails. Only a validation the
+    /// tend waits on is bounded by the tend interval: a background retry
+    /// has no `peers`.
+    async fn validate_peer(
+        &self,
+        hosts: &[Host],
+        peers: Option<&Peers>,
+        seeding: bool,
+    ) -> Option<Found> {
+        let in_tend = peers.is_some() && !seeding;
         for host in hosts {
             if peers.is_some_and(|peers| peers.has_failed(host)) {
                 continue;
             }
             let mut nv = NodeValidator::new(self.client_policy());
-            match nv.validate_node(self, host).await {
+            match nv.validate_node(self, host, in_tend).await {
                 Ok(()) => return Some((host.clone(), nv)),
                 Err(err) => {
+                    if seeding {
+                        self.record_seed_error(host.clone(), &err);
+                    }
                     if let Some(peers) = peers {
                         peers.fail(host.clone());
                     }
                     self.incr_node_invalid();
                     if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                        error!("Add peer node `{host}` failed: {err}");
+                        if seeding {
+                            warn!("Add node {host} failed: {err}");
+                        } else {
+                            warn!("Add peer node `{host}` failed: {err}");
+                        }
+                    } else if seeding {
+                        log_error_chain!(err, "Seeding peer host {} failed", host);
                     } else {
                         warn!("Add peer node `{host}` failed: `{err}`");
                     }
@@ -1230,7 +1652,7 @@ impl Cluster {
     fn retry_peer(self: &Arc<Self>, hosts: Vec<Host>, attempt: Attempt) {
         let cluster = self.clone();
         drop(aerospike_rt::spawn(async move {
-            if attempt.run(cluster.validate_peer(&hosts, None)).await {
+            if attempt.run(cluster.validate_peer(&hosts, None, false)).await {
                 cluster.wake_tend().await;
             }
         }));
@@ -1240,76 +1662,6 @@ impl Cluster {
     /// a wake, and a closed one means the cluster is closing.
     async fn wake_tend(&self) {
         let _ = self.tend_channel.lock().await.try_send(());
-    }
-
-    /// Java `findCollision(peers, peer)`: before `peer` is connected, one of
-    /// its translated hosts is also a host of another peer in this tend, or
-    /// the host of a live node with a different name.
-    fn collision_before_validation(
-        &self,
-        peer: &Peer,
-        all_peers: &[Peer],
-        known: &[Arc<Node>],
-    ) -> Option<Error> {
-        for host in &peer.hosts {
-            if let Some(other) = peer_at_host(&peer.node_name, host, all_peers) {
-                return Some(Error::translation_collision(
-                    &peer.node_name,
-                    &other.node_name,
-                    host,
-                    &self.translator_name(),
-                ));
-            }
-            for node in known {
-                if node.is_active()
-                    && node.failures() == 0
-                    && node.name() != peer.node_name
-                    && same_address(&node.host(), host)
-                {
-                    return Some(Error::translation_collision(
-                        &peer.node_name,
-                        node.name(),
-                        host,
-                        &self.translator_name(),
-                    ));
-                }
-            }
-        }
-        None
-    }
-
-    /// Java `findCollision(peers, peer, host, nv)`: after `v` connected, the
-    /// node it reached is already in the cluster under another peer's name,
-    /// another peer of this tend reached the same node, or the reply names
-    /// that node as a different peer. Returns the other node's name.
-    fn collision_after_validation(
-        &self,
-        v: &Validated,
-        validated: &[Validated],
-        known: &[Arc<Node>],
-        peer_names: &[String],
-    ) -> Option<String> {
-        let nv_name = v.node.name();
-        let nv_address = v.node.address();
-        for node in known {
-            if node.name() != v.peer_name
-                && (node.name() == nv_name
-                    || (node.is_active() && node.failures() == 0 && node.address() == nv_address))
-            {
-                return Some(node.name().to_string());
-            }
-        }
-        for other in validated {
-            if other.peer_name != v.peer_name
-                && (other.node.name() == nv_name || other.node.address() == nv_address)
-            {
-                return Some(other.peer_name.clone());
-            }
-        }
-        if v.peer_name != nv_name && peer_names.iter().any(|n| n == nv_name) {
-            return Some(nv_name.to_string());
-        }
-        None
     }
 
     /// Checks if a peer represents an already-known node.
@@ -1429,109 +1781,81 @@ impl Cluster {
     /// not reported its own map yet (one that joined the cluster moments
     /// ago) is picked up by later tends.
     async fn wait_till_stabilized(cluster: Arc<Cluster>) -> Result<()> {
-        /// Consecutive tends that may pass without the cluster view changing
-        /// while the partition table is still incomplete, before we conclude
-        /// it is never going to complete.
-        const STABILIZATION_NO_PROGRESS_LIMIT: u32 = 3;
-
-        /// Absolute ceiling on tends, so a cluster whose view *oscillates*
-        /// forever (a node that is repeatedly discovered and then dropped
-        /// keeps changing the view, so the no-progress counter never
-        /// accumulates) cannot hang construction. This is a tend count, not a
-        /// duration: convergence needs a small number of tends regardless of
-        /// cluster size — node count changes how long each tend takes, not how
-        /// many are needed — so this is orders of magnitude above any healthy
-        /// cluster while still guaranteeing termination.
-        const STABILIZATION_MAX_TENDS: u32 = 60;
-
         let sleep_between_tend = Duration::from_millis(1);
 
         let handle = aerospike_rt::spawn(async move {
             let started = Instant::now();
             let mut previous: Option<ConvergenceState> = None;
-            let mut tends: u32 = 0;
-            let mut no_progress: u32 = 0;
+            let mut wait = Stabilization::default();
 
             loop {
                 if let Err(err) = cluster.tend().await {
                     log_error_chain!(err, "Error during initial cluster tend");
                 }
-                tends += 1;
-
-                // Fast path: the cluster view is self-consistent, every known
-                // node has reported a partition map, and that map covers every
-                // partition. There is nothing left to converge toward, so we
-                // do not need a second tend to *infer* stability from an
-                // unchanged view — completeness demonstrates it directly. A
-                // healthy cluster takes this exit on the very first tend,
-                // because the tend that seeds the nodes also fetches their
-                // partition maps.
-                if cluster.node_set_agrees()
-                    && cluster.partition_map_ready()
-                    && cluster.partition_map_complete()
-                {
-                    let nodes = cluster.nodes().len();
-                    debug!(
-                        "Cluster converged after {tends} tend(s) in {:?}: {nodes} node(s), {} namespace(s) fully mapped",
-                        started.elapsed(),
-                        cluster.partition_map.load().len(),
-                    );
-                    return;
-                }
 
                 let state = cluster.convergence_state();
-                // Two identical views in a row: the node set has settled, so
-                // nothing more is going to arrive on its own.
-                if previous.as_ref() == Some(&state) {
-                    if state.node_names.is_empty() {
-                        // Nothing reachable — there is no cluster view to
-                        // converge toward, and retrying only delays the
-                        // per-seed error report. `fail_if_not_connected`
-                        // decides what happens next.
+                let view = TendView {
+                    // The cluster view is self-consistent, every known node
+                    // has reported a partition map, and that map covers
+                    // every partition. There is nothing left to converge
+                    // toward, so no second tend is needed to *infer*
+                    // stability from an unchanged view: completeness shows
+                    // it directly. A healthy cluster ends here on the very
+                    // first tend, because the tend that seeds the nodes also
+                    // fetches their partition maps.
+                    converged: cluster.node_set_agrees()
+                        && cluster.partition_map_ready()
+                        && cluster.partition_map_complete(),
+                    // Two identical views in a row: the node set has
+                    // settled, so nothing more is going to arrive on its own.
+                    unchanged: previous.as_ref() == Some(&state),
+                    no_nodes: state.node_names.is_empty(),
+                    map_ready: cluster.partition_map_ready(),
+                };
+                let outcome = wait.after_tend(view);
+                let tends = wait.tends;
+                match outcome {
+                    None => {}
+                    Some(Stabilized::Converged) => debug!(
+                        "Cluster converged after {tends} tend(s) in {:?}: {} node(s), {} namespace(s) fully mapped",
+                        started.elapsed(),
+                        state.node_names.len(),
+                        cluster.partition_map.load().len(),
+                    ),
+                    // Nothing reachable: there is no cluster view to
+                    // converge toward, and retrying only delays the per-seed
+                    // error report. `fail_if_not_connected` decides what
+                    // happens next.
+                    Some(Stabilized::NoNodes) => {
                         debug!("Initial stabilization: no reachable nodes after {tends} tend(s)");
-                        return;
                     }
-                    if cluster.partition_map_ready() {
-                        // The fast path above would already have returned if
-                        // the table were complete and the view self-consistent,
-                        // so getting here means one of those still does not
-                        // hold — yet the view has stopped changing, so waiting
-                        // longer will not change it. Routable, but worth
-                        // saying out loud: some keys may have no owner.
-                        let unowned = cluster.unowned_partitions();
-                        debug!(
-                            "Cluster stabilized after {tends} tend(s) in {:?}: {} node(s), {} namespace(s) mapped, {unowned} partition(s) without a master",
-                            started.elapsed(),
-                            state.node_names.len(),
-                            state.namespaces,
-                        );
-                        return;
-                    }
-                    no_progress += 1;
-                    if no_progress >= STABILIZATION_NO_PROGRESS_LIMIT {
-                        // `Cluster::new` reports what this leaves behind.
-                        debug!(
-                            "Cluster stopped converging after {tends} tend(s) in {:?}: {} of {} node(s) reported partition data, {} namespace(s) mapped (stalled)",
-                            started.elapsed(),
-                            state.nodes_with_map,
-                            state.node_names.len(),
-                            state.namespaces,
-                        );
-                        return;
-                    }
-                } else {
-                    // The view changed — still converging.
-                    no_progress = 0;
-                }
-                previous = Some(state);
-
-                if tends >= STABILIZATION_MAX_TENDS {
-                    warn!(
+                    // The view has stopped changing short of a complete
+                    // table, so waiting longer will not change it. Routable,
+                    // but worth saying out loud: some keys may have no owner.
+                    Some(Stabilized::Settled) => debug!(
+                        "Cluster stabilized after {tends} tend(s) in {:?}: {} node(s), {} namespace(s) mapped, {} partition(s) without a master",
+                        started.elapsed(),
+                        state.node_names.len(),
+                        state.namespaces,
+                        cluster.unowned_partitions(),
+                    ),
+                    // `Cluster::new` reports what this leaves behind.
+                    Some(Stabilized::Stalled) => debug!(
+                        "Cluster stopped converging after {tends} tend(s) in {:?}: {} of {} node(s) reported partition data, {} namespace(s) mapped (stalled)",
+                        started.elapsed(),
+                        state.nodes_with_map,
+                        state.node_names.len(),
+                        state.namespaces,
+                    ),
+                    Some(Stabilized::GaveUp) => warn!(
                         "Giving up on initial cluster stabilization after {tends} tend(s) in {:?}: the cluster view keeps changing without ever producing a complete partition table",
                         started.elapsed(),
-                    );
+                    ),
+                }
+                if outcome.is_some() {
                     return;
                 }
+                previous = Some(state);
 
                 aerospike_rt::sleep(sleep_between_tend).await;
             }
@@ -1656,8 +1980,9 @@ impl Cluster {
     /// The error `Cluster::new` fails with when no seed connected: the
     /// per-seed errors recorded during the most recent `seed_nodes` call in
     /// one connection error, or a generic message when nothing was recorded
-    /// (e.g. the seed list was empty). A seed with no alternate address is
-    /// reported as that error itself, as in Java.
+    /// (e.g. the seed list was empty). A seed with no alternate address, or
+    /// with no translation for its own address under a strict miss mode, is
+    /// reported as that error itself, as in Java (`isSeedRejected`).
     fn init_error(&self) -> Error {
         let errs = self
             .last_seed_errors
@@ -1665,10 +1990,7 @@ impl Cluster {
             .map(|guard| guard.clone())
             .unwrap_or_default();
 
-        if let Some((_, err)) = errs
-            .iter()
-            .find(|(_, e)| matches!(e.kind(), ErrorKind::AlternateAddressMissing))
-        {
+        if let Some((_, err)) = errs.iter().find(|(_, e)| seed_rejected(e)) {
             return err.clone();
         }
 
@@ -1697,7 +2019,15 @@ impl Cluster {
         // alias rows that survived from the previous, now-empty cluster
         // view. Otherwise an old IP can keep mapping to a stale node and
         // distort `peer_exists` lookups in this and future tends.
-        self.aliases.store(Arc::new(HashMap::new()));
+        //
+        // Only on a full reseed. A `seed_only_cluster` short of a seed
+        // seeds again on every tend with its other seeds still in the list:
+        // their aliases stay, since the list refuses the node validated
+        // for a seed it already holds and nothing would write them back.
+        if self.nodes().is_empty() {
+            self.in_turn("the aliases");
+            self.aliases.store(Arc::new(HashMap::new()));
+        }
 
         // Reset the error log for this attempt so `Cluster::new` only sees
         // failures from the most recent seed pass.
@@ -1714,13 +2044,26 @@ impl Cluster {
         let mut fallback: Option<Arc<Node>> = None;
 
         let seed_only = self.client_policy().seed_only_cluster;
+        // The seeds a `seed_only_cluster` holds already: read after the
+        // aliases of an empty list were dropped above.
+        let held = self.aliases.load();
 
         for seed in seed_array.iter() {
+            // A `seed_only_cluster` seeds on every tend while it is short of
+            // a seed. The seeds it holds are not validated again: that would
+            // open a connection to each on every tend, for a node the list
+            // then refuses. A seed counts as held when its address names an
+            // active node. A seed given by hostname is not found here (the
+            // aliases are addresses) and is validated as before.
+            if seed_only && held.get(seed).is_some_and(|node| node.is_active()) {
+                continue;
+            }
+
             let mut seed_node_validator = NodeValidator::new_for_seed(self.client_policy());
-            if let Err(err) = seed_node_validator.validate_node(self, seed).await {
+            if let Err(err) = seed_node_validator.validate_node(self, seed, false).await {
                 self.record_seed_error(seed.clone(), &err);
-                if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                    error!("Seed {seed} failed: {err}");
+                if seed_rejected(&err) {
+                    warn!("Seed {seed} failed: {err}");
                 } else {
                     log_error_chain!(err, "Failed to validate seed host: {}", seed);
                 }
@@ -1730,7 +2073,7 @@ impl Cluster {
             // Construct the seed Node up front — Java's
             // `validatePeers → Node.refreshPeers` flow needs a Node so it
             // can issue `peers-…` over its own pool.
-            let seed_node = Arc::new(self.create_node(seed_node_validator).await);
+            let seed_node = Arc::new(self.create_node(seed_node_validator));
 
             // Under `seed_only_cluster` peer discovery is the very
             // thing the option disables. Add the seed Node and move on
@@ -1740,7 +2083,6 @@ impl Cluster {
             // attempted but came back empty.
             if seed_only {
                 if !self.find_node_name(&list, seed_node.name()) {
-                    self.add_aliases(seed_node.clone());
                     list.push(seed_node);
                 }
                 continue;
@@ -1751,7 +2093,6 @@ impl Cluster {
             // `Peers` so any pending generation produced here doesn't bleed
             // into the next tend cycle's accounting.
             let harvest = Peers::new(16, 16);
-            harvest.set_gen_changed(false);
             harvest.reset_refresh_count();
             if let Err(err) = seed_node.refresh_peers(self, &harvest).await {
                 self.record_seed_error(seed.clone(), &err);
@@ -1782,119 +2123,55 @@ impl Cluster {
 
             // Add the seed itself as a real cluster node.
             if !self.find_node_name(&list, seed_node.name()) {
-                self.add_aliases(seed_node.clone());
                 list.push(seed_node);
             }
 
-            // Materialize each peer once. Java's `Node.refreshPeers` tries
-            // every `peer.hosts` entry until one connects — we do the same,
+            // Materialize each peer once, as Java's `Node.refreshPeers`
+            // does: its addresses are tried in order until one is its own,
             // skipping hosts already proven unreachable in this seed pass
             // (Java's `peers.hasFailed(host)` short-circuit).
             let all_peers = harvest.peers_list();
-            let peer_names: Vec<String> = all_peers.iter().map(|p| p.node_name.clone()).collect();
-            // Peers that joined `list` in this seed pass, by node name: a
-            // later peer that reaches the same node knocks both out.
-            let mut peers_added: Vec<String> = Vec::new();
             for peer in &all_peers {
                 if self.find_node_name(&list, &peer.node_name) {
                     continue;
                 }
 
                 if peer.alternate_missing {
-                    error!("{}", Error::alternate_address_missing(&peer.node_name, None));
+                    // A warning: the cluster goes on with its other nodes.
+                    // When it leaves none, the caller is given the error
+                    // itself.
+                    warn!("{}", Error::alternate_address_missing(&peer.node_name, None));
                     if let Some(ref source) = peer.from_node_name {
                         harvest.invalidate_pending_generation(source);
                     }
                     continue;
                 }
-                if let Some(collision) = self.collision_before_validation(peer, &all_peers, &list) {
-                    warn!("{collision}");
-                    if let Some(ref source) = peer.from_node_name {
-                        harvest.invalidate_pending_generation(source);
-                    }
-                    continue;
-                }
 
-                let mut peer_validated = false;
-                for host in &peer.hosts {
-                    if harvest.has_failed(host) {
-                        continue;
-                    }
-
-                    let mut peer_nv = NodeValidator::new(self.client_policy());
-                    if let Err(err) = peer_nv.validate_node(self, host).await {
-                        self.record_seed_error(host.clone(), &err);
-                        harvest.fail(host.clone());
-                        self.incr_node_invalid();
-                        if matches!(err.kind(), ErrorKind::AlternateAddressMissing) {
-                            error!("Add node {host} failed: {err}");
-                        } else {
-                            log_error_chain!(err, "Seeding peer host {} failed", host);
-                        }
-                        continue;
-                    }
-
-                    if peer.node_name != peer_nv.name {
-                        warn!(
-                            "Peer node `{}` is different than actual node `{}` for host `{}`",
-                            peer.node_name, peer_nv.name, host
-                        );
-                    }
-
-                    let node = Arc::new(self.create_node(peer_nv).await);
-                    node.update_advertised(peer.advertised.clone());
-                    let v = Validated {
-                        peer_name: peer.node_name.clone(),
-                        sources: peer.from_node_name.clone().into_iter().collect(),
-                        host: host.clone(),
-                        replace_node: None,
-                        node,
-                    };
-                    if let Some(other) = self.collision_after_validation(&v, &[], &list, &peer_names) {
-                        warn!(
-                            "{}",
-                            Error::translation_collision(
-                                &v.peer_name,
-                                &other,
-                                &v.host,
-                                &self.translator_name()
-                            )
-                        );
-                        v.node.close();
-                        // Neither peer becomes a node when both validate as
-                        // the same node in this pass.
-                        if peers_added.contains(&other) {
-                            if let Some(pos) = list.iter().position(|n| n.name() == other) {
-                                let dropped = list.remove(pos);
-                                for alias in dropped.aliases() {
-                                    self.remove_alias(&alias);
-                                }
-                                dropped.close();
-                            }
-                        }
-                        break;
-                    }
-
-                    self.add_aliases(v.node.clone());
-                    peers_added.push(v.node.name().to_string());
-                    list.push(v.node);
-                    peer_validated = true;
-                    break; // first reachable host wins
-                }
-
-                if !peer_validated {
-                    // A peer that fails on every host invalidates its
+                let settled = self
+                    .settle_peer(peer, &all_peers, &list, Tried::Nothing, &harvest, true)
+                    .await;
+                let Some((host, peer_nv)) = settled else {
+                    // A peer that joins on none of its hosts invalidates its
                     // parsing source's pending generation, mirroring Java's
                     // `peersValidated = false` rule. We'll re-parse this
-                    // node's peers next tend and retry the unreachable host.
+                    // node's peers next tend and retry.
                     if let Some(ref source) = peer.from_node_name {
                         harvest.invalidate_pending_generation(source);
                     }
-                    debug!(
-                        "Peer {} unreachable on every advertised host",
-                        peer.node_name
+                    debug!("Peer {} joined on none of its advertised hosts", peer.node_name);
+                    continue;
+                };
+
+                if peer.node_name != peer_nv.name {
+                    warn!(
+                        "Peer node `{}` is different than actual node `{}` for host `{}`",
+                        peer.node_name, peer_nv.name, host
                     );
                 }
+
+                let node = Arc::new(self.create_node(peer_nv));
+                node.update_advertised(peer.advertised.clone());
+                list.push(node);
             }
 
             // Commit the seed's `peers-generation` if every peer it parsed
@@ -1916,7 +2193,6 @@ impl Cluster {
         if list.is_empty() {
             if let Some(node) = fallback.take() {
                 info!("Using fallback seed node: {}", node.name());
-                self.add_aliases(node.clone());
                 list.push(node);
             }
         } else if let Some(prev) = fallback.take() {
@@ -1925,7 +2201,11 @@ impl Cluster {
             prev.close();
         }
 
-        self.add_nodes_and_aliases(&list);
+        // The aliases are written here, with the nodes and for the nodes the
+        // list takes: one written as a node was validated would outlive a
+        // node dropped later in this pass, or one the list refuses.
+        let taken = self.add_nodes_and_aliases(&list);
+        self.name_client_to(&taken).await;
         !list.is_empty()
     }
 
@@ -1933,7 +2213,7 @@ impl Cluster {
         list.iter().any(|node| node.name() == name)
     }
 
-    async fn create_node(&self, nv: NodeValidator) -> Node {
+    fn create_node(&self, nv: NodeValidator) -> Node {
         // Shape the node's metrics with the current metrics policy and enable
         // collection immediately if the cluster already has metrics on (so
         // nodes discovered after `enable_metrics` still record).
@@ -1941,15 +2221,23 @@ impl Cluster {
         if self.metrics_enabled() {
             metrics.set_enabled(true);
         }
-        let res = Node::new(
+        // The node logs in with the hash the cluster has: none is computed
+        // here, and a password changed later is changed for this node too.
+        Node::with_password_hash(
             self.client_policy(),
             Arc::new(nv),
             metrics,
             self.opening_connections.clone(),
             self.buffer_pool.clone(),
-        );
-        res.send_user_agent_id().await;
-        res
+            self.hashed_pass.clone(),
+        )
+    }
+
+    /// Names the client to the nodes the list has just taken. A node that
+    /// was made and then dropped, as a second find of a node or as one the
+    /// list refused, is not told.
+    async fn name_client_to(&self, nodes: &[Arc<Node>]) {
+        futures::future::join_all(nodes.iter().map(|node| node.send_user_agent_id())).await;
     }
 
     // ---- Metrics API ----
@@ -1967,6 +2255,12 @@ impl Cluster {
     /// Enables metrics collection, (re)shaping every node's histograms to the
     /// given policy.
     pub fn enable_metrics(&self, policy: MetricsPolicy) {
+        // The lock of the retained metrics is held from the store of the
+        // policy to the last node: a reader of the metrics drains the nodes
+        // under the same lock, so it sees them all of the old policy or all
+        // of the new one, and a node that joins takes its policy under it.
+        let mut metrics = lock(&self.metrics);
+
         // A unit change invalidates every latency sample already accumulated,
         // here as well as in the nodes' live histograms.
         let unit_changed = self.metrics_policy().latency_unit != policy.latency_unit;
@@ -1974,17 +2268,14 @@ impl Cluster {
         self.metrics_enabled.store(true, Ordering::Relaxed);
 
         // Reshape retained per-host snapshots.
-        {
-            let mut metrics = lock(&self.metrics);
-            for snapshot in metrics.values_mut() {
-                let mut reshaped = NodeMetricsSnapshot::new(policy.clone());
-                reshaped.aggregate(snapshot);
-                if unit_changed {
-                    // Counters and byte sizes carry over; times do not.
-                    reshaped.reset_time_histograms();
-                }
-                *snapshot = reshaped;
+        for snapshot in metrics.values_mut() {
+            let mut reshaped = NodeMetricsSnapshot::new(policy.clone());
+            reshaped.aggregate(snapshot);
+            if unit_changed {
+                // Counters and byte sizes carry over; times do not.
+                reshaped.reset_time_histograms();
             }
+            *snapshot = reshaped;
         }
 
         for node in &self.nodes() {
@@ -1995,6 +2286,8 @@ impl Cluster {
 
     /// Disables metrics collection.
     pub fn disable_metrics(&self) {
+        // As `enable_metrics`: one change at a time.
+        let _metrics = lock(&self.metrics);
         self.metrics_enabled.store(false, Ordering::Relaxed);
         for node in &self.nodes() {
             node.metrics().set_enabled(false);
@@ -2319,8 +2612,7 @@ impl Cluster {
         }
         // OnceLock: set once at construction; ignore the (impossible) re-set.
         let _ = self.dyn_config.set(dyn_config);
-        let cluster = self.clone();
-        let handle = aerospike_rt::spawn(Cluster::config_watch_thread(cluster));
+        let handle = aerospike_rt::spawn(Cluster::config_watch_thread(Arc::downgrade(self)));
         *lock(&self.config_watch_task) = Some(handle);
     }
 
@@ -2427,21 +2719,28 @@ impl Cluster {
     /// changes until the cluster is closed. Interval comes from
     /// `static.client.config_interval` (minimum 1s).
     #[cfg(feature = "dynamic-config")]
-    async fn config_watch_thread(cluster: Arc<Cluster>) {
-        let Some(dyn_config) = cluster.dyn_config.get().cloned() else {
+    async fn config_watch_thread(weak: Weak<Cluster>) {
+        let Some(dyn_config) = weak.upgrade().and_then(|c| c.dyn_config.get().cloned()) else {
             return;
         };
         debug!("Starting dynamic-config watch task...");
+        // The cluster is held only while a document is applied: a client
+        // that is dropped without `close` ends this task too.
         loop {
-            if cluster.closed.load(Ordering::Relaxed) {
+            let Some(interval_ms) = weak
+                .upgrade()
+                .filter(|c| !c.closed.load(Ordering::Relaxed))
+                .map(|c| u64::from(c.client_policy.load().config_interval.max(1000)))
+            else {
                 break;
-            }
-            let interval_ms = u64::from(cluster.client_policy.load().config_interval.max(1000));
+            };
             aerospike_rt::sleep(Duration::from_millis(interval_ms)).await;
-            if cluster.closed.load(Ordering::Relaxed) {
+            let loaded = dyn_config.provider().load().await;
+            let Some(cluster) = weak.upgrade().filter(|c| !c.closed.load(Ordering::Relaxed))
+            else {
                 break;
-            }
-            match dyn_config.provider().load().await {
+            };
+            match loaded {
                 Ok(Some(doc)) => cluster.apply_config_doc(&dyn_config, doc),
                 Ok(None) => {}
                 Err(err) => {
@@ -2588,61 +2887,59 @@ impl Cluster {
         let nodes = self.nodes();
 
         for node in &nodes {
-            // Inactive nodes must be removed.
-            if !node.is_active() {
-                if !peers.contains_node_to_remove(node) {
-                    peers.add_node_to_remove(node.clone());
-                }
-                continue;
-            }
-
-            // All node info requests failed and this node had 5 consecutive
-            // failures. Remove it. If no nodes are left, seeds will be tried
-            // in the next cluster tend iteration. Mirrors Java's
-            // `findNodesToRemove`.
-            if refresh_count == 0 && node.failures() >= 5 {
-                if !peers.contains_node_to_remove(node) {
-                    peers.add_node_to_remove(node.clone());
-                }
-                continue;
-            }
-
-            // Multi-node cluster: remove if not referenced by any other node.
-            if nodes.len() > 1 && refresh_count >= 1 && node.reference_count() == 0 {
-                if node.failures() == 0 {
-                    // Node is alive but not referenced. Drop only if it's
-                    // also not mapped to any partition.
-                    if !self.find_node_in_partition_map(node.clone())
-                        && !peers.contains_node_to_remove(node)
-                    {
-                        peers.add_node_to_remove(node.clone());
-                    }
-                } else if !peers.contains_node_to_remove(node) && !node.has_move_candidate().await {
-                    // Node not responding, and its hostname has no other
-                    // address left to move it to. Remove it.
-                    peers.add_node_to_remove(node.clone());
-                }
+            let remove = match tend_rules::removal(
+                node.is_active(),
+                node.failures(),
+                node.reference_count(),
+                nodes.len(),
+                refresh_count,
+            ) {
+                Removal::Keep => false,
+                Removal::Remove => true,
+                // Alive but not referenced: drop it only if it is also not
+                // mapped to any partition.
+                Removal::RemoveUnlessOwner => !self.find_node_in_partition_map(node.clone()),
+                // Not responding: drop it once its hostname has no other
+                // address left to move it to.
+                Removal::RemoveUnlessMovable => !node.has_move_candidate().await,
+            };
+            if remove && !peers.contains_node_to_remove(node) {
+                peers.add_node_to_remove(node.clone());
             }
         }
     }
 
-    fn add_nodes_and_aliases(&self, friend_list: &[Arc<Node>]) {
-        for node in friend_list {
+    fn add_nodes_and_aliases(&self, friend_list: &[Arc<Node>]) -> Vec<Arc<Node>> {
+        // Aliases and the count go to the nodes the list took, not to the
+        // ones offered: an alias of a node the list refused would name a
+        // node outside the list and keep it alive there.
+        let added = self.add_nodes(friend_list);
+        for node in &added {
             self.add_aliases(node.clone());
         }
-        if self.metrics_enabled() {
-            for node in friend_list {
+        // A node is given the metrics policy of the moment it is made, and
+        // the policy can change before the node is in the list, where a
+        // change finds it. It takes the policy of now, under the lock a
+        // change holds.
+        let metrics = lock(&self.metrics);
+        let enabled = self.metrics_enabled();
+        let policy = self.metrics_policy();
+        for node in &added {
+            node.metrics().reshape(&policy);
+            node.metrics().set_enabled(enabled);
+            if enabled {
                 node.metrics().incr_node_added();
             }
         }
-        self.add_nodes(friend_list);
+        drop(metrics);
+        added
     }
 
     fn remove_nodes_and_aliases(&self, mut nodes_to_remove: Vec<Arc<Node>>) {
         for node in &nodes_to_remove {
             debug!("Removing alias for node {node}");
             for alias in node.aliases() {
-                self.remove_alias(&alias);
+                self.remove_alias(&alias, node);
             }
         }
         // Close the node and its idle connections first (each counted as a
@@ -2654,7 +2951,6 @@ impl Cluster {
         for node in &mut nodes_to_remove {
             debug!("Closing node {node}");
             node.close();
-            node.close_idle_connections();
         }
         if self.metrics_enabled() {
             for node in &nodes_to_remove {
@@ -2663,12 +2959,63 @@ impl Cluster {
             self.aggregate_node_metrics(&nodes_to_remove);
         }
         self.remove_nodes(&nodes_to_remove);
+        self.scrub_partition_map(&nodes_to_remove);
     }
 
-    fn remove_alias(&self, host: &Host) {
+    /// Takes the removed nodes out of the partition map: each slot one of
+    /// them owned has no owner until another node claims it.
+    ///
+    /// A slot left pointing at a removed node would do no harm to routing,
+    /// which skips a node that is not active. It is scrubbed for what else
+    /// reads the map. A slot with a node in it counts as owned, so
+    /// [`partition_map_complete`](Self::partition_map_complete), which lets
+    /// `Client::new` return early, would call a map complete while some of
+    /// its partitions can be routed nowhere. And the map would keep the node
+    /// alive for as long as no other node claims its slots, which for a
+    /// strong-consistency namespace with unavailable partitions is until the
+    /// node comes back.
+    ///
+    /// The slot keeps its regime, so a claim older than the one scrubbed
+    /// still does not take it. The map is copied only when a removed node
+    /// owns a slot; a removal is rare, and the copy is the one a tend makes
+    /// whenever a partition generation changes. Nodes are compared by
+    /// identity, not by name: a node moved to another address is removed and
+    /// added under one name in the same tend.
+    fn scrub_partition_map(&self, removed: &[Arc<Node>]) {
+        let is_removed = |owner: &Option<Arc<Node>>| {
+            owner
+                .as_ref()
+                .is_some_and(|owner| removed.iter().any(|node| Arc::ptr_eq(node, owner)))
+        };
+        let current = self.partition_map.load();
+        if !current
+            .values()
+            .any(|partitions| partitions.nodes.iter().any(|(_, owner)| is_removed(owner)))
+        {
+            return;
+        }
+        let mut scrubbed = (**current).clone();
+        for partitions in scrubbed.values_mut() {
+            for (_, owner) in &mut partitions.nodes {
+                if is_removed(owner) {
+                    *owner = None;
+                }
+            }
+        }
+        self.in_turn("the partition map");
+        self.partition_map.store(Arc::new(scrubbed));
+    }
+
+    /// Removes `host` as an alias of `node`. An alias that another node has
+    /// taken over since (a server restarted under a new node id on the same
+    /// address) is that node's and stays.
+    fn remove_alias(&self, host: &Host, node: &Arc<Node>) {
         let mut aliases = self.aliases();
-        aliases.remove(host);
-        self.aliases.store(Arc::new(aliases));
+        if aliases.get(host).is_some_and(|owner| Arc::ptr_eq(owner, node)) {
+            aliases.remove(host);
+            self.in_turn("the aliases");
+            self.aliases.store(Arc::new(aliases));
+        }
     }
 
     fn add_aliases(&self, node: Arc<Node>) {
@@ -2676,6 +3023,7 @@ impl Cluster {
         for alias in node.aliases() {
             aliases.insert(alias, node.clone());
         }
+        self.in_turn("the aliases");
         self.aliases.store(Arc::new(aliases));
     }
 
@@ -2687,9 +3035,13 @@ impl Cluster {
             .any(|map| map.nodes.iter().any(|(_, node)| *node == filter))
     }
 
-    fn add_nodes(&self, friend_list: &[Arc<Node>]) {
+    /// Adds the nodes the list takes and returns them: not one whose name
+    /// the list already has, and none at all once a `seed_only_cluster` has
+    /// its seeds.
+    fn add_nodes(&self, friend_list: &[Arc<Node>]) -> Vec<Arc<Node>> {
+        let mut added = Vec::new();
         if friend_list.is_empty() {
-            return;
+            return added;
         }
 
         let mut nodes = self.nodes();
@@ -2697,23 +3049,28 @@ impl Cluster {
         // `seed_only_cluster` cap: once all seeds have been validated
         // and added, refuse to grow the cluster view further. Mirrors
         // Go's `addNodes` short-circuit `SeedOnlyCluster && GetSeedCount() == len(nodes)`.
-        if self.client_policy().seed_only_cluster {
-            let seed_count = self.seeds.load().len();
-            if nodes.len() >= seed_count {
-                return;
-            }
-        }
+        // Checked for each node, not once for the call: a call that offers
+        // more nodes than there is room for takes only the first of them.
+        let cap = self
+            .client_policy()
+            .seed_only_cluster
+            .then(|| self.seeds.load().len());
 
         // Dedup by name — `add_nodes` runs twice in normal flow (init
         // seed pass and tend's add-nodes-and-aliases) so a same-name
         // append must be a no-op. Mirrors Go's `findNodeName` guard
         // inside `Cluster.addNodes`.
         for node in friend_list {
+            if cap.is_some_and(|cap| nodes.len() >= cap) {
+                break;
+            }
             if !nodes.iter().any(|n| n.name() == node.name()) {
                 nodes.push(node.clone());
+                added.push(node.clone());
             }
         }
         self.set_nodes(nodes);
+        added
     }
 
     fn remove_nodes(&self, nodes_to_remove: &[Arc<Node>]) {
@@ -2856,17 +3213,12 @@ impl Cluster {
     /// have reported, otherwise there is nothing to agree with.
     fn node_set_agrees(&self) -> bool {
         let nodes = self.nodes();
-        let mut informed = 0;
-        for node in &nodes {
-            if node.peers_generation() == -1 {
-                continue;
-            }
-            informed += 1;
-            if node.peers_count() + 1 != nodes.len() {
-                return false;
-            }
-        }
-        informed > 0
+        tend_rules::view_agrees(
+            nodes
+                .iter()
+                .map(|node| (node.peers_generation(), node.peers_count())),
+            nodes.len(),
+        )
     }
 
     /// Snapshot of the parts of the cluster view whose *stability* means
@@ -2919,6 +3271,7 @@ impl Cluster {
         let all_nodes_support_vector = new_nodes
             .iter()
             .all(|node| node.version().supports_vector());
+        self.in_turn("the node list");
         self.nodes.store(Arc::new(NodeSnapshot {
             nodes: new_nodes,
             all_nodes_support_vector,
@@ -2930,18 +3283,17 @@ impl Cluster {
         // `Replica::Random` scan asks once per partition.
         let snapshot = self.nodes.load();
         let node_array = &snapshot.nodes;
-        let length = node_array.len() as isize;
+        let count = node_array.len();
 
-        for _ in 0..length {
-            let index = ((self.node_index.fetch_add(1, Ordering::Relaxed) + 1) % length).abs();
-            if let Some(node) = node_array.get(index as usize) {
-                if node.is_active() {
-                    return Ok(Arc::clone(node));
-                }
-            }
-        }
-
-        Err(Error::connection("No active node"))
+        // One draw of the shared counter says where to start, and the walk
+        // from there asks each node once. A draw for each try let another
+        // caller's draw in between land on the same closed node every time.
+        let draw = self.node_index.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        partition::first_usable(partition::start_of(draw, count), count, |place| {
+            node_array[place].is_active()
+        })
+        .map(|place| Arc::clone(&node_array[place]))
+        .ok_or_else(|| Error::connection("No active node"))
     }
 
     pub fn get_node_by_name(&self, node_name: &str) -> Result<Arc<Node>> {
@@ -2959,14 +3311,31 @@ impl Cluster {
     }
 
     // Returns the hashed password for the cluster.
-    // Hashing passwords is an expensive operation, se we ony do it once
-    // and then cache it.
+    // Hashing a password is expensive, so it is done once when the client
+    // is made and once when the password is changed; the nodes and their
+    // connection queues share the result.
     pub(crate) fn hashed_pass(&self) -> Option<String> {
-        (*self.hashed_pass.load().clone()).clone()
+        self.hashed_pass.get()
     }
 
-    // Will update the cluster password if the password change was for the current user.
+    /// What a connection of the cluster logs in with now.
+    pub(crate) fn login(&self) -> Option<crate::net::Login> {
+        self.hashed_pass.login()
+    }
+
+    /// As [`password_changed`](Self::password_changed), with a hash made
+    /// here.
+    #[cfg(test)]
     pub(crate) fn update_password(&self, user: &str, password: &str) -> Result<()> {
+        let hash = crate::commands::admin_command::AdminCommand::hash_password(password)?;
+        self.password_changed(user, password, hash);
+        Ok(())
+    }
+
+    /// Takes the new password of a user, if the user is the client's own.
+    /// `hash` is the hash of `password` that was sent to the server: it is
+    /// not made a second time.
+    pub(crate) fn password_changed(&self, user: &str, password: &str, hash: String) {
         let auth_mode = { &self.client_policy.load().auth_mode };
         match auth_mode {
             crate::AuthMode::Internal(u, _)
@@ -2974,52 +3343,702 @@ impl Cluster {
             | crate::AuthMode::ExternalInsecure(u, _)
                 if u == user =>
             {
-                self.hashed_pass
-                    .store(Arc::new(Some(AdminCommand::hash_password(password)?)));
+                // The nodes and their queues share this hash: their next
+                // logins use the new password.
+                self.hashed_pass.take(password, hash);
             }
             _ => (),
         }
-        Ok(())
     }
 
     pub async fn close(&self) -> Result<()> {
+        // One close at a time. A close that finds another at work waits for
+        // it here, so that it too returns when nothing of this client runs.
+        let _closing = self.closing.lock().await;
+
         // Mark closed first so any in-flight tend cycle bails early.
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return Ok(());
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            // The tend task closes the seed provider and the translator as
+            // it exits; a cluster that never started one closes them here.
+            if lock(&self.tend_task).is_none() {
+                self.seed_refresher.close().await;
+                self.peer_retries.stop().await;
+                self.close_translator();
+            }
+
+            // Actually close the tend channel: locking the Mutex and dropping
+            // the *guard* only releases the lock — it doesn't drop the Sender,
+            // which is what tend_thread's `try_recv` watches via TryRecvError::
+            // Closed. Use Sender::close_channel() to signal closure. The tend
+            // thread itself clears `nodes` and `aliases` as its last act before
+            // exiting (see `tend_thread`), preserving the single-writer
+            // invariant on those fields.
+            self.tend_channel.lock().await.close_channel();
+
+            // The watcher only polls, so cancel it outright.
+            #[cfg(feature = "dynamic-config")]
+            if let Some(handle) = lock(&self.config_watch_task).take() {
+                aerospike_rt::abort(handle);
+            }
         }
 
-        // The tend task closes the seed provider as it exits; a cluster that
-        // never started one closes it here.
-        if lock(&self.tend_task).is_none() {
-            self.seed_refresher.close().await;
-            self.peer_retries.clear();
-        }
-
-        // Actually close the tend channel: locking the Mutex and dropping
-        // the *guard* only releases the lock — it doesn't drop the Sender,
-        // which is what tend_thread's `try_recv` watches via TryRecvError::
-        // Closed. Use Sender::close_channel() to signal closure. The tend
-        // thread itself clears `nodes` and `aliases` as its last act before
-        // exiting (see `tend_thread`), preserving the single-writer
-        // invariant on those fields.
-        self.tend_channel.lock().await.close_channel();
-
-        // The watcher only polls, so cancel it outright. The tend task does
-        // the node and alias cleanup as its last act: wait for it, so that
-        // nothing of this client is still running when `close()` returns.
-        #[cfg(feature = "dynamic-config")]
-        if let Some(handle) = lock(&self.config_watch_task).take() {
-            aerospike_rt::abort(handle);
-        }
-        let tend = lock(&self.tend_task).take();
-        if let Some(handle) = tend {
+        // The tend task does the node and alias cleanup as its last act:
+        // wait for it, so that nothing of this client is still running when
+        // `close()` returns. The task is put back when this call is dropped
+        // while it waits, for the next `close` to wait for.
+        let mut tend = TendToEnd {
+            place: &self.tend_task,
+            task: lock(&self.tend_task).take(),
+        };
+        if let Some(task) = tend.task.as_mut() {
             // Tokio hands back a `Result` (a panicked tend task was already
             // logged by the task itself); async-std hands back `()`.
             #[cfg(feature = "rt-tokio")]
-            let _ = handle.await;
+            let _ = task.await;
             #[cfg(feature = "rt-async-std")]
-            handle.await;
+            task.await;
+            tend.task = None;
         }
         Ok(())
+    }
+}
+
+/// The tend task while a `close` waits for its end. Dropped before that,
+/// it goes back to where it was taken from.
+struct TendToEnd<'a> {
+    place: &'a std::sync::Mutex<Option<aerospike_rt::task::JoinHandle<()>>>,
+    task: Option<aerospike_rt::task::JoinHandle<()>>,
+}
+
+impl Drop for TendToEnd<'_> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            *lock(self.place) = Some(task);
+        }
+    }
+}
+
+/// The tend's bookkeeping of nodes, aliases and the partition map, on a
+/// cluster that never connects: the nodes are test nodes and the steps are
+/// called as the tend calls them.
+#[cfg(test)]
+// A reply's rows are given as a slice of ranges, often of one row.
+#[allow(clippy::single_range_in_vec_init)]
+mod tend_tests {
+    use super::*;
+    use crate::cluster::partition_tokenizer::PartitionTokenizer;
+    use crate::commands::admin_command::AdminCommand;
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use indexmap::IndexMap;
+
+    fn cluster() -> Arc<Cluster> {
+        Cluster::new_unconnected(ClientPolicy::default())
+    }
+
+    fn node(name: &str, port: u16) -> Arc<Node> {
+        Arc::new(Node::test_node_on(name, &Host::new("10.0.0.1", port)))
+    }
+
+    fn secured(password: &str) -> ClientPolicy {
+        ClientPolicy {
+            auth_mode: crate::AuthMode::Internal("worker".into(), password.into()),
+            conn_pools_per_node: 4,
+            ..ClientPolicy::default()
+        }
+    }
+
+    fn added_node(cluster: &Cluster, name: &str) -> Node {
+        let host = Host::new("10.0.0.1", 3000);
+        let policy = cluster.client_policy();
+        cluster.create_node(node::test_validator(name, &host, &policy, crate::Version::default()))
+    }
+
+    /// One bcrypt hash takes tens of milliseconds on a runtime worker, and a
+    /// new node has two tend intervals to become usable: the node and its
+    /// four queues take the hash the cluster already has.
+    #[test]
+    fn adding_a_node_hashes_no_password() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let hashes = || crate::commands::admin_command::PASSWORD_HASHES.with(std::cell::Cell::get);
+        let before = hashes();
+        let node = added_node(&cluster, "N1");
+        assert_eq!(hashes() - before, 0, "passwords hashed to add one node");
+        assert_eq!(node.password_hashes(), vec![cluster.hashed_pass(); 5]);
+    }
+
+    /// The command that changes a password has hashed it for the server, and
+    /// the cluster takes that hash: none is made to keep it.
+    #[test]
+    fn a_changed_password_is_kept_with_the_hash_that_was_sent() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let sent = AdminCommand::hash_password("second").unwrap();
+        let hashes = || crate::commands::admin_command::PASSWORD_HASHES.with(std::cell::Cell::get);
+        let before = hashes();
+        cluster.password_changed("worker", "second", sent.clone());
+        assert_eq!(hashes() - before, 0, "passwords hashed to keep a changed one");
+        assert_eq!(cluster.hashed_pass(), Some(sent));
+    }
+
+    /// The policy keeps the password the client was made with. A node added
+    /// after the user's password was changed logs in with the new one, on
+    /// its tend connection and on every queue.
+    #[test]
+    fn a_node_added_after_a_password_change_logs_in_with_the_new_password() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        cluster.update_password("worker", "second").unwrap();
+        let new = AdminCommand::hash_password("second").unwrap();
+        assert_eq!(added_node(&cluster, "N1").password_hashes(), vec![Some(new); 5]);
+    }
+
+    /// With external authentication a login sends the password itself beside
+    /// its hash, and the server passes it on to the directory that knows
+    /// the user. After the user's password was changed, the password a
+    /// login sends is the new one, on the nodes that were there and on one
+    /// that is added: the policy keeps the one the client was made with.
+    #[test]
+    fn a_changed_password_is_the_one_an_external_login_sends() {
+        for insecure in [false, true] {
+            let auth_mode = if insecure {
+                crate::AuthMode::ExternalInsecure("worker".into(), "first".into())
+            } else {
+                crate::AuthMode::External("worker".into(), "first".into())
+            };
+            let cluster = Cluster::new_unconnected(ClientPolicy { auth_mode, ..secured("first") });
+            let policy = cluster.client_policy();
+            // The hash and the password of a login made now.
+            let sent = |login: Option<crate::net::Login>| {
+                let fields = AdminCommand::login_fields(&policy.auth_mode, login.as_ref()).unwrap().unwrap();
+                assert_eq!(fields.user, Some("worker"));
+                (fields.hash.map(str::to_owned), fields.clear.map(str::to_owned))
+            };
+            let first = (Some(AdminCommand::hash_password("first").unwrap()), Some("first".to_owned()));
+            let second = (Some(AdminCommand::hash_password("second").unwrap()), Some("second".to_owned()));
+            let there = added_node(&cluster, "N1");
+            assert_eq!(sent(cluster.login()), first, "insecure {insecure}");
+
+            cluster.update_password("worker", "second").unwrap();
+            assert_eq!(sent(cluster.login()), second, "insecure {insecure}");
+            for node in [&there, &added_node(&cluster, "N2")] {
+                for login in node.logins() {
+                    assert_eq!(sent(login), second, "insecure {insecure}");
+                }
+            }
+            // Another user's password is not this client's.
+            cluster.update_password("someone", "third").unwrap();
+            assert_eq!(sent(cluster.login()), second, "insecure {insecure}");
+        }
+
+        // With internal authentication the password itself is never sent.
+        let cluster = Cluster::new_unconnected(secured("first"));
+        cluster.update_password("worker", "second").unwrap();
+        let policy = cluster.client_policy();
+        let login = cluster.login();
+        let fields = AdminCommand::login_fields(&policy.auth_mode, login.as_ref()).unwrap().unwrap();
+        assert_eq!(fields.clear, None);
+        assert_eq!(fields.hash, Some(AdminCommand::hash_password("second").unwrap().as_str()));
+    }
+
+    /// The server changes a user's own password only when it is given the
+    /// one the user has now. After a first change that is the new password,
+    /// not the one the client was made with.
+    #[test]
+    fn a_second_password_change_gives_the_password_of_the_first() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let old = || AdminCommand::old_password_hash(&cluster).unwrap();
+        assert_eq!(old(), AdminCommand::hash_password("first").unwrap());
+        cluster.update_password("worker", "second").unwrap();
+        assert_eq!(old(), AdminCommand::hash_password("second").unwrap());
+        // With no user there is no password to give.
+        let open = Cluster::new_unconnected(ClientPolicy::default());
+        assert_eq!(AdminCommand::old_password_hash(&open).unwrap(), "");
+    }
+
+    /// A node that was there before the change opens its later connections
+    /// with the new password too: the old one is refused from then on.
+    #[test]
+    fn a_node_that_was_there_before_a_password_change_logs_in_with_the_new_password() {
+        let cluster = Cluster::new_unconnected(secured("first"));
+        let node = added_node(&cluster, "N1");
+        cluster.update_password("worker", "second").unwrap();
+        let new = AdminCommand::hash_password("second").unwrap();
+        assert_eq!(node.password_hashes(), vec![Some(new); 5]);
+        // Another user's password is not this client's.
+        cluster.update_password("someone", "third").unwrap();
+        assert_eq!(node.password_hashes(), vec![cluster.hashed_pass(); 5]);
+    }
+
+    /// A `replicas` reply for one namespace: a regime, the number of replica
+    /// rows it declares, and a bitmap for each row given, every partition in
+    /// `owned` set.
+    fn replicas_reply(regime: u32, declared: usize, rows: &[std::ops::Range<usize>]) -> PartitionTokenizer {
+        let mut reply = format!("test:{regime},{declared}");
+        for owned in rows {
+            let mut bitmap = vec![0u8; node::PARTITIONS / 8];
+            for id in owned.clone() {
+                bitmap[id >> 3] |= 0x80 >> (id & 7);
+            }
+            reply.push(',');
+            reply.push_str(&BASE64.encode(&bitmap));
+        }
+        let mut info = IndexMap::new();
+        info.insert(node::PARTITION_GENERATION.to_string(), "1".to_string());
+        info.insert("replicas".to_string(), reply);
+        PartitionTokenizer::from_info_map(&info).unwrap()
+    }
+
+    fn install(cluster: &Cluster, node: &Arc<Node>, reply: &PartitionTokenizer) {
+        let mut map = (**cluster.partition_map.load()).clone();
+        reply.update_partition(&mut map, node).unwrap();
+        cluster.partition_map.store(Arc::new(map));
+    }
+
+    /// Every alias names a node of the node list, and every node of the
+    /// list is reached by its aliases.
+    fn check_aliases(cluster: &Cluster) {
+        let nodes = cluster.nodes();
+        for (host, node) in cluster.aliases() {
+            assert!(
+                nodes.iter().any(|n| Arc::ptr_eq(n, &node)),
+                "alias {host} names {node}, which is not in the node list"
+            );
+        }
+        let aliases = cluster.aliases();
+        for node in &nodes {
+            for alias in node.aliases() {
+                assert!(
+                    aliases.get(&alias).is_some_and(|n| Arc::ptr_eq(n, node)),
+                    "node {node} is not reached by its alias {alias}"
+                );
+            }
+        }
+    }
+
+    /// A removed node owns nothing: its partitions are unowned until another
+    /// node claims them, the map says so, and nothing in the map keeps the
+    /// node alive.
+    /// The view has one writer at a time: a debug build stops on a write
+    /// with no turn held.
+    #[cfg(debug_assertions)]
+    #[aerospike_macro::test]
+    #[should_panic(expected = "the node list written outside a tend")]
+    async fn a_write_of_the_view_outside_a_tend_is_caught() {
+        let cluster = cluster();
+        cluster.add_nodes_and_aliases(&[node("A", 3000)]);
+    }
+
+    /// And on a second turn taken while one is held.
+    #[cfg(debug_assertions)]
+    #[aerospike_macro::test]
+    #[should_panic(expected = "two tends run at once")]
+    async fn two_tends_at_once_are_caught() {
+        let cluster = cluster();
+        let _turn = cluster.begin_turn();
+        let _second = cluster.begin_turn();
+    }
+
+    /// A turn ends when it is dropped, and the next one is taken.
+    #[aerospike_macro::test]
+    async fn a_turn_ends_when_it_is_dropped() {
+        let cluster = cluster();
+        drop(cluster.begin_turn());
+        assert!(!cluster.tending.load(Ordering::Acquire));
+        let _turn = cluster.begin_turn();
+        cluster.add_nodes_and_aliases(&[node("A", 3000)]);
+        assert_eq!(cluster.nodes().len(), 1);
+    }
+
+    #[aerospike_macro::test]
+    async fn a_removed_node_is_scrubbed_from_the_partition_map() {
+        let cluster = cluster();
+        let _turn = cluster.begin_turn();
+        let (a, b) = (node("A", 3000), node("B", 3001));
+        cluster.add_nodes_and_aliases(&[a.clone(), b.clone()]);
+        install(&cluster, &a, &replicas_reply(0, 1, &[0..2048]));
+        install(&cluster, &b, &replicas_reply(0, 1, &[2048..4096]));
+        assert!(cluster.partition_map_complete());
+
+        cluster.remove_nodes_and_aliases(vec![b.clone()]);
+
+        assert_eq!(cluster.unowned_partitions(), 2048);
+        assert!(!cluster.partition_map_complete());
+        assert!(!cluster.find_node_in_partition_map(b.clone()));
+        assert!(cluster.find_node_in_partition_map(a.clone()));
+        assert_eq!(Arc::strong_count(&b), 1, "only this test still holds the node");
+
+        // The regime of a scrubbed slot stays: an older claim does not take it.
+        let mut map = (**cluster.partition_map.load()).clone();
+        map.get_mut("test").unwrap().nodes[4000].0 = 7;
+        cluster.partition_map.store(Arc::new(map));
+        cluster.remove_nodes_and_aliases(vec![a]);
+        let map = cluster.partition_map.load();
+        let slots = &map["test"].nodes;
+        assert!(slots.iter().all(|(_, owner)| owner.is_none()));
+        assert_eq!(slots[4000].0, 7);
+    }
+
+    fn owner(map: &PartitionTable, slot: usize) -> Option<&Arc<Node>> {
+        map["test"].nodes[slot].1.as_ref()
+    }
+
+    /// A slot goes to the node that claims it at a regime not older than the
+    /// one it was taken at, and to no other.
+    #[aerospike_macro::test]
+    async fn a_slot_changes_hands_only_by_a_claim_of_a_regime_not_older() {
+        let (a, b) = (node("A", 3000), node("B", 3001));
+        let mut map = PartitionTable::default();
+        replicas_reply(5, 1, &[0..4096]).update_partition(&mut map, &a).unwrap();
+        a.set_partition_generation(9);
+
+        // An older regime takes nothing, and the owner is not disturbed.
+        replicas_reply(4, 1, &[0..4096]).update_partition(&mut map, &b).unwrap();
+        assert!((0..4096).all(|slot| Arc::ptr_eq(owner(&map, slot).unwrap(), &a)));
+        assert_eq!(a.partition_generation(), 9);
+
+        // The same regime takes what it claims, and nothing else.
+        replicas_reply(5, 1, &[100..200]).update_partition(&mut map, &b).unwrap();
+        for slot in 0..4096 {
+            let expected = if (100..200).contains(&slot) { &b } else { &a };
+            assert!(Arc::ptr_eq(owner(&map, slot).unwrap(), expected), "slot {slot}");
+        }
+        // The node that lost slots is asked for its map again.
+        assert_eq!(a.partition_generation(), -1);
+        // The node that took them has the generation its reply carried.
+        assert_eq!(b.partition_generation(), 1);
+
+        // A node that no longer claims a slot does not empty it: the slot
+        // waits for the claim of its new owner.
+        replicas_reply(6, 1, &[0..50]).update_partition(&mut map, &a).unwrap();
+        assert!(Arc::ptr_eq(owner(&map, 3000).unwrap(), &a));
+        assert_eq!(map["test"].nodes[3000].0, 5);
+        assert_eq!(map["test"].nodes[10].0, 6);
+    }
+
+    /// A reply that fails part-way through leaves the map as it was, entries
+    /// of its first namespace included, and commits no generation.
+    #[aerospike_macro::test]
+    async fn a_reply_that_fails_to_parse_changes_nothing() {
+        let (a, b) = (node("A", 3000), node("B", 3001));
+        let shared = std::sync::Mutex::new(PartitionTable::default());
+        Cluster::merge_partitions(&shared, &replicas_reply(1, 1, &[0..4096]), &a).unwrap();
+        a.set_partition_generation(3);
+
+        // A good namespace, then one whose bitmap is cut short.
+        let mut bitmap = vec![0xffu8; node::PARTITIONS / 8];
+        let good = BASE64.encode(&bitmap);
+        bitmap.truncate(100);
+        let reply = format!("test:1,1,{good};other:1,1,{}", BASE64.encode(&bitmap));
+        let mut info = IndexMap::new();
+        info.insert(node::PARTITION_GENERATION.to_string(), "8".to_string());
+        info.insert("replicas".to_string(), reply);
+        let tokens = PartitionTokenizer::from_info_map(&info).unwrap();
+
+        assert!(Cluster::merge_partitions(&shared, &tokens, &b).is_err());
+        let map = shared.lock().unwrap();
+        assert_eq!(map.len(), 1, "the namespace of the failed reply is not there");
+        assert!((0..4096).all(|slot| Arc::ptr_eq(owner(&map, slot).unwrap(), &a)));
+        assert_eq!(b.partition_generation(), -1, "no generation without its map");
+    }
+
+    /// Every way of cutting a good reply short, and every byte of it
+    /// replaced by a separator or a digit: an error or a map, never a panic.
+    #[aerospike_macro::test]
+    async fn a_damaged_replicas_reply_is_an_error_not_a_panic() {
+        let a = node("A", 3000);
+        let bitmap = BASE64.encode(vec![0xa5u8; node::PARTITIONS / 8]);
+        let good = format!("test:3,2,{bitmap},{bitmap};bar:0,1,{bitmap}");
+        let parse = |reply: String| {
+            let mut info = IndexMap::new();
+            info.insert(node::PARTITION_GENERATION.to_string(), "1".to_string());
+            info.insert("replicas".to_string(), reply);
+            let tokens = PartitionTokenizer::from_info_map(&info).unwrap();
+            let _ = tokens.update_partition(&mut PartitionTable::default(), &a);
+        };
+        parse(good.clone());
+        for cut in 0..good.len() {
+            parse(good[..cut].to_string());
+        }
+        // The head of each namespace is where the structure is; the bitmaps
+        // are sampled.
+        let positions = (0..good.len()).filter(|at| *at < 16 || at % 97 == 0 || good.len() - at < 16);
+        for at in positions {
+            for with in [":", ",", ";", "0", "9", "=", " ", "\n", "-"] {
+                let mut damaged = good.clone();
+                damaged.replace_range(at..=at, with);
+                parse(damaged);
+            }
+        }
+        // Counts no cluster has.
+        for replicas in ["0", "257", "4294967296", "18446744073709551616", "-1", ""] {
+            parse(format!("test:1,{replicas},{bitmap}"));
+        }
+        for regime in ["4294967296", "-1", "", "x"] {
+            parse(format!("test:{regime},1,{bitmap}"));
+        }
+    }
+
+    /// A reply that declares two replica rows and carries one bitmap would
+    /// leave the second row as it was, with owners no node vouches for.
+    #[aerospike_macro::test]
+    async fn a_reply_with_fewer_bitmaps_than_it_declares_is_refused() {
+        let a = node("A", 3000);
+        let mut map = PartitionTable::default();
+        assert!(replicas_reply(0, 2, &[0..4096]).update_partition(&mut map, &a).is_err());
+        assert!(replicas_reply(0, 2, &[0..4096, 0..0]).update_partition(&mut map, &a).is_ok());
+        assert!(replicas_reply(0, 1, &[0..4096, 0..0]).update_partition(&mut map, &a).is_err());
+    }
+
+    /// A server restarted with a new node id on the address of the old one:
+    /// the new node joins while the old one is failing, and the old one is
+    /// removed a tend later. The address is then the new node's.
+    #[aerospike_macro::test]
+    async fn removing_a_node_keeps_an_alias_another_node_took_over() {
+        let cluster = cluster();
+        let _turn = cluster.begin_turn();
+        let host = Host::new("10.0.0.1", 3000);
+        let old = Arc::new(Node::test_node_on("OLD", &host));
+        let new = Arc::new(Node::test_node_on("NEW", &host));
+        cluster.add_nodes_and_aliases(&[old.clone()]);
+        cluster.add_nodes_and_aliases(&[new.clone()]);
+        cluster.remove_nodes_and_aliases(vec![old]);
+
+        assert!(cluster.aliases().get(&host).is_some_and(|n| Arc::ptr_eq(n, &new)));
+        check_aliases(&cluster);
+    }
+
+    /// A node the list refuses, as a second node of a name it has, gets no
+    /// alias either: an alias would keep it alive beside the list.
+    #[aerospike_macro::test]
+    async fn a_node_that_is_not_added_gets_no_alias() {
+        let cluster = cluster();
+        let _turn = cluster.begin_turn();
+        let first = node("A", 3000);
+        let second = node("A", 3001);
+        cluster.add_nodes_and_aliases(&[first]);
+        cluster.add_nodes_and_aliases(&[second.clone()]);
+
+        assert_eq!(cluster.nodes().len(), 1);
+        check_aliases(&cluster);
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+
+    /// The list takes one node of a name, whatever is offered and in whatever
+    /// order, and reports as added the nodes it took.
+    #[aerospike_macro::test]
+    async fn the_list_takes_one_node_of_a_name() {
+        let offers = [node("A", 1), node("B", 2), node("A", 3), node("B", 4), node("A", 5)];
+        // Every way of offering the five nodes in two calls, in every rotation.
+        for rotation in 0..offers.len() {
+            let mut order = offers.to_vec();
+            order.rotate_left(rotation);
+            for split in 0..=order.len() {
+                let cluster = cluster();
+                let _turn = cluster.begin_turn();
+                let mut taken = cluster.add_nodes(&order[..split]);
+                taken.extend(cluster.add_nodes(&order[split..]));
+                assert_eq!(
+                    Cluster::sorted_names(&cluster.nodes()),
+                    ["A", "B"],
+                    "rotation {rotation} split {split}"
+                );
+                assert_eq!(taken.len(), 2);
+                for node in &taken {
+                    assert!(cluster.nodes().iter().any(|n| Arc::ptr_eq(n, node)));
+                }
+            }
+        }
+    }
+
+    /// The list of a seed-only cluster never grows past its seeds.
+    #[aerospike_macro::test]
+    async fn a_seed_only_cluster_takes_no_more_nodes_than_it_has_seeds() {
+        let policy = ClientPolicy {
+            seed_only_cluster: true,
+            ..ClientPolicy::default()
+        };
+        let cluster = Cluster::new_unconnected(policy);
+        let _turn = cluster.begin_turn();
+        cluster.set_seeds(vec![Host::new("10.0.0.1", 1), Host::new("10.0.0.1", 2)]);
+
+        assert_eq!(cluster.add_nodes(&[node("A", 1)]).len(), 1);
+        assert_eq!(cluster.add_nodes(&[node("B", 2), node("C", 3)]).len(), 1);
+        assert!(cluster.add_nodes(&[node("D", 4)]).is_empty());
+        assert_eq!(Cluster::sorted_names(&cluster.nodes()), ["A", "B"]);
+    }
+
+    /// A partition counts as unowned when its master row has no node. A
+    /// replica row counts for nothing, and a master row shorter than the
+    /// partition count is unowned from end to end.
+    #[aerospike_macro::test]
+    async fn only_the_master_row_decides_whether_a_partition_is_owned() {
+        let cluster = cluster();
+        let _turn = cluster.begin_turn();
+        let owner = node("A", 1);
+        cluster.add_nodes_and_aliases(&[owner.clone()]);
+        let publish = |rows: Vec<(u32, Option<Arc<Node>>)>, replicas: usize| {
+            let mut map = PartitionTable::default();
+            map.insert(
+                "test".to_string(),
+                Partitions {
+                    nodes: rows,
+                    replicas,
+                    sc_mode: false,
+                },
+            );
+            cluster.partition_map.store(Arc::new(map));
+        };
+        assert!(!cluster.partition_map_complete(), "an empty map is not complete");
+
+        // Masters all owned, the replica row empty.
+        let mut rows = vec![(0, Some(owner.clone())); node::PARTITIONS];
+        rows.extend(vec![(0, None); node::PARTITIONS]);
+        publish(rows.clone(), 2);
+        assert_eq!(cluster.unowned_partitions(), 0);
+        assert!(cluster.partition_map_complete());
+
+        // One master missing, every replica owned.
+        for slot in [0, 1, 4095] {
+            let mut rows = rows.clone();
+            rows[slot].1 = None;
+            for replica in &mut rows[node::PARTITIONS..] {
+                replica.1 = Some(owner.clone());
+            }
+            publish(rows, 2);
+            assert_eq!(cluster.unowned_partitions(), 1, "slot {slot}");
+            assert!(!cluster.partition_map_complete());
+        }
+
+        // A master row that is short.
+        publish(vec![(0, Some(owner.clone())); node::PARTITIONS - 1], 1);
+        assert_eq!(cluster.unowned_partitions(), node::PARTITIONS);
+        assert!(!cluster.partition_map_complete());
+
+        // Two namespaces add up.
+        let mut map = (**cluster.partition_map.load()).clone();
+        let mut rows = vec![(0, Some(owner)); node::PARTITIONS];
+        rows[7].1 = None;
+        map.insert(
+            "other".to_string(),
+            Partitions {
+                nodes: rows,
+                replicas: 1,
+                sc_mode: false,
+            },
+        );
+        cluster.partition_map.store(Arc::new(map));
+        assert_eq!(cluster.unowned_partitions(), node::PARTITIONS + 1);
+    }
+}
+
+/// The metrics of a cluster while its policy changes, on a cluster that
+/// never connects: the nodes are test nodes.
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+    use crate::metrics::{CommandType, LatencyUnit, SyncHistogram};
+    use std::time::Duration;
+
+    fn node(name: &str, port: u16) -> Arc<Node> {
+        Arc::new(Node::test_node_on(name, &Host::new("10.0.0.1", port)))
+    }
+
+    /// The default shape, in this unit.
+    fn policy_in(unit: LatencyUnit) -> MetricsPolicy {
+        MetricsPolicy { latency_unit: unit, ..MetricsPolicy::millis().with_operational(true) }
+    }
+
+    /// The samples of the read histogram that the cluster reports for a host.
+    fn reads(cluster: &Cluster, node: &Node) -> u64 {
+        let copy = cluster.metrics_copy();
+        copy[&node.host().to_string()].command_histogram(CommandType::Get).map_or(0, SyncHistogram::count)
+    }
+
+    /// A node that was being made while the metrics were enabled: it was
+    /// given the policy of before, and joins the list after. It records as
+    /// the others do.
+    #[test]
+    fn a_node_that_joins_after_the_metrics_were_enabled_records() {
+        let cluster = Cluster::new_unconnected(ClientPolicy::default());
+        let _turn = cluster.begin_turn();
+        let early = node("A", 1);
+        cluster.add_nodes_and_aliases(&[early.clone()]);
+        // Made under the policy of that time, as `create_node` makes it.
+        let late = node("B", 2);
+        assert!(!late.metrics().is_enabled());
+
+        cluster.enable_metrics(policy_in(LatencyUnit::Microseconds));
+        cluster.add_nodes_and_aliases(&[late.clone()]);
+        assert!(early.metrics().is_enabled());
+        assert!(late.metrics().is_enabled(), "the node that joined is not counted");
+        assert!(late.metrics().is_operational());
+        assert_eq!(late.metrics().latency_unit(), LatencyUnit::Microseconds);
+
+        // And one that was made while they were on and joins after they
+        // were turned off does not.
+        let later = node("C", 3);
+        later.metrics().set_enabled(true);
+        cluster.disable_metrics();
+        cluster.add_nodes_and_aliases(&[later.clone()]);
+        assert!(!later.metrics().is_enabled(), "a node records while the metrics are off");
+    }
+
+    /// The unit of the times changes while another thread reads the metrics:
+    /// after the change, no time taken in the unit of before is reported.
+    #[test]
+    fn a_change_of_unit_leaves_no_time_in_the_unit_of_before() {
+        let cluster = Cluster::new_unconnected(ClientPolicy::default());
+        let a = node("A", 1);
+        drop((cluster.begin_turn(), cluster.add_nodes_and_aliases(&[a.clone()])));
+        let units = [LatencyUnit::Milliseconds, LatencyUnit::Microseconds];
+        cluster.enable_metrics(policy_in(units[0]));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    drop(cluster.metrics_copy());
+                }
+            });
+            let mut mixed = None;
+            for round in 1..=20_000 {
+                // A read of 5 ms, in the unit of now.
+                a.metrics().record_command(CommandType::Get, Duration::from_millis(5));
+                cluster.enable_metrics(policy_in(units[round % 2]));
+                let left = reads(&cluster, &a);
+                if left != 0 {
+                    mixed = Some((round, left));
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(mixed, None, "(round, times of the unit of before that are reported)");
+        });
+    }
+
+    /// The metrics are turned on by one thread and off by another at the
+    /// same moment: when both are done, the nodes all record or none does,
+    /// as the cluster says.
+    #[test]
+    fn metrics_turned_on_and_off_at_once_leave_the_nodes_of_one_mind() {
+        let cluster = Cluster::new_unconnected(ClientPolicy::default());
+        let nodes: Vec<Arc<Node>> = (1..=64).map(|i| node(&format!("N{i}"), i)).collect();
+        drop((cluster.begin_turn(), cluster.add_nodes_and_aliases(&nodes)));
+        let mut split = None;
+        for round in 1..=2_000 {
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    cluster.enable_metrics(policy_in(LatencyUnit::Milliseconds));
+                });
+                start.wait();
+                cluster.disable_metrics();
+            });
+            let on = cluster.metrics_enabled();
+            let differ = nodes.iter().filter(|n| n.metrics().is_enabled() != on).count();
+            if differ != 0 {
+                split = Some((round, on, differ));
+                break;
+            }
+        }
+        assert_eq!(split, None, "(round, the cluster records, nodes that do the other)");
     }
 }

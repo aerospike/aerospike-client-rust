@@ -74,6 +74,8 @@ where
         // Inside a multi-thread runtime: blocking this worker thread is
         // permitted once marked with `block_in_place`; the future itself
         // still runs on SYNC_RT.
+        // Tokio refuses this inside a `LocalSet` and panics: there is no
+        // way to ask it first. The crate docs say so.
         Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| SYNC_RT.block_on(f))
         }
@@ -648,7 +650,12 @@ impl Client {
 
     /// Runs a query and hands every record to `callback` as it arrives,
     /// without buffering a [`Recordset`]. The callback returns `false` to stop
-    /// the query. Returns a [`QueryHandle`] to [`wait`](QueryHandle::wait) for
+    /// the query: it is not called again after that, with a record or with
+    /// an error. Calls run in parallel across nodes, so one that is running
+    /// for another node at that moment runs to its end, and one that starts
+    /// in the same instant can still be made. A callback that panics has
+    /// stopped the query the same way, and is not called again.
+    /// Returns a [`QueryHandle`] to [`wait`](QueryHandle::wait) for
     /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
     /// leaving the query running.
     pub fn query_foreach<F>(

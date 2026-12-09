@@ -258,8 +258,11 @@ pub mod task;
 pub mod txn;
 pub(crate) mod txn_monitor;
 pub(crate) mod txn_roll;
+pub(crate) mod txn_rules;
 mod user;
 mod vector;
+#[cfg(test)]
+pub(crate) mod mangle;
 #[cfg(test)]
 pub(crate) mod xor_shift;
 

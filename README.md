@@ -272,6 +272,20 @@ policy.tls_policy =
 
 The login rides TLS; the client then reads the node's non-TLS address, closes the TLS connection and reconnects there, authenticating every later connection with the session token. Credentials never cross a cleartext socket. **This trades away data-plane encryption**: records, bin values and query results travel unencrypted. It requires an `auth_mode` other than `AuthMode::None`.
 
+#### TLS protocol versions
+
+The client offers TLS 1.3 and TLS 1.2, and the server picks the newest version it allows: a configuration that sets only the CA and the client certificate, like the ones above, uses TLS 1.3 against a server that allows it (`protocols TLSv1.3` in the server's `tls` block; server 8.2.1 or later) and TLS 1.2 against a server that does not. To limit the client to one version, name it when building the `rustls` configuration:
+
+```rust
+let config = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+```
+
+A client limited to a version the server does not allow fails to connect with a TLS protocol error (`received fatal alert: ProtocolVersion`). The client never offers TLS 1.0 or 1.1, which are deprecated on the server and removed in Database 9.0.0.
+
+Under TLS 1.3 a server checks the client's certificate after the client's handshake is over, so a certificate the server refuses (one on its `cert-blacklist`, say) is reported only on the first read of the connection. The client makes that first read itself: when it presents a certificate over TLS 1.3 and no login follows, it confirms each new connection with one small info request before any command uses it. A refused certificate therefore fails the connection, as it does under TLS 1.2, and never a command: no write is reported in doubt for it.
+
 **Note**: To use TLS features, enable the `tls` feature in your `Cargo.toml`:
 
 ```toml
@@ -703,7 +717,7 @@ For a complete working example demonstrating timeout scenarios, see [`examples/t
 Two plugin points on `ClientPolicy` decide which addresses the client connects to, in code or from the YAML configuration file (see the [`discovery`](https://docs.rs/aerospike/latest/aerospike/discovery/index.html) module and [`examples/discovery.rs`](https://github.com/aerospike/aerospike-client-rust/blob/v3/examples/discovery.rs)):
 
 - A `SeedCandidateProvider` returns the seed hosts the client tries when it initializes the cluster and when it re-seeds because no node is active. Built in: `static` (the hosts passed to `Client::new`, the default), `dns` (A/AAAA or SRV records, resolved on every refresh) and, with the `discovery-aws` feature, `aws-tags` (running EC2 instances matching a tag, through `DescribeInstances` with the standard credential chain). `discovery_merge_policy` combines the discovered seeds with the static ones: `Merge` (static first, the default), `Replace` (discovered only after initialization) or `DiscoveryOnly` (static only as a fallback).
-- An `AddressTranslator` rewrites each address a server advertises into the address the client connects to. Built in: `static-map` (host to host, the default, built from `ip_map`), `port-map` (`host:port` or node name to `host:port`, for one load balancer listener per node) and `pass-through` (unchanged, for servers that advertise a client-reachable alternate address per node). A miss follows `translation_on_miss`: `PassThrough` (connect to the advertised address) or `Strict` (do not connect; the miss fails with `ErrorKind::TranslationMiss`). Two nodes translated to the same address are a `TranslationCollision`: neither is connected.
+- An `AddressTranslator` rewrites each address a server advertises into the address the client connects to. Built in: `static-map` (host to host, the default, built from `ip_map`), `port-map` (`host:port` or node name to `host:port`, for one load balancer listener per node) and `pass-through` (unchanged, for servers that advertise a client-reachable alternate address per node). A miss follows `translation_on_miss`: `PassThrough` (connect to the advertised address, with one warning for each node and address when a translator is set) or `Strict` (do not connect; the miss fails with `ErrorKind::TranslationMiss`). An address two nodes have after translation is used by neither, and each goes on to its next address; a node left with no address of its own is reported as a `TranslationCollision` and not connected.
 
 ```rust
 use std::sync::Arc;
@@ -731,7 +745,7 @@ A provider whose seeds change (`needs_periodic_refresh`) is refreshed every `dis
 | Mode | Where refreshes run | Bound on a refresh |
 | --- | --- | --- |
 | `Thread` (`thread`, default) | One background task per client makes every refresh, the first included, and publishes the seed list. The tend task only reads the published list and never calls the provider. | `discovery_refresh_timeout` (`refresh_timeout_ms`, 10 s), measured, not enforced: a refresh that takes longer logs a warning and its result is still applied. |
-| `Tend` (`tend`) | No task is started. The first refresh runs in the client constructor, later ones on the cluster tend task. | `discovery_tend_refresh_deadline` (`tend_refresh_deadline_ms`, 100 ms): the refresh is cancelled there, and after three consecutive overruns the provider is disabled and the seed list of initialization restored. The provider must return `true` from `supports_deadline`. |
+| `Tend` (`tend`) | No task is started. The first refresh runs in the client constructor, later ones on the cluster tend task. | `discovery_tend_refresh_deadline` (`tend_refresh_deadline_ms`, 100 ms): measured, not enforced. A refresh that runs past it holds the tend until it returns and its answer is published; after three consecutive overruns the provider is disabled and the seed list it published last is kept. The provider must return `true` from `supports_deadline`. |
 
 In thread mode, client construction waits for the first refresh for at most the refresh timeout, then goes on with the seeds the merge policy leaves, or fails with `ErrorKind::SeedDiscoveryFailed` when none are left; a first refresh that returns later is used by later re-seeds. A tend that finds no active node re-seeds from the list it has and asks the task for a refresh at once, without waiting for it: at most once per refresh interval, and not while a refresh is running. `Client::close` waits for a refresh in flight for at most the refresh timeout, then cancels it, and closes the provider once.
 

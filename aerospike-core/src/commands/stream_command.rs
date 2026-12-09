@@ -26,7 +26,7 @@ use crate::commands::ParticleType;
 use crate::errors::{Error, ErrorKind, Result};
 use crate::net::{BufferedConn, Connection};
 use crate::query::{
-    NodePartitions, OrderBy, QuerySink, RankValue, Recordset, StreamEntry, TopKAccumulator,
+    NodePartitions, OrderBy, QuerySink, RankValue, RecordQueue, StreamEntry, TopKAccumulator,
     RECORD_BATCH,
 };
 use crate::value::{bytes_to_particle, FloatValue};
@@ -157,24 +157,32 @@ impl StreamCommand {
         conn: &mut BufferedConn<'_>,
         _size: usize,
     ) -> Result<(Option<Record>, Option<u64>, u64, bool)> {
-        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5)));
+        let result_code = ResultCode::from(conn.buffer().read_u8(Some(5))?);
+        let info3 = conn.buffer().read_u8(Some(3))?;
         if result_code != ResultCode::Ok {
             match result_code {
                 ResultCode::KeyNotFoundError | ResultCode::FilteredOut => {
                     return Ok((None, None, 0, false))
                 }
-                ResultCode::PartitionUnavailable => (),
+                // The node does not serve one partition: the row that ends
+                // that partition says so, and the next round asks another
+                // node. On any other row, the last one included, it is the
+                // failure of the whole request, as in the Java client; taken
+                // for the end of the answer it left the query done with the
+                // rest of the node's records unread.
+                ResultCode::PartitionUnavailable
+                    if info3 & buffer::INFO3_PARTITION_DONE != 0 => {}
                 _ => {
                     // A start failure's explanation (field 45) rides in this
                     // same record-shaped message, so walk the field section
                     // before giving up on the stream. The caller drains what
                     // follows.
-                    conn.buffer().skip(6);
-                    let _ = conn.buffer().read_u32(None); // generation
-                    let _ = conn.buffer().read_u32(None); // expiration
-                    conn.buffer().skip(4);
-                    let field_count = conn.buffer().read_u16(None) as usize;
-                    let _ = conn.buffer().read_u16(None); // op count
+                    conn.buffer().skip(6)?;
+                    let _ = conn.buffer().read_u32(None)?; // generation
+                    let _ = conn.buffer().read_u32(None)?; // expiration
+                    conn.buffer().skip(4)?;
+                    let field_count = conn.buffer().read_u16(None)? as usize;
+                    let _ = conn.buffer().read_u16(None)?; // op count
                     // A malformed field section must not mask the server's result
                     // code; the caller drains the message by size either way.
                     let error_detail = Self::parse_key_and_version(conn, field_count)
@@ -191,17 +199,16 @@ impl StreamCommand {
         }
 
         // if cmd is the end marker of the response, do not proceed further
-        let info3 = conn.buffer().read_u8(Some(3));
         if info3 & buffer::INFO3_LAST == buffer::INFO3_LAST {
             return Ok((None, None, 0, false));
         }
 
-        conn.buffer().skip(6);
-        let generation = conn.buffer().read_u32(None);
-        let expiration = conn.buffer().read_u32(None);
-        conn.buffer().skip(4);
-        let field_count = conn.buffer().read_u16(None) as usize; // almost certainly 0
-        let op_count = conn.buffer().read_u16(None) as usize;
+        conn.buffer().skip(6)?;
+        let generation = conn.buffer().read_u32(None)?;
+        let expiration = conn.buffer().read_u32(None)?;
+        conn.buffer().skip(4)?;
+        let field_count = conn.buffer().read_u16(None)? as usize; // almost certainly 0
+        let op_count = conn.buffer().read_u16(None)? as usize;
 
         if self.top_k.is_some() {
             let header = RowHeader {
@@ -234,11 +241,11 @@ impl StreamCommand {
 
         for _ in 0..op_count {
             conn.read_buffer(8).await?;
-            let op_size = conn.buffer().read_u32(None) as usize;
-            conn.buffer().skip(1);
-            let particle_type = conn.buffer().read_u8(None);
-            conn.buffer().skip(1);
-            let name_size = conn.buffer().read_u8(None) as usize;
+            let op_size = conn.buffer().read_u32(None)? as usize;
+            conn.buffer().skip(1)?;
+            let particle_type = conn.buffer().read_u8(None)?;
+            conn.buffer().skip(1)?;
+            let name_size = conn.buffer().read_u8(None)? as usize;
             conn.read_buffer(name_size).await?;
             let name: String = conn.buffer().read_str(name_size)?;
 
@@ -289,7 +296,7 @@ impl StreamCommand {
 
             if field_type == FieldType::Key as u8 && data_size > 0 {
                 conn.read_buffer(data_size).await?;
-                let particle_type = conn.buffer().read_u8(None);
+                let particle_type = conn.buffer().read_u8(None)?;
                 user_key = Some(bytes_to_particle(
                     particle_type,
                     conn.buffer(),
@@ -300,9 +307,7 @@ impl StreamCommand {
 
             let data = conn.take(data_size).await?;
             match field_type {
-                x if x == FieldType::DigestRipe as u8 && data_size == 20 => {
-                    digest.copy_from_slice(data);
-                }
+                x if x == FieldType::DigestRipe as u8 => digest = digest_of(data)?,
                 x if x == FieldType::Namespace as u8 => top_k.namespace.extend_from_slice(data),
                 x if x == FieldType::Table as u8 => top_k.set_name.extend_from_slice(data),
                 x if x == FieldType::Lut as u8 && data_size == 8 => {
@@ -398,7 +403,7 @@ impl StreamCommand {
     /// exit of `parse_stream`, failures included: a stamped record must reach
     /// the queue, or the retry would skip it.)
     async fn flush_batch(
-        recordset: &Recordset,
+        recordset: &RecordQueue,
         node_partitions: &mut NodePartitions,
         batch: &mut Vec<StreamEntry>,
     ) -> Result<()> {
@@ -475,9 +480,18 @@ impl StreamCommand {
                             // future resolves — delivery and commit are
                             // atomic, which is what makes this mode
                             // exactly-once, cancel and resume included.
+                            //
+                            // The callback may have stopped the query from
+                            // the task of another node since this one last
+                            // looked: it is not called again. The record is
+                            // not delivered and not committed, so a query
+                            // from the cursor gives it.
+                            if !self.sink.is_active() {
+                                return Err(Error::stream_terminated(None));
+                            }
                             let key = rec.key.as_ref().unwrap();
                             let (pid, digest) = (key.partition_id(), key.digest);
-                            let keep_going = (ctx.callback)(Ok(rec)).await;
+                            let keep_going = ctx.call(Ok(rec)).await;
                             ctx.tracker.commit_direct(pid, digest, bval);
                             self.node_partitions.record_count += 1;
                             if !keep_going {
@@ -544,14 +558,16 @@ impl StreamCommand {
 
         for _ in 0..field_count {
             conn.read_buffer(4).await?;
-            let field_len = conn.buffer().read_u32(None) as usize;
+            let field_len = conn.buffer().read_u32(None)? as usize;
             conn.read_buffer(field_len).await?;
-            let field_type = conn.buffer().read_u8(None);
-            let data_size = field_len - 1;
+            let field_type = conn.buffer().read_u8(None)?;
+            let data_size = field_len
+                .checked_sub(1)
+                .ok_or_else(|| Error::bad_response("field shorter than its header"))?;
 
             match field_type {
                 x if x == FieldType::DigestRipe as u8 => {
-                    digest.copy_from_slice(conn.buffer().read_slice(data_size));
+                    digest = digest_of(conn.buffer().read_slice(data_size)?)?;
                 }
                 x if x == FieldType::Namespace as u8 => {
                     namespace = conn.buffer().read_str(data_size)?;
@@ -560,8 +576,10 @@ impl StreamCommand {
                     set_name = conn.buffer().read_str(data_size)?;
                 }
                 x if x == FieldType::Key as u8 => {
-                    let particle_type = conn.buffer().read_u8(None);
-                    let particle_bytes_size = data_size - 1;
+                    let particle_type = conn.buffer().read_u8(None)?;
+                    let particle_bytes_size = data_size
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::bad_response("key field with no type"))?;
                     orig_key = Some(bytes_to_particle(
                         particle_type,
                         conn.buffer(),
@@ -569,10 +587,10 @@ impl StreamCommand {
                     )?);
                 }
                 x if x == FieldType::BValArray as u8 => {
-                    bval = Some(conn.buffer().read_le_u64(None));
+                    bval = Some(conn.buffer().read_le_u64(None)?);
                 }
                 x if x == FieldType::Lut as u8 && data_size == 8 => {
-                    last_update_time = conn.buffer().read_u64(None);
+                    last_update_time = conn.buffer().read_u64(None)?;
                 }
                 x if x == FieldType::RecordVersion as u8 && data_size == 7 => {
                     let buf = conn.buffer();
@@ -580,7 +598,7 @@ impl StreamCommand {
                         &buf.data_buffer,
                         buf.data_offset(),
                     ));
-                    buf.skip(data_size);
+                    buf.skip(data_size)?;
                 }
                 x if x == FieldType::ErrorMessage as u8 && data_size > 0 => {
                     let buf = conn.buffer();
@@ -588,11 +606,11 @@ impl StreamCommand {
                     if let Some(slice) = buf.data_buffer.get(start..start + data_size) {
                         error_detail = crate::server_error::parse_error_detail(slice).map(Box::new);
                     }
-                    conn.buffer().skip(data_size);
+                    conn.buffer().skip(data_size)?;
                 }
                 _ => {
                     // Skip unknown field types
-                    conn.buffer().skip(data_size);
+                    conn.buffer().skip(data_size)?;
                 }
             }
         }
@@ -610,6 +628,18 @@ impl StreamCommand {
             error_detail,
         })
     }
+}
+
+/// The digest a row's digest field holds. A digest is 20 bytes: a field of
+/// another length is a corrupt reply, not a digest to cut or to pad, and the
+/// row it came with cannot be told from another.
+fn digest_of(data: &[u8]) -> Result<[u8; 20]> {
+    data.try_into().map_err(|_| {
+        Error::bad_response(format!(
+            "digest field of {} bytes, a digest is 20",
+            data.len()
+        ))
+    })
 }
 
 /// The fields of one batch or stream response row.
@@ -674,6 +704,10 @@ impl Command for StreamCommand {
         false
     }
 
+    fn answer_ends_by_the_deadline(&self) -> bool {
+        false
+    }
+
     async fn parse_result(&mut self, conn: &mut Connection) -> Result<()> {
         let result = self.parse_replies(conn).await;
         if let Err(e) = &result {
@@ -707,7 +741,7 @@ impl StreamCommand {
             conn.set_limit_header(8)?;
             conn.read_buffer(8).await?;
 
-            let proto = conn.buffer().read_u64(Some(0));
+            let proto = conn.buffer().read_u64(Some(0))?;
             let msg_type = ((proto >> 48) & 0xFF) as u8;
             let size = (proto & 0x0000_FFFF_FFFF_FFFF) as usize;
 
@@ -720,7 +754,7 @@ impl StreamCommand {
 
                 // Read the 8-byte uncompressed size
                 conn.read_buffer(8).await?;
-                let uncompressed_size = conn.buffer().read_u64(Some(0)) as usize;
+                let uncompressed_size = conn.buffer().read_u64(Some(0))? as usize;
                 if uncompressed_size > crate::commands::buffer::MAX_BUFFER_SIZE {
                     return Err(Error::bad_response(format!(
                         "declared uncompressed size {uncompressed_size} exceeds the buffer limit"
@@ -791,6 +825,102 @@ impl StreamCommand {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod row_field_tests {
+    //! The fields of a row are bytes the server sent: whatever they are, the
+    //! parser gives the fields or an error.
+    use super::{RowFields, StreamCommand};
+    use crate::commands::field_type::FieldType;
+    use crate::errors::Result;
+    use crate::net::{BufferedConn, Connection};
+    use crate::ErrorKind;
+
+    /// One field as it is on the wire: its length, its type, its data.
+    fn field(field_type: FieldType, data: &[u8]) -> Vec<u8> {
+        let mut bytes = u32::try_from(data.len() + 1).unwrap().to_be_bytes().to_vec();
+        bytes.push(field_type as u8);
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    async fn parse(reply: &[u8], field_count: usize) -> Result<RowFields> {
+        let mut conn = Connection::new(
+            &crate::Host::new("127.0.0.1", 0),
+            &crate::ClientPolicy::default(),
+            None,
+        )
+        .await?;
+        let mut reader = BufferedConn::over(&mut conn, reply);
+        StreamCommand::parse_key_fields(&mut reader, field_count).await
+    }
+
+    fn is_bad_response(parsed: &Result<RowFields>) -> bool {
+        matches!(parsed, Err(e) if matches!(e.kind(), ErrorKind::BadResponse))
+    }
+
+    #[aerospike_macro::test]
+    async fn the_fields_of_a_row_are_read() {
+        let mut reply = field(FieldType::Namespace, b"test");
+        reply.extend(field(FieldType::Table, b"users"));
+        reply.extend(field(FieldType::DigestRipe, &[7; 20]));
+        reply.extend(field(FieldType::BValArray, &5u64.to_le_bytes()));
+
+        let fields = parse(&reply, 4).await.expect("a well-formed row");
+        assert_eq!(fields.key.namespace, "test");
+        assert_eq!(fields.key.set_name, "users");
+        assert_eq!(fields.key.digest, [7; 20]);
+        assert_eq!(fields.bval, Some(5));
+    }
+
+    /// The fields of a row, damaged in every small way and read with the
+    /// count they have and with one more: the fields or an error.
+    #[aerospike_macro::test]
+    async fn any_fields_are_read_or_refused() {
+        let mut key = vec![1];
+        key.extend(7i64.to_be_bytes());
+        let mut reply = field(FieldType::Namespace, b"test");
+        reply.extend(field(FieldType::Table, b"users"));
+        reply.extend(field(FieldType::DigestRipe, &[7; 20]));
+        reply.extend(field(FieldType::Key, &key));
+        reply.extend(field(FieldType::BValArray, &5u64.to_le_bytes()));
+        reply.extend(field(FieldType::Lut, &6u64.to_be_bytes()));
+        reply.extend(field(FieldType::RecordVersion, &[9, 0, 0, 0, 0, 0, 0]));
+        // The server's explanation of a failure: {1: 7}.
+        reply.extend(field(FieldType::ErrorMessage, &[0x81, 0x01, 0x07]));
+        let fields = parse(&reply, 8).await.expect("the sample is read");
+        assert_eq!(fields.key.user_key, Some(crate::Value::Int(7)));
+        assert_eq!((fields.last_update_time, fields.version), (6, Some(9)));
+        assert_eq!(fields.error_detail.map(|detail| detail.sub_code), Some(7));
+
+        for damaged in crate::mangle::mangled(&reply) {
+            for field_count in [8, 9] {
+                let _ = parse(&damaged, field_count).await;
+            }
+        }
+    }
+
+    #[aerospike_macro::test]
+    async fn a_field_shorter_than_its_header_is_an_error() {
+        // A field of no length: the length counts the type byte.
+        assert!(is_bad_response(&parse(&[0, 0, 0, 0, FieldType::Namespace as u8], 1).await));
+        // A key field with no particle type.
+        assert!(is_bad_response(&parse(&field(FieldType::Key, &[]), 1).await));
+        // More fields declared than the reply holds.
+        assert!(is_bad_response(&parse(&field(FieldType::Namespace, b"test"), 2).await));
+    }
+
+    #[aerospike_macro::test]
+    async fn a_digest_of_another_length_is_an_error() {
+        for len in [0, 1, 19, 21, 40] {
+            let reply = field(FieldType::DigestRipe, &vec![7; len]);
+            assert!(is_bad_response(&parse(&reply, 1).await), "a digest of {len} bytes");
+            // The same rule for a Top-K row, which reads its fields itself.
+            assert!(super::digest_of(&vec![7; len]).is_err(), "a digest of {len} bytes");
+        }
+        assert_eq!(super::digest_of(&[7; 20]).unwrap(), [7; 20]);
     }
 }
 

@@ -17,10 +17,11 @@ pub mod batch_executor;
 #[cfg(test)]
 mod encode_tests;
 pub mod hook;
+pub mod row_rules;
 pub use hook::BatchHook;
 pub mod batch_record;
 
-use crate::commands::buffer::{FIELD_HEADER_SIZE, OPERATION_HEADER_SIZE};
+use crate::commands::buffer::{Buffer, FIELD_HEADER_SIZE, OPERATION_HEADER_SIZE};
 use crate::expressions::Expression;
 use crate::msgpack::encoder;
 use crate::operations::Operation;
@@ -510,12 +511,15 @@ impl BatchOperation {
                 }
 
                 if let Bins::Some(bin_names) = bins {
+                    Buffer::count_u16(bin_names.len(), "bins")?;
                     for bin in bin_names {
-                        size += bin.len() + OPERATION_HEADER_SIZE as usize;
+                        size += usize::from(Buffer::bin_name_len(bin)?)
+                            + OPERATION_HEADER_SIZE as usize;
                     }
                 }
 
                 if let Some(ops) = ops {
+                    Buffer::count_u16(ops.len(), "operations")?;
                     for op in ops.iter() {
                         if op.is_write() {
                             return Err(Error::client_error(
@@ -550,6 +554,7 @@ impl BatchOperation {
 
                 let mut has_write = false;
 
+                Buffer::count_u16(ops.len(), "operations")?;
                 for op in ops.iter() {
                     if op.is_write() {
                         has_write = true;
@@ -806,6 +811,11 @@ impl BatchOperation {
     /// Record this row's failure, see [`BatchRecord::set_error`].
     pub(crate) fn set_error(&mut self, error: Error) {
         self.record_mut().set_error(error);
+    }
+
+    /// Whether the row has its outcome, see [`BatchRecord::has_outcome`].
+    pub(crate) const fn has_outcome(&self) -> bool {
+        self.batch_record().has_outcome()
     }
 
     /// Stamp this row with a command-level failure if the server never

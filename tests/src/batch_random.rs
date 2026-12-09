@@ -596,6 +596,10 @@ async fn arc_node_refcounts_return_to_baseline_after_many_random_batches() {
             })
             .collect();
         let mut policy = BatchPolicy::default();
+        // This test counts references, not time: on a node that other
+        // tests keep busy a batch can take longer than the second the
+        // default policy gives it.
+        policy.base_policy.total_timeout = 10_000;
         policy.base_policy.replica = if r.chance(2) {
             Replica::Master
         } else {

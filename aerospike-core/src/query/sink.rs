@@ -19,7 +19,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 
 use crate::errors::{Error, Result};
-use crate::query::{PartitionFilter, Recordset, TrackerShared};
+use crate::query::recordset::RecordQueue;
+use crate::query::{PartitionFilter, TrackerShared};
 use crate::Record;
 
 /// The user closure of [`Client::query_foreach`](crate::Client::query_foreach).
@@ -42,7 +43,7 @@ pub type QueryCallback = Box<dyn Fn(Result<Record>) -> BoxFuture<'static, bool> 
 pub enum QuerySink {
     /// Buffered delivery: records flow through the recordset's channel and
     /// the resume cursor is committed at the consumer edge.
-    Channel(Arc<Recordset>),
+    Channel(Arc<RecordQueue>),
     /// Inline delivery: the callback runs on the node task and the resume
     /// cursor commits the moment its future resolves — delivery and commit
     /// are atomic, so this mode is exactly-once by construction.
@@ -107,6 +108,8 @@ impl QuerySink {
     /// invokes the callback inline (a `false` return aborts, as for records).
     /// Stream-termination "errors" are internal signals — a cancelled or
     /// aborted stream reporting its own teardown — and are not delivered.
+    /// Neither is any error once the callback has stopped the query: it is
+    /// not called again.
     pub(crate) async fn err(&self, e: Error) {
         if matches!(e.kind(), crate::ErrorKind::StreamTerminated) {
             return;
@@ -114,7 +117,10 @@ impl QuerySink {
         match self {
             QuerySink::Channel(rs) => rs.err(e).await,
             QuerySink::Callback(ctx) => {
-                if !(ctx.callback)(Err(e)).await {
+                if !ctx.active.load(Ordering::Relaxed) {
+                    return;
+                }
+                if !ctx.call(Err(e)).await {
                     ctx.active.store(false, Ordering::Relaxed);
                 }
             }
@@ -127,10 +133,43 @@ impl QuerySink {
     /// the callback receives the original.
     pub(crate) async fn fatal(&self, e: Error) {
         if let QuerySink::Callback(ctx) = self {
+            // A query its caller stopped ends without an error: what a node
+            // answers after that is not the end of the query.
+            if !ctx.active.load(Ordering::Relaxed) {
+                return;
+            }
             let copy = Error::client_error(e.to_string());
             ctx.terminal.lock().get_or_insert(copy);
         }
         self.err(e).await;
+    }
+
+    /// The task that read a node's answer died: a panic, in the callback of
+    /// the caller or in the client. In callback mode the error is what
+    /// [`QueryHandle::wait`] reports and the callback is not called with
+    /// it: it may be the one that panicked. Tokio only: async-std passes
+    /// the panic of a task on to the one that waits for it.
+    #[cfg(feature = "rt-tokio")]
+    pub(crate) async fn task_died(&self, e: Error) {
+        match self {
+            QuerySink::Channel(_) => self.fatal(e).await,
+            QuerySink::Callback(ctx) => {
+                ctx.terminal.lock().get_or_insert(e);
+                ctx.active.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Stops the query when the callback panics, where it is called or where it
+/// is awaited: the unwinding drops this.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(false, Ordering::Relaxed);
+        }
     }
 }
 
@@ -146,6 +185,14 @@ pub struct CallbackCtx {
 }
 
 impl CallbackCtx {
+    /// Calls the callback of the caller. One that panics has stopped its
+    /// query at that moment: no task calls it again, with a record of
+    /// another node or with an error.
+    pub(crate) async fn call(&self, row: Result<crate::Record>) -> bool {
+        let _stop = StopOnPanic(&self.active);
+        (self.callback)(row).await
+    }
+
     pub(crate) fn new(callback: QueryCallback, tracker: Arc<TrackerShared>) -> Self {
         CallbackCtx {
             callback,

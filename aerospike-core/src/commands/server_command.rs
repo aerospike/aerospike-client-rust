@@ -120,6 +120,12 @@ impl Command for ServerCommand<'_> {
         true
     }
 
+    /// A background query changes records: a request that was sent and not
+    /// answered may have started the job.
+    fn is_write(&self) -> bool {
+        true
+    }
+
     fn can_recover_connection(&mut self) -> bool {
         false
     }
@@ -134,7 +140,7 @@ impl Command for ServerCommand<'_> {
             conn.set_limit_header(8)?;
             conn.read_buffer(8).await?;
 
-            let proto = conn.buffer().read_u64(Some(0));
+            let proto = conn.buffer().read_u64(Some(0))?;
             let msg_type = ((proto >> 48) & 0xFF) as u8;
             let size = (proto & 0x0000_FFFF_FFFF_FFFF) as usize;
 
@@ -147,7 +153,7 @@ impl Command for ServerCommand<'_> {
 
                 // Read the 8-byte uncompressed size
                 conn.read_buffer(8).await?;
-                let uncompressed_size = conn.buffer().read_u64(Some(0)) as usize;
+                let uncompressed_size = conn.buffer().read_u64(Some(0))? as usize;
                 if uncompressed_size > crate::commands::buffer::MAX_BUFFER_SIZE {
                     return Err(Error::bad_response(format!(
                         "declared uncompressed size {uncompressed_size} exceeds the buffer limit"
@@ -221,7 +227,7 @@ impl ServerCommand<'_> {
             conn.read_buffer(buffer::MSG_REMAINING_HEADER_SIZE as usize)
                 .await?;
 
-            let result_code = ResultCode::from(conn.buffer().read_u8(Some(5)));
+            let result_code = ResultCode::from(conn.buffer().read_u8(Some(5))?);
 
             // A background query/scan returns KEY_NOT_FOUND when the set does
             // not exist on this node. That is "set absent", not a failure of
@@ -230,18 +236,18 @@ impl ServerCommand<'_> {
                 return Ok(false);
             }
 
-            let info3 = conn.buffer().read_u8(Some(3));
+            let info3 = conn.buffer().read_u8(Some(3))?;
 
             if result_code != ResultCode::Ok {
                 // The failure's explanation (field 45) rides in this same
                 // message, end marker or not: walk the field section before
                 // failing the job. The caller drains what follows.
-                conn.buffer().skip(6);
-                let _ = conn.buffer().read_u32(None); // generation
-                let _ = conn.buffer().read_u32(None); // expiration
-                conn.buffer().skip(4);
-                let field_count = conn.buffer().read_u16(None) as usize;
-                let _ = conn.buffer().read_u16(None); // op count
+                conn.buffer().skip(6)?;
+                let _ = conn.buffer().read_u32(None)?; // generation
+                let _ = conn.buffer().read_u32(None)?; // expiration
+                conn.buffer().skip(4)?;
+                let field_count = conn.buffer().read_u16(None)? as usize;
+                let _ = conn.buffer().read_u16(None)?; // op count
                 // A malformed field section must not mask the server's result
                 // code; the caller drains the message by size either way.
                 let error_detail = StreamCommand::parse_key_and_version(conn, field_count)
@@ -261,37 +267,37 @@ impl ServerCommand<'_> {
             }
 
             // Skip past remaining header fields
-            conn.buffer().skip(6);
-            conn.buffer().read_u32(None); // generation
-            conn.buffer().read_u32(None); // expiration
-            conn.buffer().skip(4);
-            let field_count = conn.buffer().read_u16(None) as usize;
-            let op_count = conn.buffer().read_u16(None) as usize;
+            conn.buffer().skip(6)?;
+            conn.buffer().read_u32(None)?; // generation
+            conn.buffer().read_u32(None)?; // expiration
+            conn.buffer().skip(4)?;
+            let field_count = conn.buffer().read_u16(None)? as usize;
+            let op_count = conn.buffer().read_u16(None)? as usize;
 
             // Skip fields
             for _ in 0..field_count {
                 conn.read_buffer(4).await?;
-                let field_len = conn.buffer().read_u32(None) as usize;
+                let field_len = conn.buffer().read_u32(None)? as usize;
                 conn.read_buffer(field_len).await?;
-                conn.buffer().skip(field_len);
+                conn.buffer().skip(field_len)?;
             }
 
             // Skip operations
             for _ in 0..op_count {
                 conn.read_buffer(8).await?;
-                let op_size = conn.buffer().read_u32(None) as usize;
-                conn.buffer().skip(1); // op type
-                conn.buffer().skip(1); // particle type
-                conn.buffer().skip(1); // version
-                let name_size = conn.buffer().read_u8(None) as usize;
+                let op_size = conn.buffer().read_u32(None)? as usize;
+                conn.buffer().skip(1)?; // op type
+                conn.buffer().skip(1)?; // particle type
+                conn.buffer().skip(1)?; // version
+                let name_size = conn.buffer().read_u8(None)? as usize;
                 conn.read_buffer(name_size).await?;
-                conn.buffer().skip(name_size);
+                conn.buffer().skip(name_size)?;
                 let particle_bytes_size = op_size
                     .checked_sub(4 + name_size)
                     .ok_or_else(|| Error::bad_response("operation shorter than its header"))?;
                 if particle_bytes_size > 0 {
                     conn.read_buffer(particle_bytes_size).await?;
-                    conn.buffer().skip(particle_bytes_size);
+                    conn.buffer().skip(particle_bytes_size)?;
                 }
             }
         }

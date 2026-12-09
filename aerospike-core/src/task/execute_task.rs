@@ -188,7 +188,7 @@ impl ExecuteTask {
     }
 
     fn build_command(version: &Version, scan: bool, task_id: u64) -> String {
-        let id_key = if version >= &Version::new(8, 1, 0, 0) {
+        let id_key = if version.takes_info_commands_of_8_1() {
             "id"
         } else {
             "trid"
@@ -265,5 +265,33 @@ impl Task for ExecuteTask {
         }
 
         Ok(Status::Complete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExecuteTask;
+    use crate::Version;
+
+    /// The command that asks a node for a background job follows the node's
+    /// version: `query-show` for scans and queries from 6.0 on, one command
+    /// per kind from 5.7 on, the job monitor before; the job is named `id`
+    /// from 8.1 on and `trid` before.
+    #[test]
+    fn the_job_status_command_has_the_form_the_node_knows() {
+        let command = |version: Version, scan| ExecuteTask::build_command(&version, scan, 7);
+        let last = u64::MAX;
+        for scan in [false, true] {
+            let module = if scan { "scan" } else { "query" };
+            assert_eq!(command(Version::new(8, 1, 0, 0), scan), "query-show:id=7");
+            assert_eq!(command(Version::new(8, 0, last, last), scan), "query-show:trid=7");
+            assert_eq!(command(Version::new(6, 0, 0, 0), scan), "query-show:trid=7");
+            assert_eq!(command(Version::new(5, last, last, last), scan), format!("{module}-show:trid=7"));
+            assert_eq!(command(Version::new(5, 7, 0, 0), scan), format!("{module}-show:trid=7"));
+            assert_eq!(
+                command(Version::new(5, 6, last, last), scan),
+                format!("jobs:module={module};cmd=get-job;trid=7")
+            );
+        }
     }
 }

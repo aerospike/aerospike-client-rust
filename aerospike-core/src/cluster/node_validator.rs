@@ -17,6 +17,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::str;
 use std::vec::Vec;
 
+use aerospike_rt::net::TcpStream;
 use aerospike_rt::time::{Duration, Instant};
 use futures::future::Either;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -24,7 +25,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use crate::cluster::version_parser::{Version, VersionParser};
 use crate::cluster::Cluster;
 use crate::commands::Message;
-use crate::discovery::{Endpoint, SourceList};
+use crate::discovery::{Endpoint, SourceList, TranslationMissMode};
 use crate::errors::{Error, Result};
 use crate::net::{Connection, Host};
 use crate::policy::{AdminPolicy, ClientPolicy};
@@ -76,8 +77,28 @@ pub struct NodeValidator {
 /// address is started beside it. Long enough that a healthy address has
 /// answered, so a host whose first address is up makes one connect, and
 /// short enough that an address that swallows the connect does not hold a
-/// new node back for a connect timeout.
+/// new node back for a connect timeout. A seed's addresses are this far
+/// apart; a peer's are [`peer_stagger`] apart, which is never more.
 pub const STAGGER_DELAY: Duration = Duration::from_millis(250);
+
+/// The least a peer's addresses are apart, however many there are.
+pub const STAGGER_DELAY_MIN: Duration = Duration::from_millis(100);
+
+/// How far apart the connects to a peer's `addresses` are started, so that
+/// each of them is started inside the time the peer has: that time over the
+/// number of addresses, no less than [`STAGGER_DELAY_MIN`] and no more than
+/// [`STAGGER_DELAY`]. The time is the tend interval, or the connect timeout
+/// when one is set (`connect_timeout` is not 0) and is shorter. Both are in
+/// milliseconds.
+pub fn peer_stagger(addresses: usize, connect_timeout: u32, tend_interval: u32) -> Duration {
+    let budget = if connect_timeout > 0 {
+        connect_timeout.min(tend_interval)
+    } else {
+        tend_interval
+    };
+    let count = u32::try_from(addresses).unwrap_or(u32::MAX).max(1);
+    Duration::from_millis(u64::from(budget / count)).clamp(STAGGER_DELAY_MIN, STAGGER_DELAY)
+}
 
 /// Normalizes a `cluster-name` info value: a server without a configured
 /// cluster name answers `null` (or nothing), which is "no name", not a name.
@@ -85,6 +106,26 @@ pub fn normalize_cluster_name(raw: Option<&String>) -> Option<String> {
     raw.map(|s| s.trim())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
         .map(str::to_owned)
+}
+
+/// The error for a reply that should hold the node's name and does not.
+///
+/// A server that refuses the client answers the whole request with one
+/// line, `ERROR:<code>:<message>`, whatever was asked: a server with
+/// security on says `ERROR:80:not authenticated` to a client that has not
+/// logged in. That line is the cause, and it is reported with its code. Any
+/// other reply is that of a node with no name.
+pub fn no_node_name(info_map: &indexmap::IndexMap<String, String>) -> Error {
+    let refusal = match info_map.first() {
+        Some((line, value)) if info_map.len() == 1 && value.is_empty() => Some(line),
+        _ => None,
+    };
+    match refusal {
+        Some(line) if line.starts_with("ERROR") || line.starts_with("FAIL") => {
+            Error::info_command_failure("The node refused the client", line)
+        }
+        _ => Error::invalid_node("Missing node name".to_string()),
+    }
 }
 
 // Generates a node validator
@@ -127,12 +168,23 @@ impl NodeValidator {
     /// address ahead of the live one would hold a new node back for that
     /// long, and the tend with it. The addresses are connected in turn a
     /// short step apart ([`connect_first`]), the one that validated last
-    /// time first, and the first that connects is validated. For a peer the
-    /// connects end by the tend interval, so one host cannot hold the tend
-    /// for longer; a seed has no such bound, since nothing waits behind it
-    /// but the caller. Mirrors the Java client's `validateNode` and
-    /// `seedNode`.
-    pub async fn validate_node(&mut self, cluster: &Cluster, host: &Host) -> Result<()> {
+    /// time first, and the first that connects is validated on that
+    /// connection. A peer's addresses are [`peer_stagger`] apart, a seed's
+    /// [`STAGGER_DELAY`].
+    ///
+    /// `in_tend` says the tend waits on this call: the connects and the
+    /// validation after them then end by the tend interval, with one address
+    /// as with several, so one host cannot hold the tend for longer. A seed,
+    /// a peer found while seeding and a peer retried off the tend have no
+    /// such bound: nothing waits behind them but the caller or a background
+    /// task, and a peer that needs longer than the tend interval still
+    /// joins. Mirrors the Java client's `validateNode` and `seedNode`.
+    pub async fn validate_node(
+        &mut self,
+        cluster: &Cluster,
+        host: &Host,
+        in_tend: bool,
+    ) -> Result<()> {
         self.resolve_aliases(host)
             .await
             .map_err(|e| e.chain_error("Failed to resolve host aliases"))?;
@@ -143,24 +195,48 @@ impl NodeValidator {
         let staggered = count > 1;
         let timeout = self.client_policy.connect_timeout();
         let tend_interval = Duration::from_millis(u64::from(self.client_policy.tend_interval));
-        let deadline = (staggered && !self.seed).then(|| Instant::now() + tend_interval);
+        let deadline = in_tend.then(|| Instant::now() + tend_interval);
+        let stagger = if self.seed {
+            STAGGER_DELAY
+        } else {
+            peer_stagger(
+                count,
+                self.client_policy.connect_timeout,
+                self.client_policy.tend_interval,
+            )
+        };
 
         let mut last_err = None;
         loop {
-            let alias = if staggered {
-                let connected =
-                    connect_first(&mut remaining, timeout, deadline, STAGGER_DELAY, probe).await;
-                match connected {
-                    Some(alias) => alias,
+            let (alias, connected) = if staggered {
+                match connect_first(&mut remaining, timeout, deadline, stagger, probe).await {
+                    Some((alias, stream)) => (alias, Some(stream)),
                     None => break,
                 }
             } else if remaining.is_empty() {
                 break;
             } else {
-                remaining.remove(0)
+                (remaining.remove(0), None)
             };
 
-            match self.validate_alias(cluster, &alias).await {
+            // The connect that completed is the connection the node is
+            // validated on. In the tend, the validation has what is left of
+            // the tend interval, as the connects had; at a single address,
+            // the connect is part of the validation and has that time too.
+            let validation = self.validate_alias(cluster, &alias, connected);
+            let validated = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    aerospike_rt::timeout(left, validation).await.unwrap_or_else(|_| {
+                        Err(Error::timeout(format!(
+                            "Validation of {alias} did not finish within tend interval {}ms",
+                            tend_interval.as_millis()
+                        )))
+                    })
+                }
+                None => validation.await,
+            };
+            match validated {
                 Ok(()) => {
                     promote_alias(&mut self.aliases, &alias);
                     self.set_hostname(host, &alias);
@@ -199,7 +275,7 @@ impl NodeValidator {
         limit: Duration,
     ) -> Result<()> {
         self.aliases = vec![alias.clone()];
-        match aerospike_rt::timeout(limit, self.validate_alias(cluster, alias)).await {
+        match aerospike_rt::timeout(limit, self.validate_alias(cluster, alias, None)).await {
             Ok(result) => result?,
             Err(_) => {
                 return Err(Error::timeout(format!(
@@ -248,18 +324,26 @@ impl NodeValidator {
         }
     }
 
-    async fn validate_alias(&mut self, cluster: &Cluster, alias: &Host) -> Result<()> {
+    /// Validates the node at `alias`, on `connected` when the TCP connection
+    /// to it is already made.
+    async fn validate_alias(
+        &mut self,
+        cluster: &Cluster,
+        alias: &Host,
+        connected: Option<TcpStream>,
+    ) -> Result<()> {
         // `for_login_only` keeps exactly one connection encrypted: this one,
         // which carries the credential exchange. Java does the same in
         // `NodeValidator.validateAddress` before handing off to `SwitchClear`.
         let login_only = self.client_policy.login_only_active();
+        let login = cluster.login();
         let (mut conn, session) = if login_only {
-            Connection::open_tls_login(alias, &self.client_policy, cluster.hashed_pass().as_ref())
+            Connection::open_tls_login(alias, &self.client_policy, login.as_ref(), connected)
                 .await
                 .map_err(Error::from)?
         } else {
             (
-                Connection::new(alias, &self.client_policy, cluster.hashed_pass().as_ref()).await?,
+                Connection::new_on(alias, &self.client_policy, login.as_ref(), connected).await?,
                 None,
             )
         };
@@ -288,9 +372,16 @@ impl NodeValidator {
         // the alternate address list must contain the node itself, or it has
         // no alternate access address and cannot be used (Java's
         // `validateAlternateAddress`).
+        //
+        // Under a strict miss mode a seed is asked as well: its own address
+        // must have a translation, as a peer's must (Java's `strictSeed`).
+        // Not after a login-only switch, where the address the node is used
+        // on was translated already.
+        let strict_seed = self.detect_load_balancer
+            && cluster.translation_on_miss == TranslationMissMode::Strict;
         let detect = self.detect_load_balancer && !host_is_loopback(alias);
         let alternate = self.client_policy.use_services_alternate;
-        let address_command: Option<&'static str> = if detect || alternate {
+        let address_command: Option<&'static str> = if detect || alternate || strict_seed {
             Some(cluster.client_policy.load().service_string())
         } else {
             None
@@ -334,7 +425,7 @@ impl NodeValidator {
         drop(conn);
 
         match info_map.get("node") {
-            None => return Err(Error::invalid_node(String::from("Missing node name"))),
+            None => return Err(no_node_name(&info_map)),
             Some(node_name) => self.name.clone_from(node_name),
         }
 
@@ -385,23 +476,30 @@ impl NodeValidator {
 
         self.address = alias.address();
 
-        if let Some(build) = info_map.get("build") {
-            let version = VersionParser::new(build).parse()?;
-            // Mirror Java `setFeatures`: reject servers older than 4.9.0.3,
-            // which is the minimum required for partition scans. Newer
-            // features (query-show, batch-any, partition-query, app-id,
-            // …) gracefully degrade — they're checked lazily through
-            // `Version::supports_*()` at call time, so no separate feature
-            // bitset is maintained.
-            if !version.supports_partition_scan() {
-                return Err(Error::invalid_node(format!(
-                    "Node {} {} version {build} < 4.9.0.3. \
-                     This client requires server version >= 4.9.0.3",
-                    self.name, alias
-                )));
-            }
-            self.version = version;
+        // A node that does not say which build it runs is not let in: its
+        // version would read as 0.0.0.0, which is below the minimum and is
+        // sent the commands of servers before 8.1.
+        let Some(build) = info_map.get("build") else {
+            return Err(Error::invalid_node(format!(
+                "Node {} {} did not report its build",
+                self.name, alias
+            )));
+        };
+        let version = VersionParser::new(build).parse()?;
+        // Mirror Java `setFeatures`: reject servers older than 4.9.0.3,
+        // which is the minimum required for partition scans. Newer
+        // features (query-show, batch-any, partition-query, app-id,
+        // …) gracefully degrade — they're checked lazily through
+        // `Version::supports_*()` at call time, so no separate feature
+        // bitset is maintained.
+        if !version.supports_partition_scan() {
+            return Err(Error::invalid_node(format!(
+                "Node {} {} version {build} < 4.9.0.3. \
+                 This client requires server version >= 4.9.0.3",
+                self.name, alias
+            )));
         }
+        self.version = version;
 
         let service_response = address_command
             .and_then(|cmd| info_map.get(cmd))
@@ -439,9 +537,15 @@ impl NodeValidator {
         // and the seed isn't listed in the service response, the seed is
         // probably an LB. Replace `self.aliases` with the first reachable
         // real backend. Mirrors Java's `setAddress`.
-        if detect {
-            if let Some(s) = service_response {
-                self.maybe_swap_lb_address(cluster, alias, s).await;
+        //
+        // A strict seed that is not looked at for a load balancer (a
+        // loopback one) still has its own addresses translated: with a
+        // mapping for none of them it is not used.
+        if let Some(s) = service_response {
+            if detect {
+                self.maybe_swap_lb_address(cluster, alias, s).await?;
+            } else if strict_seed {
+                self.translate_own_addresses(cluster, alias, s)?;
             }
         }
 
@@ -488,7 +592,7 @@ impl NodeValidator {
                 let host = match cluster.translate_endpoint(&endpoint) {
                     Ok(host) => host,
                     Err(e) => {
-                        debug!("for_login_only: {e}");
+                        Self::log_untranslated("for_login_only", &e);
                         continue;
                     }
                 };
@@ -537,11 +641,28 @@ impl NodeValidator {
         }
     }
 
-    async fn maybe_swap_lb_address(&mut self, cluster: &Cluster, seed: &Host, raw: &str) {
-        // Parse the service response into Hosts, translating each at the
-        // same time so seed comparison happens on post-translation values
-        // (matches Java). A strict miss drops the address.
+    /// Logs an address of the node that was left untranslated. A strict
+    /// miss is the policy at work; anything else is the translator failing,
+    /// which the application has to see.
+    fn log_untranslated(what: &str, error: &Error) {
+        if matches!(error.kind(), crate::errors::ErrorKind::TranslationMiss) {
+            debug!("{what}: {error}");
+        } else {
+            warn!("{what}: {error}");
+        }
+    }
+
+    /// Translates the addresses the node advertises for itself (`raw`, the
+    /// answer to the service command). A strict miss leaves the address out.
+    /// Java's `translateHosts`.
+    ///
+    /// # Errors
+    ///
+    /// The first miss, when a mapping was found for no address: the node
+    /// cannot be used.
+    fn translate_own_addresses(&self, cluster: &Cluster, seed: &Host, raw: &str) -> Result<Vec<Host>> {
         let mut real_hosts: Vec<Host> = Vec::new();
+        let mut miss: Option<Error> = None;
         for entry in raw.split(';') {
             if entry.trim().is_empty() {
                 continue;
@@ -563,17 +684,33 @@ impl NodeValidator {
                 );
                 match cluster.translate_endpoint(&endpoint) {
                     Ok(host) => real_hosts.push(host),
-                    Err(e) => debug!("LB-detect: {e}"),
+                    Err(e) => {
+                        Self::log_untranslated("LB-detect", &e);
+                        miss.get_or_insert(e);
+                    }
                 }
             }
         }
+        match miss {
+            Some(miss) if real_hosts.is_empty() => Err(miss),
+            _ => Ok(real_hosts),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// A strict miss on every address the seed advertises for itself.
+    async fn maybe_swap_lb_address(&mut self, cluster: &Cluster, seed: &Host, raw: &str) -> Result<()> {
+        // The service response as Hosts, translated, so seed comparison
+        // happens on post-translation values (matches Java).
+        let real_hosts = self.translate_own_addresses(cluster, seed, raw)?;
 
         // Seed found in the response — not an LB. Nothing to do.
         if real_hosts
             .iter()
             .any(|h| h.name == seed.name && h.port == seed.port)
         {
-            return;
+            return Ok(());
         }
 
         // Seed missing → LB. Find the first real host that accepts a
@@ -594,7 +731,7 @@ impl NodeValidator {
                 if let Ok(mut probe) = Connection::new(
                     &real_alias,
                     &self.client_policy,
-                    cluster.hashed_pass().as_ref(),
+                    cluster.login().as_ref(),
                 )
                 .await
                 {
@@ -603,7 +740,7 @@ impl NodeValidator {
                     info!("Seed {seed} is a load balancer; using real host {real_alias}");
                     self.aliases = vec![real_alias.clone()];
                     self.address = real_alias.address();
-                    return;
+                    return Ok(());
                 }
             }
         }
@@ -612,6 +749,7 @@ impl NodeValidator {
             "Seed {seed} appears to be a load balancer but no real host was reachable; \
              using the original seed address"
         );
+        Ok(())
     }
 }
 
@@ -642,20 +780,18 @@ fn prefer_address(mut addresses: Vec<Host>, preferred: Option<&str>) -> Vec<Host
     addresses
 }
 
-/// A bare TCP connect to an address, dropped as soon as it is made: whether
-/// the address is there to be validated.
-async fn probe(address: Host) -> std::io::Result<()> {
+/// A bare TCP connect to an address. The one that completes first is the
+/// connection the node is validated on; the others are dropped.
+async fn probe(address: Host) -> std::io::Result<TcpStream> {
     let ip: IpAddr = address
         .name
         .parse()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    aerospike_rt::net::TcpStream::connect(SocketAddr::new(ip, address.port))
-        .await
-        .map(drop)
+    TcpStream::connect(SocketAddr::new(ip, address.port)).await
 }
 
-/// Returns the first of `addresses` whose connect completes, or `None` when
-/// every connect fails or times out.
+/// Returns the first of `addresses` whose connect completes, with what the
+/// connect made, or `None` when every connect fails or times out.
 ///
 /// Connects are started one at a time in list order: the next one when
 /// `stagger` has passed since the last was started, or at once when an
@@ -667,16 +803,16 @@ async fn probe(address: Host) -> std::io::Result<()> {
 /// The returned address and the addresses whose connect failed are removed
 /// from the list; one still connecting stays, so a caller whose validation
 /// of the returned address fails can call again for the rest.
-pub async fn connect_first<C, F>(
+pub async fn connect_first<C, F, T>(
     addresses: &mut Vec<Host>,
     timeout: Duration,
     deadline: Option<Instant>,
     stagger: Duration,
     connect: C,
-) -> Option<Host>
+) -> Option<(Host, T)>
 where
     C: Fn(Host) -> F,
-    F: Future<Output = std::io::Result<()>>,
+    F: Future<Output = std::io::Result<T>>,
 {
     let mut pending = FuturesUnordered::new();
     let mut started: Vec<Host> = Vec::new();
@@ -695,7 +831,10 @@ where
             let attempt = connect(address.clone());
             started.push(address.clone());
             pending.push(async move {
-                let connected = matches!(aerospike_rt::timeout(limit, attempt).await, Ok(Ok(())));
+                let connected = match aerospike_rt::timeout(limit, attempt).await {
+                    Ok(Ok(connected)) => Some(connected),
+                    _ => None,
+                };
                 (address, connected)
             });
             start_at = now + stagger;
@@ -725,8 +864,8 @@ where
 
         if let Some((address, connected)) = completed {
             addresses.retain(|a| *a != address);
-            if connected {
-                return Some(address);
+            if let Some(connected) = connected {
+                return Some((address, connected));
             }
             debug!("Address {address} failed to connect");
             // A failed connect lets the next one start at once.
@@ -914,8 +1053,37 @@ mod connect_first_tests {
             let took = begin.elapsed();
             let left = list.into_iter().map(|h| h.name).collect();
             let started = started.lock().unwrap().clone();
-            (first.map(|h| h.name), left, started, took)
+            (first.map(|(h, ())| h.name), left, started, took)
         })
+    }
+
+    /// A peer's addresses are the time it has over their number apart,
+    /// between 100 and 250 ms. The time is the tend interval, or a connect
+    /// timeout that is set and shorter.
+    #[test]
+    fn a_peers_addresses_are_its_budget_over_their_number_apart() {
+        use super::peer_stagger;
+        let ms = |addresses, connect_timeout, tend_interval| {
+            peer_stagger(addresses, connect_timeout, tend_interval).as_millis()
+        };
+        // Tend interval 1 s, no connect timeout: 250 ms up to four
+        // addresses, then the interval shared out, never under 100 ms.
+        assert_eq!(ms(2, 0, 1000), 250);
+        assert_eq!(ms(4, 0, 1000), 250);
+        assert_eq!(ms(5, 0, 1000), 200);
+        assert_eq!(ms(8, 0, 1000), 125);
+        assert_eq!(ms(10, 0, 1000), 100);
+        assert_eq!(ms(50, 0, 1000), 100);
+        // A connect timeout that is shorter than the tend interval is the
+        // budget; a longer one is not.
+        assert_eq!(ms(3, 600, 1000), 200);
+        assert_eq!(ms(3, 5000, 1000), 250);
+        assert_eq!(ms(5, 5000, 1000), 200);
+        assert_eq!(ms(2, 150, 1000), 100);
+        // A long tend interval does not stretch the step.
+        assert_eq!(ms(3, 0, 10_000), 250);
+        assert_eq!(ms(1, 0, 1000), 250);
+        assert_eq!(ms(0, 0, 1000), 250);
     }
 
     #[test]
@@ -991,5 +1159,55 @@ mod connect_first_tests {
         assert_eq!(started.len(), 2, "the third was due after the deadline: {started:?}");
         assert_eq!(left, vec!["c"], "an address never dialled is not a failed one");
         assert!(took >= deadline && took < deadline * 3, "the deadline, not {TIMEOUT:?}: {took:?}");
+    }
+}
+
+#[cfg(test)]
+mod no_node_name_tests {
+    use super::no_node_name;
+    use crate::errors::ErrorKind;
+    use crate::ResultCode;
+    use indexmap::IndexMap;
+
+    fn reply(lines: &[(&str, &str)]) -> IndexMap<String, String> {
+        lines
+            .iter()
+            .map(|(command, value)| ((*command).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    /// A server with security on answers a client that has not logged in
+    /// with one line in place of every answer. The error carries its code
+    /// and its text. (It was "Missing node name", which names no cause.)
+    #[test]
+    fn a_refusal_is_reported_with_the_servers_code_and_text() {
+        let err = no_node_name(&reply(&[("ERROR:80:not authenticated", "")]));
+        assert!(err.matches(&[ResultCode::NotAuthenticated]), "{err:?}");
+        assert_eq!(err.result_code(), 80, "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("not authenticated"), "{text}");
+        assert!(text.contains("refused the client"), "{text}");
+
+        // A refusal with no code is a server error with the server's text.
+        let err = no_node_name(&reply(&[("ERROR::role violation", "")]));
+        assert!(matches!(err.kind(), ErrorKind::Server { .. }), "{err:?}");
+        assert!(err.to_string().contains("role violation"), "{err}");
+    }
+
+    /// A reply that answers other commands and not `node` is a node with
+    /// no name, whatever the answers say.
+    #[test]
+    fn a_reply_with_no_name_and_no_refusal_is_a_node_with_no_name() {
+        for lines in [
+            &[][..],
+            &[("build", "8.1.0.0")][..],
+            &[("build", "8.1.0.0"), ("ERROR:80:not authenticated", "")][..],
+            &[("ERROR", "a value")][..],
+            &[("partition-generation", "")][..],
+        ] {
+            let err = no_node_name(&reply(lines));
+            assert!(matches!(err.kind(), ErrorKind::InvalidNode), "{lines:?}: {err:?}");
+            assert!(err.to_string().contains("Missing node name"), "{lines:?}: {err}");
+        }
     }
 }

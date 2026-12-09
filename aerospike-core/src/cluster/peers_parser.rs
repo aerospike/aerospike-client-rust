@@ -364,4 +364,35 @@ mod tests {
         assert!(PeersParser::new(":").read_addr_tuple().is_err());
         assert!(PeersParser::new("foo:").read_addr_tuple().is_err());
     }
+
+    /// Every string over the characters the grammar is made of, up to eight
+    /// of them after a good head: an error or a list, never a panic or a
+    /// loop, and a list never holds a host with no name.
+    #[test]
+    fn any_reply_is_parsed_or_refused() {
+        const ALPHABET: [char; 6] = ['[', ']', ',', ':', '1', 'a'];
+        const LENGTH: u32 = 8;
+        let mut parsed = 0u32;
+        for head in ["", "7,3000,", "7,3000,[", "7,3000,[[A,,[", "7,3000,[[A,tls,[1"] {
+            for length in 0..=LENGTH {
+                for code in 0..ALPHABET.len().pow(length) {
+                    let mut reply = String::from(head);
+                    let mut rest = code;
+                    for _ in 0..length {
+                        reply.push(ALPHABET[rest % ALPHABET.len()]);
+                        rest /= ALPHABET.len();
+                    }
+                    if let Ok(result) = PeersParser::new(&reply).parse() {
+                        parsed += 1;
+                        for peer in &result.peers {
+                            for host in &peer.hosts {
+                                assert!(!host.name.is_empty(), "{reply}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(parsed > 1000, "the search reaches replies that parse: {parsed}");
+    }
 }

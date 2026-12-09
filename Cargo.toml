@@ -112,9 +112,15 @@ required-features = ["async", "rt-tokio"]
 name = "tls_matching"
 required-features = ["async", "rt-tokio", "tls"]
 
+# TLS 1.3 beside TLS 1.2, one server setting per run of
+# tests/tls/run_tls13.sh.
+[[test]]
+name = "tls13"
+required-features = ["async", "rt-tokio", "tls"]
+
 [workspace]
 resolver = "3"
-members = ["tools/benchmark", "aerospike-core", "aerospike-rt", "aerospike-sync", "aerospike-macro"]
+members = ["tools/benchmark", "tools/l5-driver", "aerospike-core", "aerospike-rt", "aerospike-sync", "aerospike-macro"]
 
 # The in-tree crates depend on each other by path for development and by exact
 # version once published; both are spelled here once. The version must match
@@ -147,6 +153,9 @@ futures = { version = "0.3.34" }
 async-trait = "0.1"
 # The discovery integration tests encode partition bitmaps for their fake nodes.
 base64 = "0.23"
+# The fake nodes of the stepped tests read compressed requests and compress
+# their answers; same crate as aerospike-core.
+flate2 = "1"
 # The conformance runner reads the fixture files; same crate as aerospike-core.
 serde_norway = "0.9"
 tokio = { version = "1.53.2", features = ["full"] }

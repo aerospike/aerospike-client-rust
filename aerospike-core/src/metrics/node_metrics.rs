@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use super::histogram::SyncHistogram;
 use super::policy::{LatencyUnit, MetricsPolicy};
-use crate::sampler::Sampler;
+use crate::sampler::{Sampler, SharedSampler};
 #[cfg(test)]
 use crate::xor_shift::XorShift;
 use crate::ResultCode;
@@ -324,17 +324,9 @@ pub struct NodeMetrics {
     /// [`NodeMetrics::reshape`] (which takes `&self`) can replace it; read only
     /// off the hot path (lazy detailed-metric creation and snapshot drains).
     policy: RwLock<MetricsPolicy>,
-    /// Live sampler, stored lock-free as a `(range, threshold)` pair and
-    /// refreshed by [`NodeMetrics::reshape`] whenever the policy changes (e.g.
-    /// `enable_metrics`) so a node created before metrics were enabled still
-    /// picks up the configured sampler. `range == 0` means no sampling.
-    ///
-    /// The two values are written/read independently with relaxed ordering; a
-    /// reader racing a `reshape` may briefly observe a mismatched pair and
-    /// mis-sample a single command, which is harmless given how rarely the
-    /// policy changes.
-    sampler_range: AtomicU64,
-    sampler_threshold: AtomicU64,
+    /// The sampler of the applied policy, replaced by `reshape`. A command
+    /// reads the two numbers of one sampler, also while the policy changes.
+    sampler: SharedSampler,
     /// Resolution every elapsed time is recorded in, encoded by
     /// [`LatencyUnit::to_code`]. Stored atomically because the recorders read
     /// it on the command hot path, where taking the `policy` lock is not
@@ -371,13 +363,12 @@ impl NodeMetrics {
                 policy.latency_columns,
             ));
         }
-        let Sampler { range, threshold } = policy.sampler;
+        let sampler = policy.sampler;
         let unit = policy.latency_unit;
         let operational = policy.operational;
         NodeMetrics {
             policy: RwLock::new(policy),
-            sampler_range: AtomicU64::new(range),
-            sampler_threshold: AtomicU64::new(threshold),
+            sampler: SharedSampler::new(sampler),
             latency_unit: AtomicU8::new(unit.to_code()),
             enabled: AtomicBool::new(false),
             operational: AtomicBool::new(operational),
@@ -424,14 +415,8 @@ impl NodeMetrics {
         if !self.is_operational() {
             return false;
         }
-        let range = self.sampler_range.load(Ordering::Relaxed);
-        if range == 0 {
-            // Unreachable via the constructors (range >= 1), but `Sampler`'s
-            // fields are public — guard the modulo against a hand-built 0.
-            return false;
-        }
-        let threshold = self.sampler_threshold.load(Ordering::Relaxed);
-        draw % range < threshold
+        let Sampler { range, threshold } = self.sampler.get();
+        Sampler::takes(range, threshold, draw)
     }
 
     /// [`should_sample_draw`](Self::should_sample_draw) with the draw taken
@@ -707,9 +692,7 @@ impl NodeMetrics {
 
         // Pick up the (possibly new) sampler and tier flag from the applied
         // policy.
-        let Sampler { range, threshold } = policy.sampler;
-        self.sampler_threshold.store(threshold, Ordering::Relaxed);
-        self.sampler_range.store(range, Ordering::Relaxed);
+        self.sampler.set(policy.sampler);
         self.operational
             .store(policy.operational, Ordering::Relaxed);
 
@@ -745,6 +728,13 @@ impl NodeMetrics {
 
     /// Drains the live counters and histograms into an owned snapshot, resetting
     /// the live values.
+    ///
+    /// The counters are taken one after the other with no lock, while the
+    /// commands go on counting. A snapshot can therefore hold one of two
+    /// counts that belong together without the other: a connection that
+    /// was opened whose attempt is in the snapshot before, a close whose
+    /// reason is in the next. Each event is in exactly one snapshot, so the
+    /// sums over the snapshots, which is what the cluster reports, are exact.
     #[must_use]
     pub(crate) fn get_and_reset(&self) -> NodeMetricsSnapshot {
         let mut snapshot = NodeMetricsSnapshot::new(read(&self.policy).clone());
@@ -1290,6 +1280,46 @@ mod tests {
             assert_eq!(a.should_sample_draw(draw), draw % 2 == 0);
             assert_eq!(a.should_sample_draw(draw), b.should_sample_draw(draw));
         }
+    }
+
+    /// A command asks the sampler of its node while the policy changes. It
+    /// is answered by the sampler of before or by the one of after, never by
+    /// the range of one and the threshold of the other. Draw 505 is taken by
+    /// neither 1 in 10 nor 500 in 1000, and by a range of 10 with a
+    /// threshold of 500.
+    #[test]
+    fn a_command_is_sampled_by_one_sampler_while_the_policy_changes() {
+        use crate::sampler::Sampler;
+        use std::sync::atomic::AtomicBool;
+        let policy_of = |sampler| MetricsPolicy { sampler, ..MetricsPolicy::default().with_operational(true) };
+        let policies = [policy_of(Sampler::new(10, 1)), policy_of(Sampler::new(1000, 500))];
+        let metrics = NodeMetrics::new(policies[0].clone());
+        metrics.set_enabled(true);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Collected: the readers run while the policy changes below.
+            #[allow(clippy::needless_collect)]
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mixed = 0u64;
+                        while !stop.load(Ordering::Relaxed) {
+                            mixed += u64::from(metrics.should_sample_draw(505));
+                        }
+                        mixed
+                    })
+                })
+                .collect();
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+            let mut turn = 0;
+            while std::time::Instant::now() < until {
+                turn += 1;
+                metrics.reshape(&policies[turn % 2]);
+            }
+            stop.store(true, Ordering::Relaxed);
+            let mixed: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+            assert_eq!(mixed, 0, "draws taken by the range of one sampler and the threshold of the other");
+        });
     }
 
     #[test]

@@ -103,6 +103,7 @@ async fn ranked_ids(client: &Client, statement: Statement) -> Vec<i64> {
 
 #[aerospike_macro::test]
 async fn query_top_k_pushdown_returns_ordered_results() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -161,6 +162,7 @@ async fn query_top_k_pushdown_returns_ordered_results() {
 
 #[aerospike_macro::test]
 async fn query_top_k_pushdown_handles_nan_and_nil_double_keys() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -281,6 +283,40 @@ async fn query_single_consumer_no_setname() {
     assert!(count > 0);
 
     client.close().await.unwrap();
+}
+
+/// A query whose client is dropped before its records are read: the records
+/// are the caller's still. The cluster is not closed under the query while
+/// the query holds it, for as many tend cycles as the reading takes.
+#[aerospike_macro::test]
+async fn query_is_read_to_its_end_after_its_client_is_dropped() {
+    common::ensure_clean_namespace();
+    let mut policy = common::client_policy().clone();
+    policy.tend_interval = 250;
+    let client = Client::new(&policy, &common::hosts()).await.unwrap();
+    let namespace = common::namespace();
+    let set_name = common::rand_str(10);
+    let blob = "x".repeat(4000);
+    let total = 3000;
+    for id in 0..total {
+        let key = as_key!(namespace, &set_name, id);
+        client.put(&WritePolicy::default(), &key, &[as_bin!("blob", blob.as_str())]).await.unwrap();
+    }
+
+    let mut qpolicy = QueryPolicy::default();
+    qpolicy.record_queue_size = 8;
+    let statement = Statement::new(namespace, &set_name, Bins::All);
+    let rs = client.query(&qpolicy, PartitionFilter::all(), statement).await.unwrap();
+    drop(client);
+    aerospike_rt::sleep(Duration::from_millis(1000)).await;
+
+    let mut count = 0;
+    let mut rs = rs.into_stream();
+    while let Some(res) = rs.next().await {
+        res.expect("the query is cut by the drop of its client");
+        count += 1;
+    }
+    assert_eq!(count, total);
 }
 
 #[aerospike_macro::test]
@@ -2387,6 +2423,7 @@ async fn query_ops_projection_multiple_bins() {
 
 #[aerospike_macro::test]
 async fn top_k_second_order_key_breaks_ties() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2427,6 +2464,7 @@ async fn top_k_second_order_key_breaks_ties() {
 // without the order-by bin still comes back and ranks last.
 #[aerospike_macro::test]
 async fn top_k_missing_order_key_ranks_last_with_an_operations_projection() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2463,6 +2501,7 @@ async fn top_k_missing_order_key_ranks_last_with_an_operations_projection() {
 
 #[aerospike_macro::test]
 async fn top_k_bytes_key_compares_unsigned() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2492,6 +2531,7 @@ async fn top_k_bytes_key_compares_unsigned() {
 
 #[aerospike_macro::test]
 async fn top_k_k_above_match_count_returns_every_match_and_an_empty_set_nothing() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2524,6 +2564,7 @@ async fn top_k_k_above_match_count_returns_every_match_and_an_empty_set_nothing(
 // refuses it.
 #[aerospike_macro::test]
 async fn an_order_key_without_k_is_rejected_by_the_server() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2555,6 +2596,7 @@ async fn an_order_key_without_k_is_rejected_by_the_server() {
 
 #[aerospike_macro::test]
 async fn top_k_rejects_a_resumed_partition_filter() {
+    let _jobs = common::top_k_jobs().await;
     let Some(client) = top_k_client().await else {
         return;
     };
@@ -2919,6 +2961,7 @@ mod guardrails_and_top_k_retries {
     /// The same table for a scan, a query and a Top-K: guardrail on or off,
     /// before or after the client's total timeout.
     async fn guardrail_and_total_timeout(kind: Kind) {
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(kind).await else { return };
         let nodes = f.client.nodes();
         let with_total = |ms: u32| {
@@ -2980,6 +3023,7 @@ mod guardrails_and_top_k_retries {
     /// keeps retrying until its retries run out, as before.
     #[aerospike_macro::test]
     async fn a_socket_timeout_ends_a_top_k_but_a_scan_or_query_retries() {
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let mut policy = f.throttled();
         policy.base_policy.socket_timeout = 500;
@@ -2989,13 +3033,19 @@ mod guardrails_and_top_k_retries {
         o.assert_not_retried();
         o.assert_ended_at(Duration::from_millis(500));
 
-        // With no retries the top error is -11, with the socket timeout (9) as its cause.
+        // With no retries the error is the same: a timeout (9) with the socket
+        // timeout as its cause. The one attempt of a stream is not counted
+        // against `max_retries`, and a Top-K that was not retried does not say
+        // that its retries ran out (-11).
         let mut no_retries = policy.clone();
         no_retries.base_policy.max_retries = 0;
         let o = f.run(&no_retries, Kind::TopK).await;
-        o.assert_failed("-11 over a socket timeout", |e| {
-            e.matches_client(&[ClientResultCode::MaxRetriesExceeded]) && e.cause().is_some_and(is_client_timeout)
+        o.assert_failed("a timeout over a socket timeout, and no -11", |e| {
+            is_client_timeout(e)
+                && e.cause().is_some_and(is_client_timeout)
+                && !e.matches_client(&[ClientResultCode::MaxRetriesExceeded])
         });
+        o.assert_not_retried();
 
         for kind in [Kind::Scan, Kind::Query] {
             let o = f.run(&policy, kind).await;
@@ -3010,6 +3060,7 @@ mod guardrails_and_top_k_retries {
     #[aerospike_macro::test]
     async fn a_top_k_with_no_timeouts_waits_at_most_10_seconds_for_its_reply() {
         const TOP_K_READ_TIMEOUT: Duration = Duration::from_secs(10);
+        let _jobs = common::top_k_jobs().await;
         let Some(client) = top_k_client().await else { return };
         // The server's throttle bottoms out near 4 s for 400 records, so use
         // 1 600 per node at 100/s (~16 s) to run past 10 s.
@@ -3069,6 +3120,7 @@ mod guardrails_and_top_k_retries {
     /// and the query returns its full, exact result.
     #[aerospike_macro::test]
     async fn a_node_that_failed_before_sending_is_retried_and_the_result_is_complete() {
+        let _jobs = common::top_k_jobs().await;
         let Some(client) = breaker_client().await else { return };
         let f = Fixture::new(client).await;
         let victim = f.client.nodes().pop().unwrap();
@@ -3086,13 +3138,31 @@ mod guardrails_and_top_k_retries {
         f.cleanup().await;
     }
 
+    /// Whether each partition of the namespace has a second copy on another
+    /// node, which a query goes to when the first node keeps failing.
+    async fn has_a_second_copy(client: &Client) -> bool {
+        let key = format!("namespace/{}", common::namespace());
+        let nodes = client.nodes();
+        let reply = nodes[0].info(&AdminPolicy::default(), &[&key]).await.unwrap();
+        let copies: usize = reply[&key]
+            .split(';')
+            .find_map(|kv| kv.strip_prefix("effective_replication_factor="))
+            .and_then(|v| v.parse().ok())
+            .expect("the namespace reports its replication factor");
+        nodes.len() > 1 && copies > 1
+    }
+
     /// One node keeps failing before the request reaches it: a Top-K ends with
-    /// one error and no rows, though the other nodes answered.
+    /// one error and no rows, though the other nodes answered. Where another
+    /// node holds a copy of its partitions, the retry goes there and the
+    /// Top-K is complete.
     #[aerospike_macro::test]
     async fn a_top_k_whose_node_never_recovers_returns_no_rows() {
+        let _jobs = common::top_k_jobs().await;
         let Some(client) = breaker_client().await else { return };
         let f = Fixture::new(client).await;
         let victim = f.client.nodes().pop().unwrap();
+        let second_copy = has_a_second_copy(&f.client).await;
         let mut policy = QueryPolicy::default();
         policy.base_policy.max_retries = 2;
         policy.base_policy.sleep_between_retries = 300;
@@ -3108,8 +3178,12 @@ mod guardrails_and_top_k_retries {
         };
         let o = f.run(&policy, Kind::TopK).await;
         aerospike_rt::abort(keep_open);
-        assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
-        assert!(o.ids.is_empty(), "partial top-k: {} rows", o.ids.len());
+        if second_copy {
+            o.assert_complete();
+        } else {
+            assert_eq!(o.errors.len(), 1, "{:?}", o.errors);
+            assert!(o.ids.is_empty(), "partial top-k: {} rows", o.ids.len());
+        }
         f.cleanup().await;
     }
 
@@ -3117,6 +3191,7 @@ mod guardrails_and_top_k_retries {
     /// "retry later" text, no rows and no retry; queries already running complete.
     #[aerospike_macro::test]
     async fn a_top_k_over_the_job_limit_is_refused_with_22_and_not_retried() {
+        let _jobs = common::top_k_jobs_limited().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let nodes = f.client.nodes();
         let mut policy = f.throttled();
@@ -3150,6 +3225,7 @@ mod guardrails_and_top_k_retries {
     /// slot, so the next Top-K is admitted and completes.
     #[aerospike_macro::test]
     async fn a_top_k_stopped_by_the_guardrail_frees_its_job_slot() {
+        let _jobs = common::top_k_jobs_limited().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let nodes = f.client.nodes();
         let policy = f.throttled();
@@ -3176,6 +3252,7 @@ mod guardrails_and_top_k_retries {
             println!("skipped: AEROSPIKE_KILL_NODE_CMD not set");
             return;
         };
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let size = f.client.nodes().len();
         if size < 2 {
@@ -3222,6 +3299,7 @@ mod guardrails_and_top_k_retries {
     /// query keeps the rows it streamed. Needs 2+ nodes.
     #[aerospike_macro::test]
     async fn a_top_k_rejected_by_one_node_returns_no_partial_result() {
+        let _jobs = common::top_k_jobs().await;
         let Some(f) = fixture(Kind::TopK).await else { return };
         let nodes = f.client.nodes();
         if nodes.len() < 2 {

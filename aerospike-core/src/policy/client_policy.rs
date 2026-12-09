@@ -97,6 +97,21 @@ impl std::fmt::Debug for AuthMode {
 /// CN is not an identifier, and there is no legacy fallback to it: a CN-only
 /// certificate, or an IP address present only as a `dNSName`, is rejected.
 ///
+/// # Protocol versions
+///
+/// `rustls` offers TLS 1.3 and TLS 1.2 unless the [`ClientConfig`] is built
+/// with `ClientConfig::builder_with_protocol_versions`, and the server
+/// picks the newest version it allows. A client limited to a version the
+/// server does not allow fails to connect with a TLS protocol error.
+///
+/// Under TLS 1.3 a server checks the client's certificate after the
+/// client's handshake is over, and reports a certificate it refuses on the
+/// first read of the connection. When the client presents a certificate
+/// over TLS 1.3 and no login follows, it confirms each new connection with
+/// one info request before a command uses it, so that a refused
+/// certificate fails the connection, as under TLS 1.2, and leaves no write
+/// in doubt.
+///
 /// # Examples
 ///
 /// Using cert files to allow for client authentication.
@@ -291,12 +306,17 @@ pub struct ClientPolicy {
     ///
     /// A hostname that resolves to several addresses does not cost one
     /// connect timeout per unreachable address: its addresses are connected
-    /// 250 ms apart, the one that last validated first, and the first to
-    /// connect is used. Each of those connects has this timeout; for a peer
-    /// found on the tend they also end by the tend interval. A node that
-    /// fails three tends running is tried on another address of its
-    /// hostname, one address per tend, within the smaller of this timeout and
-    /// half the tend interval.
+    /// a step apart, the one that last validated first, and the node is
+    /// validated on the first connection to complete. The step is 250 ms
+    /// for a seed. For a peer found on the tend it is the tend interval,
+    /// or this timeout when it is set and shorter, over the number of
+    /// addresses, between 100 and 250 ms. Each of those connects has this
+    /// timeout; for a peer validated in the tend, with one address or with
+    /// several, the connects and the validation after them also end by the
+    /// tend interval. A peer that fails there is tried again off the tend,
+    /// with no such bound. A node that fails three tends running is tried
+    /// on another address of its hostname, one address per tend, within the
+    /// smaller of this timeout and half the tend interval.
     ///
     /// `0` (the default) falls back to [`timeout`](field@Self::timeout).
     #[cfg_attr(feature = "dynamic-config", config(skip))]
@@ -351,7 +371,7 @@ pub struct ClientPolicy {
 
     /// Maximum number of synchronous connections allowed per server node.
     ///
-    /// Default: 256
+    /// Default: 256. Zero is refused when the client is created.
     #[cfg_attr(
         feature = "dynamic-config",
         config(rename = "max_connections_per_node", startup)
@@ -362,6 +382,8 @@ pub struct ClientPolicy {
     /// need only one connection pool per node. Machines with larger number of CPU cores may have
     /// their performance limited by contention for pooled connections. Contention for pooled
     /// connections can be reduced by creating multiple mini connection pools per node.
+    ///
+    /// Default: 1. Zero is taken as 1.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub conn_pools_per_node: u8,
 
@@ -593,12 +615,14 @@ pub struct ClientPolicy {
     /// Deadline in milliseconds for one periodic
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refresh on
     /// the tend task, in [tend mode](DiscoveryExecutionMode::Tend); not used
-    /// in thread mode. The refresh future is cancelled at the deadline, its
-    /// result discarded, a warning logged, and the last good seed list kept.
-    /// After three consecutive overruns the provider is no longer called from
-    /// the tend for the life of the client instance and the seed list reverts
-    /// to the one established at client initialization. A new client
-    /// instance starts with no overruns.
+    /// in thread mode. The deadline is measured, not enforced: a refresh
+    /// that runs past it is not cancelled and holds the tend until it
+    /// returns. A warning is logged and the overrun counted; the answer is
+    /// still published, and the last good seed list is kept only when the
+    /// refresh fails. After three consecutive overruns the provider is no
+    /// longer called from the tend for the life of the client instance and
+    /// the seed list it published last is kept. A new client instance starts
+    /// with no overruns.
     ///
     /// When the provider needs periodic refresh in tend mode, this value
     /// must be greater than zero and less or equal to
@@ -780,7 +804,13 @@ impl ClientPolicy {
         // Reported here so that the pools and nodes, which hash the same
         // password later, never meet a password bcrypt refuses.
         self.hashed_pass()?;
-        if self.max_conns_per_node > 0 && self.min_conns_per_node > self.max_conns_per_node {
+        if self.max_conns_per_node == 0 {
+            return Err(Error::invalid_argument(
+                "ClientPolicy.max_conns_per_node is 0: a node allowed no connection can run no \
+                 command. Set it to the number of connections a node may hold",
+            ));
+        }
+        if self.min_conns_per_node > self.max_conns_per_node {
             return Err(Error::client_error("minimum number of connections specified in the ClientPolicy is bigger than total connection pool size"));
         }
 
@@ -1188,6 +1218,26 @@ impl ClientPolicy {
 mod tests {
     use super::*;
     use aerospike_rt::time::Duration;
+
+    /// A node allowed no connection can run no command: every one of them
+    /// would wait out its timeout on an empty pool. Refused where the message
+    /// can name the field.
+    #[test]
+    fn a_policy_that_allows_no_connection_is_refused() {
+        let policy = ClientPolicy {
+            max_conns_per_node: 0,
+            ..ClientPolicy::default()
+        };
+        let err = policy.validate().expect_err("no connection, no client");
+        assert!(matches!(err.kind(), crate::ErrorKind::InvalidArgument));
+        assert!(err.to_string().contains("max_conns_per_node"), "{err}");
+
+        let policy = ClientPolicy {
+            max_conns_per_node: 1,
+            ..ClientPolicy::default()
+        };
+        assert!(policy.validate().is_ok());
+    }
 
     /// A minimal TLS config: enough for the policy layer, which only ever
     /// asks whether one is present.

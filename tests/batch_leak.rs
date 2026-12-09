@@ -193,8 +193,14 @@ fn assert_flat(label: &str, live_before: isize, live_after: isize, run: &Run) {
     );
 }
 
+/// The live-byte counter is the whole process's, so a test that measures it
+/// must be the only one running: the other test's client, opened or closed
+/// between two readings, reads as a megabyte leaked or freed.
+static MEASURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[aerospike_macro::test]
 async fn batch_does_not_leak_memory_or_grow_allocations() {
+    let _alone = MEASURING.lock().await;
     let client = common::client().await;
     let namespace = common::namespace();
     let keys = seed_keys(&client, namespace, 300).await;
@@ -222,6 +228,7 @@ async fn batch_does_not_leak_memory_or_grow_allocations() {
 /// breaker on one node so every batch takes that path.
 #[aerospike_macro::test]
 async fn retry_resplit_path_does_not_leak() {
+    let _alone = MEASURING.lock().await;
     let mut policy = common::client_policy().clone();
     policy.max_error_rate = 1;
     policy.error_rate_window = 10_000;
@@ -229,8 +236,19 @@ async fn retry_resplit_path_does_not_leak() {
         .await
         .expect("connect");
     let namespace = common::namespace();
-    if client.nodes().len() < 2 {
-        println!("SKIP: retry re-split needs >= 2 nodes");
+    // The retry goes to the node that holds the second copy: with one node,
+    // or with one copy of each record, there is nowhere to go.
+    let info_key = format!("namespace/{namespace}");
+    let copies: usize = client.nodes()[0]
+        .info(&AdminPolicy::default(), &[&info_key])
+        .await
+        .expect("namespace info")[&info_key]
+        .split(';')
+        .find_map(|kv| kv.strip_prefix("effective_replication_factor="))
+        .and_then(|v| v.parse().ok())
+        .expect("the namespace reports its replication factor");
+    if client.nodes().len() < 2 || copies < 2 {
+        println!("SKIP: retry re-split needs >= 2 nodes and >= 2 copies of each record");
         client.close().await.unwrap();
         return;
     }

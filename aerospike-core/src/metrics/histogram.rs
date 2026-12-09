@@ -295,6 +295,86 @@ impl Serialize for SyncHistogram {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever the shape asked for, every value lands in a bucket the
+    /// histogram has, and a larger value never lands in a lower bucket.
+    #[kani::proof]
+    fn a_value_lands_in_a_bucket_and_a_larger_one_not_below_it() {
+        let (shift, columns) = normalize(kani::any(), kani::any());
+        let (v, w): (u64, u64) = (kani::any(), kani::any());
+        let bucket = bucket_index(v, shift, columns);
+        assert!(bucket < columns);
+        if w <= v {
+            assert!(bucket_index(w, shift, columns) <= bucket);
+        }
+    }
+
+    /// A bucket is closed at its upper bound: the bound itself is in the
+    /// bucket, and the next value is in the next one, up to the last bucket,
+    /// which takes everything above.
+    #[kani::proof]
+    fn a_bucket_is_closed_at_its_upper_bound() {
+        let (shift, columns) = normalize(kani::any(), kani::any());
+        let bucket: u32 = kani::any();
+        kani::assume(bucket <= MAX_SHIFT / shift);
+        let last = columns - 1;
+        let bound = 1u64 << (shift * bucket);
+        assert_eq!(bucket_index(bound, shift, columns), (bucket as usize).min(last));
+        assert_eq!(bucket_index(bound + 1, shift, columns), (bucket as usize + 1).min(last));
+        // And what is under the bound and above the bound before it.
+        if bucket > 0 && bound - 1 > 1u64 << (shift * (bucket - 1)) {
+            assert_eq!(bucket_index(bound - 1, shift, columns), (bucket as usize).min(last));
+        }
+    }
+
+    /// A histogram of three buckets with no sample or one.
+    fn any_histogram(shift: u32) -> HistogramInner {
+        let mut h = HistogramInner::new(shift, 3);
+        if kani::any() {
+            h.add(kani::any());
+        }
+        h
+    }
+
+    fn holds(h: &HistogramInner) -> bool {
+        h.count == h.buckets[0] + h.buckets[1] + h.buckets[2] && h.min <= h.max
+    }
+
+    /// Every sample is in one bucket, and the smallest is not above the
+    /// largest: after a sample, and after a merge with a histogram of the
+    /// same shape, which loses none.
+    #[kani::proof]
+    fn no_sample_is_lost_or_counted_twice() {
+        let shift: u32 = kani::any();
+        let mut a = any_histogram(shift);
+        let b = any_histogram(shift);
+        assert!(holds(&a) && holds(&b));
+        let (count, min, max) = (a.count, a.min, a.max);
+        a.merge(&b);
+        assert!(holds(&a));
+        assert_eq!(a.count, count + b.count);
+        if count > 0 && b.count > 0 {
+            assert!(a.min == min.min(b.min) && a.max == max.max(b.max));
+        } else if b.count > 0 {
+            assert!(a.min == b.min && a.max == b.max);
+        } else {
+            assert!(a.min == min && a.max == max);
+        }
+        let (merged, low, high) = (a.count, a.min, a.max);
+        let v: u64 = kani::any();
+        a.add(v);
+        assert!(holds(&a) && a.count == merged + 1);
+        if merged > 0 {
+            assert!(a.min == low.min(v) && a.max == high.max(v));
+        } else {
+            assert!(a.min == v && a.max == v);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::float_cmp)] // averages of small integers are exact

@@ -22,7 +22,9 @@ use crate::policy::Replica;
 use crate::policy::StreamPolicy;
 use crate::query::NodePartitions;
 use crate::query::PartitionFilter;
+use crate::query::round_rules::{self, Cursor, Round, Verdict};
 use crate::query::PartitionSlot;
+use crate::query::PartitionStatus;
 use crate::Node;
 
 use aerospike_rt::time::{Duration, Instant};
@@ -139,7 +141,7 @@ impl TrackerShared {
         partition_id: usize,
         digest: [u8; 20],
         bval: Option<u64>,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<(u32, u64)> {
         let offset = partition_id.checked_sub(self.partition_begin)?;
         let ps = self.partitions.get(offset)?.get_or_init(partition_id);
         let mut ps = ps.lock();
@@ -172,7 +174,7 @@ impl TrackerShared {
         partition_id: usize,
         digest: [u8; 20],
         bval: Option<u64>,
-        stamp: Option<(u32, u32)>,
+        stamp: Option<(u32, u64)>,
     ) {
         let Some((epoch, seq)) = stamp else {
             return;
@@ -198,31 +200,19 @@ impl TrackerShared {
             return; // a leftover from an earlier round; its range was re-queried
         }
 
-        if seq == ps.consumed + 1 {
-            ps.consumed = seq;
-            ps.digest = Some(digest);
+        let PartitionStatus {
+            consumed,
+            pending,
+            digest: cursor,
+            bval: cursor_bval,
+            ..
+        } = &mut *ps;
+        round_rules::consume(consumed, pending, seq, (digest, bval), |(digest, bval)| {
+            *cursor = Some(digest);
             if bval.is_some() {
-                ps.bval = bval;
+                *cursor_bval = bval;
             }
-            // Anything parked contiguously above this seq commits with it.
-            while ps
-                .pending
-                .first()
-                .is_some_and(|&(s, ..)| s == ps.consumed + 1)
-            {
-                let (s, d, b) = ps.pending.remove(0);
-                ps.consumed = s;
-                ps.digest = Some(d);
-                if b.is_some() {
-                    ps.bval = b;
-                }
-            }
-        } else if seq > ps.consumed {
-            // Out of order: park until the gap beneath it closes.
-            let at = ps.pending.partition_point(|&(s, ..)| s < seq);
-            ps.pending.insert(at, (seq, digest, bval));
-        }
-        // seq <= consumed cannot happen: each entry is delivered exactly once.
+        });
     }
 
     /// The cursor as it stands, for a caller resuming a later scan/query.
@@ -297,10 +287,6 @@ pub struct PartitionTracker {
     /// The node failures that sent the query into another round, oldest
     /// first: what the error says when the rounds run out.
     errors: Vec<Error>,
-    /// The next round assigns every partition, as the first does: a node
-    /// task died without handing its partitions back, so there is no telling
-    /// which of them to mark.
-    rerun_all: bool,
     /// No partition has a status yet: the slots were created for this run
     /// with no seed digest, and no round has been assigned.
     untouched: bool,
@@ -345,11 +331,14 @@ impl PartitionTracker {
             )));
         }
 
-        if (partition_filter.begin + partition_filter.count) > node::PARTITIONS {
+        if !round_rules::range_fits(
+            partition_filter.begin,
+            partition_filter.count,
+            node::PARTITIONS,
+        ) {
             return Err(Error::invalid_argument(format!(
                 "Invalid partition range ({},{})",
-                partition_filter.begin,
-                partition_filter.begin + partition_filter.count
+                partition_filter.begin, partition_filter.count
             )));
         }
 
@@ -402,7 +391,6 @@ impl PartitionTracker {
             iteration: 1,
             deadline: policy.deadline(),
             errors: Vec::new(),
-            rerun_all: false,
             untouched,
         })
     }
@@ -430,6 +418,17 @@ impl PartitionTracker {
         cluster: &Arc<Cluster>,
         namespace: &str,
     ) -> Result<()> {
+        // A cursor that says done has nothing left to read, with a limit of
+        // records or without one: the query is refused before a node is
+        // asked, with the error the Java client throws for a page that
+        // finds no partition to ask. (Without a limit the Java client asks
+        // every partition again, each from its end, for an empty result.)
+        if self.iteration == 1 && self.shared.partition_filter.done() {
+            return Err(Error::invalid_node(
+                "No nodes were assigned: the cursor is done, every partition was read to its end",
+            ));
+        }
+
         // One snapshot of the partition map for the whole round, and the
         // namespace looked up once, on the first partition that needs a node:
         // a round with nothing to (re)query still answers "No nodes were
@@ -518,7 +517,7 @@ impl PartitionTracker {
         // rest were answered and are left alone. (Every round used to take
         // every partition, so one failed node, or one partition unavailable
         // during a migration, ran the whole query again on every node.)
-        let first = self.iteration == 1 || std::mem::take(&mut self.rerun_all);
+        let first = self.iteration == 1;
         let retry =
             self.shared.partition_filter.retry.load(Ordering::Relaxed) && self.iteration == 1;
 
@@ -570,7 +569,17 @@ impl PartitionTracker {
             // already what a new round would set.
             let has_digest = status.as_mut().is_some_and(|status| {
                 status.rerun = false;
-                status.begin_delivery_round();
+                // A partition that gave records in this run goes on
+                // numbering them: the request resumes after the last one
+                // queued, so the records of the rounds follow each other
+                // without a gap, and one that the caller takes after this
+                // round began still moves the cursor. (Each round used to
+                // start the numbers again and ignore the records of the
+                // round before, so the cursor fell behind what the caller
+                // had taken, and a query from it gave those records again.)
+                if status.pushed.is_none() {
+                    status.begin_delivery_round();
+                }
                 status.resume_position().0.is_some()
             });
             drop(status);
@@ -602,7 +611,8 @@ impl PartitionTracker {
     fn install_round(&mut self, mut list: Vec<NodePartitions>) -> Result<()> {
         let node_size = list.len();
         if node_size == 0 {
-            return Err(Error::client_error("No nodes were assigned"));
+            // As the Java client: an invalid node, with its text.
+            return Err(Error::invalid_node("No nodes were assigned"));
         }
 
         // Set global retry to true because scan/query may terminate early and all partitions
@@ -616,29 +626,13 @@ impl PartitionTracker {
 
         self.shared.record_count.store(0, Ordering::Relaxed);
 
+        // Distribute max_records across nodes. With fewer records than
+        // nodes each node is asked for one, and the excess is filtered out
+        // as the records come from the servers.
         let max_records = self.shared.max_records.load(Ordering::Relaxed);
         if max_records > 0 {
-            if max_records >= node_size as u64 {
-                // Distribute max_records across nodes.
-                let max = max_records / node_size as u64;
-                let rem = max_records - (max * node_size as u64);
-
-                for (i, np) in list.iter_mut().enumerate() {
-                    if (i as u64) < rem {
-                        np.record_max = max + 1;
-                    } else {
-                        np.record_max = max;
-                    }
-                }
-            } else {
-                // If max_records < nodeSize, the retry = true, ensure each node receives at least one max record
-                // allocation and filter out excess records when receiving records from the server.
-                for np in &mut list {
-                    np.record_max = 1;
-                }
-
-                // Track records returned for this iteration.
-                self.shared.record_count.store(0, Ordering::Relaxed);
+            for (i, np) in list.iter_mut().enumerate() {
+                np.record_max = round_rules::share(max_records, node_size as u64, i as u64);
             }
         }
 
@@ -700,52 +694,62 @@ impl PartitionTracker {
         // declare the scan done: its partitions still hold undelivered
         // records, and the cursor's `done` flag is a promise that a resume
         // has nothing left to fetch.
-        if !timed_out && !faulted && parts_unavailable == 0 {
-            let pf = &self.shared.partition_filter;
-            if max_records == 0 {
-                pf.retry.store(false, Ordering::Relaxed);
-                pf.done.store(true, Ordering::Relaxed);
-            } else if self.iteration > 1 {
-                // A round after the first runs only the partitions marked for it. When it
-                // succeeds, the nodes of the first round still need to be retried if partition
-                // state is reused in the next scan/query command.
-                // Force retry on all node partitions.
-                pf.retry.store(true, Ordering::Relaxed);
-                pf.done.store(false, Ordering::Relaxed);
-            } else {
-                // Server version >= 6.0 will return all records for each node up to
-                // that node's max. If node's record count reached max, there still
-                // may be records available for that node.
-                let mut done = true;
+        let round = Round {
+            clean: !timed_out && !faulted && parts_unavailable == 0,
+            max_records,
+            records: record_count,
+            iteration: self.iteration,
+            max_retries: policy.max_retries(),
+        };
+        let left = match round.verdict() {
+            Verdict::Over(cursor) => {
+                let pf = &self.shared.partition_filter;
+                match cursor {
+                    Cursor::Done => {
+                        pf.retry.store(false, Ordering::Relaxed);
+                        pf.done.store(true, Ordering::Relaxed);
+                    }
+                    // A round after the first runs only the partitions marked for it. When it
+                    // succeeds, the nodes of the first round still need to be retried if partition
+                    // state is reused in the next scan/query command.
+                    // Force retry on all node partitions.
+                    Cursor::AskAll => {
+                        pf.retry.store(true, Ordering::Relaxed);
+                        pf.done.store(false, Ordering::Relaxed);
+                    }
+                    // Server version >= 6.0 will return all records for each node up to
+                    // that node's max. If node's record count reached max, there still
+                    // may be records available for that node.
+                    Cursor::ByNode => {
+                        let mut done = true;
 
-                for np in &self.node_partitions_list {
-                    if np.record_count + np.disallowed_count >= np.record_max {
-                        Self::mark_retry(np);
-                        done = false;
+                        for np in &self.node_partitions_list {
+                            if np.record_count + np.disallowed_count >= np.record_max {
+                                Self::mark_retry(np);
+                                done = false;
+                            } else {
+                                Self::mark_read(np);
+                            }
+                        }
+
+                        pf.retry.store(false, Ordering::Relaxed);
+                        pf.done.store(done, Ordering::Relaxed);
                     }
                 }
-
-                pf.retry.store(false, Ordering::Relaxed);
-                pf.done.store(done, Ordering::Relaxed);
+                return Ok(true);
             }
-            return Ok(true);
-        }
-
-        if max_records > 0 && record_count >= max_records {
-            return Ok(true);
-        }
-
-        // Check if limits have been reached. `max_retries` rounds follow the
-        // first, so 0 is one round: what it means to a single-record command
-        // and a batch, and to the Java and Go trackers. (It was skipped at 0,
-        // which made 0 the one setting with no limit: a query with no total
-        // timeout then retried for ever.)
-        if self.iteration > policy.max_retries() {
-            return Err(self.exhausted(Error::max_retries_exceeded(format!(
-                "Max retries exceeded: {}",
-                policy.max_retries()
-            ))));
-        }
+            Verdict::Filled => return Ok(true),
+            // (A limit of 0 was skipped once, which made 0 the one setting
+            // with no limit: a query with no total timeout then retried for
+            // ever.)
+            Verdict::OutOfRounds => {
+                return Err(self.exhausted(Error::max_retries_exceeded(format!(
+                    "Max retries exceeded: {}",
+                    policy.max_retries()
+                ))));
+            }
+            Verdict::Another { max_records } => max_records,
+        };
 
         if let Some(deadline) = self.deadline {
             // Check for total timeout.
@@ -775,9 +779,7 @@ impl PartitionTracker {
 
         // Prepare for next iteration.
         if max_records > 0 {
-            self.shared
-                .max_records
-                .store(max_records - record_count, Ordering::Relaxed);
+            self.shared.max_records.store(left, Ordering::Relaxed);
         }
 
         self.iteration += 1;
@@ -813,13 +815,19 @@ impl PartitionTracker {
         }
     }
 
-    /// The next round assigns every partition: a node task ended without
-    /// handing its partitions back, so they cannot be marked one by one.
-    /// Only tokio reports a dead task to the executor; async-std carries the
-    /// panic through, so nothing calls this there.
-    #[cfg_attr(not(feature = "rt-tokio"), allow(dead_code))]
-    pub(crate) const fn rerun_all_partitions(&mut self) {
-        self.rerun_all = true;
+    /// The partitions of a node that returned fewer records than it might
+    /// are read to their end: the next page does not ask for them. (The Java
+    /// client clears the mark of a partition as it assigns it. Here a
+    /// partition that was never marked has no status at all, so the mark is
+    /// cleared where it comes to matter, at the end of a page.)
+    fn mark_read(node_partitions: &NodePartitions) {
+        for &index in node_partitions
+            .parts_full
+            .iter()
+            .chain(&node_partitions.parts_partial)
+        {
+            node_partitions.status(index).retry = false;
+        }
     }
 
     fn mark_retry(node_partitions: &NodePartitions) {
@@ -832,6 +840,18 @@ impl PartitionTracker {
             if let Some(entry) = node_partitions.entry(index) {
                 entry.lock().retry = true;
             }
+        }
+    }
+
+    /// A round could not be given to the nodes. In the first round nothing
+    /// was asked, so the cursor is left as the caller gave it: a query from
+    /// it fails the same way again, and a cursor that says done still says
+    /// so. (Marked for retry, a cursor that was done asked every partition
+    /// on the next call and gave an empty page with no error.) In a later
+    /// round records were given, and the cursor is marked as for any error.
+    pub(crate) fn round_not_assigned(&self) {
+        if self.iteration > 1 {
+            self.partition_error();
         }
     }
 
@@ -868,6 +888,29 @@ impl PartitionTracker {
 mod tests {
     use super::*;
     use crate::QueryPolicy;
+
+    /// The records of a partition are numbered through a run. Past the
+    /// 4,294,967,295th the numbers go on, and the cursor with them.
+    #[test]
+    fn the_records_of_a_partition_are_numbered_past_32_bits() {
+        let tracker = PartitionTracker::new(&QueryPolicy::default(), PartitionFilter::all(), &[])
+            .expect("tracker");
+        let shared = tracker.shared();
+        let digest = |n: u8| [n; 20];
+
+        shared.stamp_delivery(7, digest(0), None).expect("in range");
+        {
+            let mut ps = shared.partitions[7].get().expect("stamped").lock();
+            ps.delivered = 0xFFFF_FFFF;
+            ps.consumed = 0xFFFF_FFFF;
+        }
+        let first = shared.stamp_delivery(7, digest(1), None);
+        let second = shared.stamp_delivery(7, digest(2), None);
+        assert_ne!(first, second);
+        shared.commit_cursor(7, digest(1), None, first);
+        shared.commit_cursor(7, digest(2), None, second);
+        assert_eq!(shared.partitions[7].get().expect("stamped").lock().digest, Some(digest(2)));
+    }
 
     /// A random replica is refused before any partition is assigned, as the
     /// Java and C trackers do; every other replica builds a tracker.
@@ -1102,17 +1145,6 @@ mod tests {
         // That round completes, and the query with it.
         tracker.restore_node_partitions(list);
         assert!(matches!(tracker.is_complete(&policy, false, false), Ok(true)));
-
-        // A node task that died took its partitions with it: with no way to
-        // mark them, the next round plans everything, as the first does.
-        let mut tracker =
-            PartitionTracker::new(&policy, PartitionFilter::by_range(0, 16), &[]).unwrap();
-        let list = plan(&mut tracker);
-        tracker.restore_node_partitions(list);
-        tracker.rerun_all_partitions();
-        assert!(matches!(tracker.is_complete(&policy, true, false), Ok(false)));
-        let list = plan(&mut tracker);
-        assert_eq!(list.iter().map(|np| ids(np).len()).sum::<usize>(), 16);
     }
 
     /// A partition the server could not serve moves on the same way.

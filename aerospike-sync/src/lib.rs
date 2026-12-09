@@ -21,7 +21,10 @@
 //!
 //! The runtime underneath follows the `rt-tokio` / `rt-async-std` feature.
 //! With Tokio this crate owns a dedicated runtime and may be called from
-//! inside a caller's Tokio runtime as well as from plain threads. With
+//! inside a caller's Tokio runtime as well as from plain threads. The one
+//! place it may not be called from is a `LocalSet` driven by a multi-thread
+//! runtime: Tokio does not let that thread be blocked in place, and the call
+//! panics. Make the call from `tokio::task::spawn_blocking` there. With
 //! async-std it blocks on async-std's global executor, which must not be
 //! done from inside an async-std task. TLS requires `rt-tokio`.
 //!

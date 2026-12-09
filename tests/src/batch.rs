@@ -1384,8 +1384,15 @@ async fn dropping_batch_foreach_stops_the_hook() {
         outcome.is_err(),
         "the parked hook must have held the batch open"
     );
+    // The hook runs serially within a node and concurrently across nodes:
+    // one invocation parks for each node that holds some of the keys.
     let after_drop = fired.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(after_drop, 1, "one invocation parked, nothing else fired");
+    let nodes = client.nodes().len();
+    assert!(
+        (1..=nodes).contains(&after_drop),
+        "one invocation parked for each node at most, nothing else fired: \
+         {after_drop} on {nodes} node(s)"
+    );
 
     // Nothing fires after the drop, and the client is fully usable.
     aerospike_rt::sleep(Duration::from_millis(200)).await;

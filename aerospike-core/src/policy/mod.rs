@@ -39,7 +39,6 @@
 //! supported way to build a policy.
 #![allow(clippy::missing_errors_doc)]
 
-use std::cmp::min;
 
 mod admin_policy;
 mod batch_policy;
@@ -95,6 +94,7 @@ pub use self::{
     write_policy::WritePolicyConfig,
 };
 
+use crate::commands::retry_rules;
 use crate::expressions::Expression;
 use crate::txn::Txn;
 use aerospike_rt::time::{Duration, Instant};
@@ -147,26 +147,6 @@ pub(crate) trait Policy {
     /// Buffers `<=` this value are sent uncompressed even when
     /// [`use_compression`](field@Self::use_compression) is true.
     fn compression_threshold(&self) -> usize;
-}
-
-/// The longest a retry sleep is allowed to grow to, whatever the multiplier.
-const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Next sleep interval for an exponential retry backoff: multiplies `current`
-/// by `multiplier` when it is a finite value `> 1.0`, otherwise leaves it
-/// unchanged. Mirrors the Go client's `SleepMultiplier` handling — the
-/// interval starts at the policy's `sleep_between_retries` and grows
-/// geometrically after each sleep — but caps the result at
-/// [`MAX_RETRY_INTERVAL`] so a large multiplier with no total timeout cannot
-/// stall a command for hours (or overflow `Duration`).
-#[must_use]
-pub(crate) fn next_retry_interval(current: Duration, multiplier: f64) -> Duration {
-    if multiplier <= 1.0 || !multiplier.is_finite() {
-        return current;
-    }
-    Duration::try_from_secs_f64(current.as_secs_f64() * multiplier)
-        .unwrap_or(MAX_RETRY_INTERVAL)
-        .min(MAX_RETRY_INTERVAL)
 }
 
 /// Policy-like object that encapsulates a base policy instance.
@@ -484,19 +464,11 @@ impl Policy for BasePolicy {
     }
 
     fn server_timeout(&self) -> u32 {
-        if self.total_timeout > 0 {
-            self.socket_timeout()
-        } else {
-            0
-        }
+        retry_rules::server_timeout(self.socket_timeout, self.total_timeout)
     }
 
     fn socket_timeout(&self) -> u32 {
-        match (self.socket_timeout, self.total_timeout) {
-            (0, 0) => 0,
-            (d, 0) | (0, d) => d,
-            (d1, d2) => min(d1, d2),
-        }
+        retry_rules::socket_timeout(self.socket_timeout, self.total_timeout)
     }
 
     fn total_timeout(&self) -> u32 {
@@ -534,28 +506,3 @@ impl Policy for BasePolicy {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::next_retry_interval;
-    use aerospike_rt::time::Duration;
-
-    #[test]
-    fn retry_interval_grows_geometrically() {
-        // 500ms → 1s → 2s for multiplier 2.0 (Go's SleepMultiplier semantics).
-        let mut interval = Duration::from_millis(500);
-        interval = next_retry_interval(interval, 2.0);
-        assert_eq!(interval, Duration::from_secs(1));
-        interval = next_retry_interval(interval, 2.0);
-        assert_eq!(interval, Duration::from_secs(2));
-    }
-
-    #[test]
-    fn retry_interval_constant_for_multiplier_at_or_below_one() {
-        let interval = Duration::from_millis(500);
-        // 1.0 (the default) keeps the interval constant …
-        assert_eq!(next_retry_interval(interval, 1.0), interval);
-        // … and a sub-1.0 multiplier must never shrink it.
-        assert_eq!(next_retry_interval(interval, 0.5), interval);
-        assert_eq!(next_retry_interval(interval, 0.0), interval);
-    }
-}

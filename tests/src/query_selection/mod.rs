@@ -39,7 +39,7 @@ use crate::common;
 
 use aerospike::query::{PartitionFilter, QueryPlan, QuerySelection, Statement};
 use aerospike::{
-    as_bin, as_key, AdminPolicy, Bins, Client, ClientPolicy, CollectionIndexType, IndexType, Node,
+    as_bin, as_key, AdminPolicy, Bins, Client, CollectionIndexType, IndexType, Node,
     QueryPolicy, ReadPolicy, Recordset, Task, Value, Version, WritePolicy,
 };
 
@@ -605,7 +605,9 @@ async fn query_selection_explain_for_index_hint_on_wrong_existing_index() {
 const POOL_REUSE_STRESS_ITERATIONS: usize = 300;
 
 async fn single_connection_client() -> Client {
-    let mut policy = ClientPolicy::default();
+    // The suite's policy, so that the credentials and the choice of the
+    // alternate addresses are those of every other test.
+    let mut policy = common::client_policy().clone();
     policy.min_conns_per_node = 1;
     policy.max_conns_per_node = 1;
     Client::new(&policy, &common::hosts())

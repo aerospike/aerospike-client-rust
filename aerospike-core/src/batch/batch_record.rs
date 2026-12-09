@@ -13,6 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
+use crate::batch::row_rules;
 use crate::{Error, Key, Record, ResultCode};
 #[cfg(feature = "serialization")]
 use serde::Serialize;
@@ -98,7 +99,9 @@ impl BatchRecord {
     ///
     /// A client-side timeout reads as [`ResultCode::Timeout`]; any other
     /// client-side failure has no server code and reads as `None` here —
-    /// [`error`](Self::error) still has it.
+    /// [`error`](Self::error) still has it. A row that a node left out of
+    /// its answer is one of those: its error has
+    /// [`ClientResultCode::NoResponse`](crate::ClientResultCode::NoResponse).
     #[must_use]
     pub fn result_code(&self) -> Option<ResultCode> {
         match (&self.error, &self.record) {
@@ -196,6 +199,12 @@ impl BatchRecord {
         self.error = None;
     }
 
+    /// Whether the row has its outcome: a record or an error. A row that
+    /// has one is not sent again, and its outcome is not replaced.
+    pub(crate) const fn has_outcome(&self) -> bool {
+        row_rules::settled(self.record.is_some(), self.error.is_some())
+    }
+
     /// Stamp a row the server never answered with the failure that ended its
     /// command. The row takes a copy of `cause`: for a write row the copy
     /// keeps the cause's in-doubt flag (the request may have been applied),
@@ -207,7 +216,7 @@ impl BatchRecord {
         cause: &Error,
         txn: Option<&std::sync::Arc<crate::txn::Txn>>,
     ) {
-        if self.error.is_some() || self.record.is_some() {
+        if self.has_outcome() {
             return;
         }
         let mut row_error = cause.clone();

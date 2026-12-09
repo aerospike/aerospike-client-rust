@@ -495,19 +495,19 @@ impl Vector {
             return Err(Error::bad_response(format!("Invalid vector length: {len}")));
         }
 
-        let version = buf.read_u8(None);
+        let version = buf.read_u8(None)?;
         if version != VECTOR_VERSION {
             return Err(Error::bad_response(format!(
                 "Unsupported vector format version {version} (expected {VECTOR_VERSION})"
             )));
         }
-        let type_code = buf.read_u8(None);
+        let type_code = buf.read_u8(None)?;
         let Some(element_type) = VectorElementType::try_from_code(type_code) else {
             return Err(Error::bad_response(format!(
                 "Unknown vector element type code: {type_code}"
             )));
         };
-        let dimensions = buf.read_u32_little_endian(None) as usize;
+        let dimensions = buf.read_u32_little_endian(None)? as usize;
 
         if dimensions == 0 {
             return Err(Error::bad_response(format!(
@@ -681,6 +681,118 @@ impl fmt::Display for Vector {
     }
 }
 
+/// The two conversions between `f32` and `float16`, for every input. They
+/// are bit arithmetic written here, and a vector of `float16` built from
+/// `f32` elements is only as right as they are.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The value of a finite `float16`, built from its definition: the
+    /// significand as an integer, times a power of two. Every step is exact
+    /// in `f32`.
+    fn value_of(half: u16) -> f32 {
+        let (exponent, mantissa) = (i32::from((half >> 10) & 0x1f), u32::from(half & 0x03ff));
+        let (significand, mut power) = if exponent == 0 {
+            (mantissa, -24)
+        } else {
+            (mantissa + 1024, exponent - 25)
+        };
+        let mut value = significand as f32;
+        while power > 0 {
+            value *= 2.0;
+            power -= 1;
+        }
+        while power < 0 {
+            value /= 2.0;
+            power += 1;
+        }
+        if half & 0x8000 == 0 {
+            value
+        } else {
+            -value
+        }
+    }
+
+    /// A `float16` reads as the `f32` of its value, bit for bit: the two
+    /// zeros and the subnormals among them, an infinity as the infinity of
+    /// its sign and a NaN as a NaN.
+    #[kani::proof]
+    #[kani::unwind(26)]
+    fn a_float16_reads_as_its_value() {
+        let half: u16 = kani::any();
+        let read = f16_bits_to_f32(half);
+        if half & FLOAT16_EXPONENT_MASK == FLOAT16_EXPONENT_MASK {
+            if half & 0x03ff == 0 {
+                assert!(read.is_infinite());
+                assert_eq!(read.is_sign_negative(), half & 0x8000 != 0);
+            } else {
+                assert!(read.is_nan());
+            }
+        } else {
+            assert_eq!(read.to_bits(), value_of(half).to_bits());
+        }
+    }
+
+    /// An `f32` becomes the nearest `float16`, and of two that are as near,
+    /// the one with an even last bit. It keeps its sign, a zero included. A
+    /// magnitude of 65520 or more, half way to the power of two after the
+    /// largest `float16`, becomes the infinity; nothing else does, and no
+    /// number becomes a NaN.
+    ///
+    /// Nearest is stated with the two points half way to the neighbours of
+    /// the result: the magnitude lies between them, and on one of them only
+    /// when the result is even. Both points are exact in `f32`.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn an_f32_becomes_the_nearest_float16() {
+        let value: f32 = kani::any();
+        kani::assume(!value.is_nan());
+        let half = f32_to_f16_bits(value);
+        assert_eq!(half & 0x8000 != 0, value.is_sign_negative());
+
+        let (magnitude, result) = (value.abs(), half & 0x7fff);
+        assert!(result <= FLOAT16_EXPONENT_MASK, "a number became a NaN");
+        // The infinity stands where the next power of two would.
+        let at = |bits: u16| {
+            if bits == FLOAT16_EXPONENT_MASK {
+                65536.0
+            } else {
+                f16_bits_to_f32(bits)
+            }
+        };
+        if result > 0 {
+            let below = (at(result - 1) + at(result)) / 2.0;
+            assert!(magnitude >= below);
+            if magnitude == below {
+                assert!(result & 1 == 0);
+            }
+        }
+        if result < FLOAT16_EXPONENT_MASK {
+            let above = (at(result) + at(result + 1)) / 2.0;
+            assert!(magnitude <= above);
+            if magnitude == above {
+                assert!(result & 1 == 0);
+            }
+        }
+    }
+
+    /// A `float16` that is read and written again is the same bits, and a
+    /// NaN stays a NaN of its sign.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn a_float16_read_and_written_again_is_the_same() {
+        let half: u16 = kani::any();
+        let again = f32_to_f16_bits(f16_bits_to_f32(half));
+        if half & FLOAT16_EXPONENT_MASK == FLOAT16_EXPONENT_MASK && half & 0x03ff != 0 {
+            assert!(again & FLOAT16_EXPONENT_MASK == FLOAT16_EXPONENT_MASK && again & 0x03ff != 0);
+            assert_eq!(again & 0x8000, half & 0x8000);
+        } else {
+            assert_eq!(again, half);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,6 +816,30 @@ mod tests {
         let size = vector.wire_size();
         let mut buf = encode(vector, size);
         Vector::from_bytes(&mut buf, size).unwrap()
+    }
+
+    /// A vector of every element type, damaged in every small way and read
+    /// with the length it has, one less and one more: a vector or an error.
+    #[test]
+    fn any_vector_is_read_or_refused() {
+        for vector in [
+            Vector::float16(vec![0x3c00, 0x4000]),
+            Vector::float32(vec![1.5, -2.0]),
+            Vector::float64(vec![1.5, -2.0]),
+        ] {
+            let size = vector.wire_size();
+            let sample = encode(&vector, size).data_buffer.clone();
+            for damaged in crate::mangle::mangled(&sample) {
+                for len in [damaged.len(), damaged.len().saturating_sub(1), damaged.len() + 1] {
+                    let mut buf = Buffer::new(usize::MAX);
+                    buf.data_buffer.clone_from(&damaged);
+                    buf.data_offset = 0;
+                    if Vector::from_bytes(&mut buf, len).is_ok() {
+                        assert!(buf.data_offset <= damaged.len(), "{damaged:?}");
+                    }
+                }
+            }
+        }
     }
 
     fn craft(version: u8, type_code: u8, dimensions: u32, body: &[u8]) -> Buffer {

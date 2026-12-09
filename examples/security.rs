@@ -45,6 +45,37 @@ use aerospike::{
 const USER: &str = "example_user";
 const ROLE: &str = "example_role";
 
+/// Whether the cluster knows the example's role.
+async fn role_exists(client: &Client) -> bool {
+    matches!(
+        client.query_roles(&AdminPolicy::default(), Some(ROLE)).await,
+        Ok(roles) if !roles.is_empty()
+    )
+}
+
+/// Whether the cluster knows `user`.
+async fn user_exists(client: &Client, user: &str) -> bool {
+    matches!(
+        client.query_users(&AdminPolicy::default(), Some(user)).await,
+        Ok(users) if !users.is_empty()
+    )
+}
+
+/// Waits, for five seconds at most, until `done` says yes.
+async fn wait_until<F, Fut>(done: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..50 {
+        if done().await {
+            return;
+        }
+        aerospike_rt::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the cluster did not apply a security change in five seconds");
+}
+
 #[tokio::main]
 async fn main() {
     run().await;
@@ -83,6 +114,7 @@ pub async fn run() {
     let _ = client.drop_user(&apolicy, USER).await;
     let _ = client.drop_user(&apolicy, "example_pki_user").await;
     let _ = client.drop_role(&apolicy, ROLE).await;
+    wait_until(|| async { !user_exists(&client, USER).await && !role_exists(&client).await }).await;
 
     // ---- A role: read-write on one set, read everywhere in the namespace ----
     let privileges = [
@@ -102,6 +134,9 @@ pub async fn run() {
         .create_role(&apolicy, ROLE, &privileges, &[], 1_000, 100)
         .await
         .unwrap();
+    // The server applies a security change after it has answered, so the
+    // role may not be there for the next command yet.
+    wait_until(|| role_exists(&client)).await;
     println!("created role {ROLE}");
 
     // Add a privilege later, take one away, and tighten the quotas.
@@ -130,6 +165,7 @@ pub async fn run() {
         .create_user(&apolicy, USER, "s3cret-pa55word", &[ROLE])
         .await
         .unwrap();
+    wait_until(|| user_exists(&client, USER)).await;
     client.change_password(&apolicy, USER, "even-m0re-secret").await.unwrap();
     client.grant_roles(&apolicy, USER, &["read"]).await.unwrap();
     client.revoke_roles(&apolicy, USER, &["read"]).await.unwrap();

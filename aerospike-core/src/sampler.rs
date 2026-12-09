@@ -28,6 +28,7 @@
 
 #[cfg(test)]
 use crate::xor_shift::XorShift;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A probability sampler.
 ///
@@ -100,17 +101,116 @@ impl Sampler {
         Sampler::new(RANGE, (p * RANGE as f64) as u64)
     }
 
+    /// Whether a command with this draw is recorded by a sampler of
+    /// `threshold` in `range`. The one place the decision is made.
+    ///
+    /// A `range` of 0 records nothing. No constructor gives one.
+    #[must_use]
+    pub(crate) const fn takes(range: u64, threshold: u64, draw: u64) -> bool {
+        range != 0 && draw % range < threshold
+    }
+
     /// Returns `true` if the event should be sampled, drawing from `rand`.
     #[must_use]
     #[cfg(test)]
     pub(crate) const fn should_sample(&self, rand: &mut XorShift) -> bool {
-        // `range` is always >= 1 via the constructors, which are the only
-        // way to build one outside this module; the guard keeps a test-built
-        // `Sampler { range: 0, .. }` from dividing by zero.
-        if self.range == 0 {
-            return false;
+        Self::takes(self.range, self.threshold, rand.next_u64())
+    }
+}
+
+/// The sampler of a node: read by every command, replaced when the metrics
+/// policy changes. A reader gets the two numbers of one sampler, never the
+/// range of one and the threshold of another.
+///
+/// The count is odd while the numbers are being written. A reader that saw
+/// an odd count, or another count after the numbers than before them, reads
+/// again; a change of policy is rare, so it almost never does.
+#[derive(Debug)]
+pub(crate) struct SharedSampler {
+    writes: AtomicU64,
+    range: AtomicU64,
+    threshold: AtomicU64,
+    /// One writer at a time.
+    writer: std::sync::Mutex<()>,
+}
+
+impl SharedSampler {
+    pub(crate) const fn new(sampler: Sampler) -> Self {
+        SharedSampler {
+            writes: AtomicU64::new(0),
+            range: AtomicU64::new(sampler.range),
+            threshold: AtomicU64::new(sampler.threshold),
+            writer: std::sync::Mutex::new(()),
         }
-        rand.next_u64() % self.range < self.threshold
+    }
+
+    pub(crate) fn set(&self, sampler: Sampler) {
+        let _one = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.range.store(sampler.range, Ordering::SeqCst);
+        self.threshold.store(sampler.threshold, Ordering::SeqCst);
+        self.writes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn get(&self) -> Sampler {
+        loop {
+            let before = self.writes.load(Ordering::SeqCst);
+            let range = self.range.load(Ordering::SeqCst);
+            let threshold = self.threshold.load(Ordering::SeqCst);
+            if before % 2 == 0 && self.writes.load(Ordering::SeqCst) == before {
+                return Sampler { range, threshold };
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Whatever it is built from, a sampler has a range of 1 or more and a
+    /// threshold that is not above it; one of all records every draw and one
+    /// of none records no draw.
+    #[kani::proof]
+    fn a_sampler_is_a_fraction_between_none_and_all() {
+        let s = Sampler::new(kani::any(), kani::any());
+        assert!(s.range >= 1 && s.threshold <= s.range);
+        let draw: u64 = kani::any();
+        assert!(Sampler::takes(Sampler::all().range, Sampler::all().threshold, draw));
+        assert!(!Sampler::takes(Sampler::never().range, Sampler::never().threshold, draw));
+        if s.threshold == s.range {
+            assert!(Sampler::takes(s.range, s.threshold, draw));
+        }
+        if s.threshold == 0 {
+            assert!(!Sampler::takes(s.range, s.threshold, draw));
+        }
+    }
+
+    /// Any two numbers and any draw give an answer: the pair a node reads
+    /// in the middle of a change of policy does not stop the command. And
+    /// of `range` draws in a row, exactly `threshold` are recorded: here for
+    /// every sampler of a range up to 4.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_sampler_records_its_fraction_of_the_draws() {
+        let _ = Sampler::takes(kani::any(), kani::any(), kani::any());
+        let s = Sampler::new(kani::any(), kani::any());
+        kani::assume(s.range <= 4);
+        let first: u64 = kani::any();
+        kani::assume(first <= u64::MAX - 4);
+        let mut taken = 0;
+        let mut k = 0;
+        while k < s.range {
+            if Sampler::takes(s.range, s.threshold, first + k) {
+                taken += 1;
+            }
+            k += 1;
+        }
+        assert_eq!(taken, s.threshold);
     }
 }
 

@@ -42,8 +42,8 @@ const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
 const IMDS_TOKEN_TTL: &str = "21600";
 const IMDS_CREDENTIALS: &str = "/latest/meta-data/iam/security-credentials/";
 
-/// AWS credentials used to sign requests. `Debug` shows only the access key
-/// id.
+/// AWS credentials used to sign requests. `Debug` shows neither the secret
+/// nor the access key id, so that no log line carries either.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
     access_key_id: String,
@@ -126,11 +126,7 @@ impl Credentials {
 
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Credentials{{access_key_id={}, expiration={}}}",
-            self.access_key_id, self.expiration
-        )
+        write!(f, "Credentials{{expiration={}}}", self.expiration)
     }
 }
 
@@ -289,11 +285,8 @@ impl Chain {
             Err(e) => return Err(e),
         };
         state.source = Some(found);
-        info!(
-            "AWS EC2 seed provider credentials from {}: access key {}",
-            found.label(),
-            credentials.access_key_id
-        );
+        // The source only: the access key id is not for a log.
+        info!("AWS EC2 seed provider credentials from {}", found.label());
         Ok(credentials)
     }
 
@@ -800,7 +793,8 @@ mod tests {
         let creds = c.get(deadline()).await.unwrap();
         assert_eq!(creds.access_key_id(), "CFGKEY");
         assert_eq!(c.source().await, Some(CredentialSource::Config));
-        assert_eq!(format!("{creds:?}"), "Credentials{access_key_id=CFGKEY, expiration=0}");
+        // Neither the secret nor the access key id is printed.
+        assert_eq!(format!("{creds:?}"), "Credentials{expiration=0}");
     }
 
     #[aerospike_macro::test]

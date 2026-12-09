@@ -13,18 +13,24 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-/// Specifies whether a command, that needs to be executed on multiple cluster nodes, should be
-/// executed sequentially, one node at a time, or in parallel on multiple nodes using the client's
-/// thread pool.
+/// How a batch asks the nodes that hold its keys: from the task of the
+/// caller, or from one task for each node.
+///
+/// In both modes a batch is over when every node it asked has answered or
+/// failed. A node that fails does not stop the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Concurrency {
-    /// Issue commands sequentially. This mode has a performance advantage for small to
-    /// medium sized batch sizes because requests can be issued in the main transaction thread.
+    /// The nodes are asked from the task of the caller, with no task started
+    /// for them. The nodes that hold two keys or more of the batch are asked
+    /// at the same time; then the nodes that hold one key each are asked one
+    /// after another, each with a single-record command. No task is started,
+    /// which is the cheaper way for a small or medium batch.
     Sequential,
 
-    /// Issue all commands in parallel threads. This mode has a performance advantage for
-    /// extremely large batch sizes because each node can process the request immediately. The
-    /// downside is extra threads will need to be created (or taken from a thread pool).
+    /// Every node is asked at the same time. With Tokio, each node that
+    /// holds two keys or more gets a task of its own, so the nodes are served
+    /// by all the threads of the runtime. That pays for a very large batch;
+    /// starting the tasks costs a small one more than it gains.
     #[default]
     Parallel,
 }

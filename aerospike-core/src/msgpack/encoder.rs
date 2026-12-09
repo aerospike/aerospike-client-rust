@@ -677,6 +677,123 @@ pub fn pack_f64(buf: &mut Option<&mut Buffer>, value: f64) -> usize {
     9
 }
 
+/// Proofs by Kani (`cargo kani`) of the msgpack numbers and headers: see
+/// `proofs/client/README.md` at the workspace root.
+///
+/// Each harness packs once without a buffer, for the size, and once into a
+/// buffer, and then reads the bytes by the msgpack specification, which
+/// the harness spells out for itself: what the packer wrote is the value
+/// it was given, in the bytes it counted, for every value.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn be(bytes: &[u8]) -> u64 {
+        let mut value = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            value = (value << 8) | bytes[i] as u64;
+            i += 1;
+        }
+        value
+    }
+
+    /// The integer at the start of `bytes` and the bytes it takes, by the
+    /// msgpack specification.
+    fn integer_in(bytes: &[u8]) -> (i64, usize) {
+        match bytes[0] {
+            marker @ 0x00..=0x7f => (marker as i64, 1),
+            marker @ 0xe0..=0xff => (marker as i8 as i64, 1),
+            MSGPACK_MARKER_U8 => (bytes[1] as i64, 2),
+            MSGPACK_MARKER_U16 => (be(&bytes[1..3]) as i64, 3),
+            MSGPACK_MARKER_U32 => (be(&bytes[1..5]) as i64, 5),
+            MSGPACK_MARKER_U64 => (be(&bytes[1..9]) as i64, 9),
+            MSGPACK_MARKER_I8 => (bytes[1] as i8 as i64, 2),
+            MSGPACK_MARKER_I16 => (be(&bytes[1..3]) as i16 as i64, 3),
+            MSGPACK_MARKER_I32 => (be(&bytes[1..5]) as i32 as i64, 5),
+            MSGPACK_MARKER_I64 => (be(&bytes[1..9]) as i64, 9),
+            _ => panic!("not an integer"),
+        }
+    }
+
+    /// Any integer is packed as that integer, in the bytes counted for it.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn an_integer_is_packed_as_itself_in_the_bytes_counted() {
+        let value: i64 = kani::any();
+        let counted = pack_integer(&mut None, value);
+        let mut buffer = Buffer::for_proof(9);
+        let written = pack_integer(&mut Some(&mut buffer), value);
+        assert_eq!(written, counted);
+        assert_eq!(buffer.data_offset(), counted);
+        let (read, taken) = integer_in(&buffer.data_buffer);
+        assert_eq!(read, value);
+        assert_eq!(taken, counted);
+    }
+
+    /// The count in the header at the start of `bytes` and the bytes the
+    /// header takes: `fix` is the marker of the short form and `fix_max`
+    /// the largest count it holds, `wide` the marker of the 16-bit form.
+    fn header_in(bytes: &[u8], fix: u8, fix_max: u8, wide: u8) -> (u64, usize) {
+        let marker = bytes[0];
+        if marker >= fix && marker - fix <= fix_max {
+            ((marker - fix) as u64, 1)
+        } else if marker == wide {
+            (be(&bytes[1..3]), 3)
+        } else if marker == wide + 1 {
+            (be(&bytes[1..5]), 5)
+        } else {
+            panic!("not a header of this kind")
+        }
+    }
+
+    /// A list of any count that 32 bits hold is headed by that count.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_list_header_carries_its_count() {
+        let count: usize = kani::any();
+        kani::assume(count <= u32::MAX as usize);
+        let counted = pack_array_begin(&mut None, count);
+        let mut buffer = Buffer::for_proof(5);
+        let written = pack_array_begin(&mut Some(&mut buffer), count);
+        assert_eq!((written, buffer.data_offset()), (counted, counted));
+        assert_eq!(header_in(&buffer.data_buffer, 0x90, 15, 0xdc), (count as u64, counted));
+    }
+
+    /// A map of any count that 32 bits hold is headed by that count.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_map_header_carries_its_count() {
+        let count: usize = kani::any();
+        kani::assume(count <= u32::MAX as usize);
+        let counted = pack_map_header(&mut None, count);
+        let mut buffer = Buffer::for_proof(5);
+        let written = pack_map_header(&mut Some(&mut buffer), count);
+        assert_eq!((written, buffer.data_offset()), (counted, counted));
+        assert_eq!(header_in(&buffer.data_buffer, 0x80, 15, 0xde), (count as u64, counted));
+    }
+
+    /// A string or a blob of any length that 32 bits hold is headed by
+    /// that length. The 8-bit form is the string's own.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_string_header_carries_its_length() {
+        let len: usize = kani::any();
+        kani::assume(len <= u32::MAX as usize);
+        let counted = pack_string_begin(&mut None, len);
+        let mut buffer = Buffer::for_proof(5);
+        let written = pack_string_begin(&mut Some(&mut buffer), len);
+        assert_eq!((written, buffer.data_offset()), (counted, counted));
+        let bytes = &buffer.data_buffer;
+        let read = if bytes[0] == 0xd9 {
+            (bytes[1] as u64, 2)
+        } else {
+            header_in(bytes, 0xa0, 31, 0xda)
+        };
+        assert_eq!(read, (len as u64, counted));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

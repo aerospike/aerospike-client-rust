@@ -28,7 +28,9 @@
     `dns` (`discovery::dns::DnsSeedCandidateProvider`: A/AAAA or SRV records, bounded by its timeout)
     and, with the new `discovery-aws` feature (on by default), `aws-tags`
     (`discovery::aws::AwsEc2TagSeedCandidateProvider`: running EC2 instances by filter, SigV4 signed,
-    with the standard credential chain and a credentials hook). A provider that needs periodic refresh
+    with the standard credential chain and a credentials hook; the log names the source of the
+    credentials only, and neither it nor `Debug` of `Credentials` prints the access key id or the
+    secret). A provider that needs periodic refresh
     is refreshed every `discovery_refresh_interval`, on a background task of the client or on the
     tend task (`discovery_execution_mode`, see CLIENT-5976 below). A provider
     that fails at construction with no seed left fails `Client::new` with
@@ -37,10 +39,26 @@
     `discovery::AddressTranslator` applied to every advertised address (`Endpoint`: node name, TLS
     name, host, port and the standard or alternate source list). Built in: `static-map` (the default,
     over `ip_map`), `port-map` (`host:port` or node name to `host:port`) and `pass-through`.
-    `translation_on_miss` decides a miss: `PassThrough` (the default) or `Strict`
-    (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). Two nodes translated to
-    the same address collide (`ClientResultCode::TranslationCollision`, -26): neither is connected and
-    a live node is kept. The translator is told about cluster view changes.
+    A translator's `close` is called once when its client is closed, and once when the client
+    could not be constructed, also when its policy or its seed hosts are refused before anything
+    is connected. It is not called while an attempt at a peer off the tend is still in
+    `translate`: those attempts are stopped and waited for first. A translator that panics costs
+    the address it was asked about, which is left out with a warning, and not the tend; a panic
+    in `on_cluster_view_changed` or `close` is a warning.
+    `translation_on_miss` decides a miss: `PassThrough` (the default: the advertised address is
+    connected, with one warning for each node and address when the translator is one the policy
+    sets; the client remembers 4096 of them and then starts again, so that a cluster whose nodes
+    change address does not grow the list for good) or `Strict`
+    (`ClientResultCode::TranslationMiss`, -25: the endpoint is not connected). An address that two
+    nodes have after translation is used by neither: each goes on to its next address, and a live
+    node is kept. Two addresses are one when the port is the same and the host name is, whatever
+    its case; names are not resolved. An address that answers under the name of a node the client
+    already has is skipped the same way, and one that is the socket of another live node stops the
+    peer there. A node left with no address of its own is reported as a warning
+    (`ClientResultCode::TranslationCollision`, -26) that lists its shared addresses with the node
+    that has each, the first three, and the addresses it did not try. Each skipped address is
+    logged: a warning when the translator produced it, information when the server advertised it.
+    The translator is told about cluster view changes.
   * [CLIENT-5737] YAML configuration (`dynamic-config`): `static.client.ip_map`,
     `static.client.use_services_alternate`, `static.client.discovery` (`provider`, `merge_policy`,
     `execution_mode`, `refresh_interval_ms`, `refresh_timeout_ms`, `tend_refresh_deadline_ms`, `dns`,
@@ -64,7 +82,10 @@
     later is used by later re-seeds. A tend that finds no active node asks the task for a refresh at
     once, without waiting for it: at most once per refresh interval, never while a refresh is
     running, and never in tend mode. `Client::close` waits for a refresh in flight for at most the
-    refresh timeout, then cancels it, and the provider is closed once. Construction fails when the
+    refresh timeout, then cancels it, and the provider is closed once. A client that could not be
+    constructed closes its provider too, once, before the error is returned, also when its policy
+    or its seed hosts are refused before anything is connected. A provider that panics
+    has failed that refresh, as one that returned an error has, and the next refresh is made. Construction fails when the
     refresh timeout is 0 in thread mode, and when a built-in provider's timeout exceeds the refresh
     timeout (thread mode) or the tend refresh deadline (tend mode). The YAML keys `execution_mode`
     and `refresh_timeout_ms` used to be refused, so a file written for another client did not load.
@@ -83,9 +104,26 @@
   * [CLIENT-5963] A seed or peer hostname that resolves to several addresses (a PrivateLink endpoint
     resolves to one per zone) is no longer validated one address after another with a full connect
     timeout each, which let one unreachable address hold a new node back, and the tend with it. The
-    addresses are connected a step apart: the one that last validated first, the next after 250 ms
-    or at once when one fails, and the first to connect is validated. A peer's connects end by the
-    tend interval; a seed's are bounded by the connect timeout only.
+    addresses are connected a step apart: the one that last validated first, the next a step later
+    (250 ms for a seed, 100 to 250 ms for a peer) or at once when one fails, and the first to
+    connect is validated. A peer's connects in the tend end by the tend interval; a seed's are
+    bounded by the connect timeout only.
+  * [CLIENT-6068] A peer hostname with several addresses has them connected the peer's time over
+    their number apart, no less than 100 ms and no more than 250 ms, where the time is the tend
+    interval, or the connect timeout when one is set and is shorter: with five addresses or more
+    the last ones used to be started too late, or never. The node is validated on the connection
+    that completed first, where it used to be closed and a second one opened. A peer's whole
+    validation in the tend (TLS, login and the info request) now ends by the tend interval, as
+    its connects do, so a peer that takes the connection and then stalls no longer holds the tend
+    for the login timeout. That holds for a peer listed by one address as well. A peer retried
+    off the tend, or found through a seed while the cluster is seeded, keeps the connect and login
+    timeouts, so a peer that needs longer than the tend interval still joins. A seed's addresses
+    stay 250 ms apart.
+  * A TLS handshake now ends by the connect timeout, which the TCP connect and the handshake
+    share: the handshake has what the connect left. It had no bound of its own: a seed, or a node
+    on its tend connection, that took the connection and never answered the hello held the tend,
+    and `Client::close` with it, for as long as the connection stayed open. A connection opened
+    for the pool was bounded already.
   * [CLIENT-5963] A node reached through a hostname that fails three tends running is tried on
     another address of that name: one address per tend, within the smaller of the connect timeout
     and half the tend interval, and only an address that answers with the node's own name and
@@ -106,6 +144,29 @@
     used to copy and compare the expression 500 times per request.
 
 * **Changes**
+  * [CLIENT-6049] Pluggable discovery follows PRD v35 and tech spec v25, as the Java client does
+    since CLIENT-6033:
+    * `static.client.discovery.dns.record_type` is read in any case. `A` and `SRV` were refused,
+      and only `a` and `srv` taken.
+    * A node with no alternate access address under `use_services_alternate` is an error with
+      code -28 (`ClientResultCode::AlternateAddressMissing`, Java's `ALTERNATE_ADDRESS_MISSING`),
+      where it had the code of any client error (-1). `ErrorKind::AlternateAddressMissing` is the
+      same. A peer that is left out for it is logged as a warning, not as an error.
+    * A seed candidate provider whose first answer has no host, when the merge policy leaves no
+      seed either, fails construction with `SeedDiscoveryFailed` (-27), as one that failed does.
+      The client used to be made with no node. The message of both says what the merge had:
+      "Merge policy: replace, configured seeds: 0". The static provider is not concerned.
+    * Under `TranslationMissMode::Strict` a seed is refused like a peer when the translator has a
+      mapping for none of the addresses the seed advertises for itself; with one mapped address it
+      is used. The seed used to be connected on the address it was configured with. When no seed
+      is left, construction fails with the `TranslationMiss` error itself (-25), which names the
+      node, the address, the list and the translator, where a refused seed with no alternate
+      address was the only error reported so. A strict configuration must now map its seeds too.
+    * In tend mode `discovery_tend_refresh_deadline` is measured, not enforced. A refresh that
+      runs past it was cancelled and its answer lost; it now holds the tend until it returns, and
+      its answer is published. After three consecutive overruns the provider is disabled as
+      before, and the seed list it published last is kept, where the list of initialization was
+      put back.
   * [CLIENT-5975] An empty answer from a seed candidate provider's periodic refresh is now published
     like any other, as the tech spec requires: the merge policy is applied to it, so under
     `SeedMergePolicy::Replace` an empty refresh leaves an empty seed list. It used to be dropped and
@@ -116,16 +177,20 @@
     `discovery_execution_mode` to `DiscoveryExecutionMode::Tend` (YAML `execution_mode: tend`) for
     the earlier behaviour, where `discovery_tend_refresh_deadline` applies; it is not looked at in
     thread mode. The `aws-tags` provider runs in thread mode only: `supports_deadline` is `false`,
-    its default `timeout` is 2000 ms (was 80 ms), and client construction fails with an invalid
-    argument error in tend mode. The `dns` provider runs in either mode, and a `timeout` that is not
+    its default `timeout` is 5000 ms (was 80 ms) and bounds every refresh, the first in the client
+    constructor included (`Builder::init_timeout`, `init_timeout()` and the YAML key
+    `init_timeout_ms` are gone; the key is passed over like any unknown one), and client
+    construction fails with an invalid argument error in tend mode. The `dns` provider runs in either mode, and a `timeout` that is not
     set is 2000 ms in thread mode and 80 ms in tend mode (`dns::DEFAULT_TIMEOUT_MS` is now 2000,
     `dns::DEFAULT_TEND_TIMEOUT_MS` 80).
   * [CLIENT-5975] `SeedCandidateProvider::supports_deadline` is optional and defaults to `false`.
     Only a provider that is refreshed on the tend task (tend mode) must return `true`.
-  * [CLIENT-5975] A host with port 0 from a seed candidate provider is dropped with a warning and
-    the provider's other hosts are used; an address translator's answer with port 0 counts as a
-    miss, so `translation_on_miss` decides what follows. A port is 1 to 65535. The built-in `dns`
-    and `aws-tags` providers already refused port 0 when built.
+  * [CLIENT-5975] A host with an empty name or with port 0 from a seed candidate provider fails
+    the whole refresh, as an error from the provider does: the list before it is kept, and the
+    error names the provider and the host's place in the answer. A host that is a configured seed
+    is taken as it is. An address translator's answer with port 0 counts as a miss, so
+    `translation_on_miss` decides what follows. A port is 1 to 65535. The built-in `dns` and
+    `aws-tags` providers already refused port 0 when built.
   * [CLIENT-5862] `max_retries = 0` on a query or scan now means one attempt and no retry, as it
     does for a single-record command and a batch, and in the Java and Go clients. It used to switch
     the retry limit off: such a query retried until its total timeout, and without one (the query
@@ -152,6 +217,470 @@
     under `dynamic-config`, `discovery_registry`; `config::StaticConfig` gained `client_discovery`.
     Code that builds either with struct-update syntax from `Default` is unaffected.
 * **Bug Fixes**
+  * [CLIENT-6096] Over TLS 1.3, a write on a connection whose client certificate the server refused
+    (one on its `cert-blacklist`, say) was reported in doubt though the server never read it. A TLS
+    1.3 server checks the certificate after the client's handshake is over, so the client took the
+    connection for open, wrote the request, and met the refusal as a failed read. When the client
+    presents a certificate over TLS 1.3 and no login follows, it now confirms each new connection
+    with one info request before a command uses it: the refusal fails the open, as under TLS 1.2.
+    A command that still reads a fatal TLS alert as the first thing on a TLS 1.3 connection counts
+    its request as never sent, waits for another connection without spending a retry, and is not
+    in doubt. `tests/tls/run_tls13.sh` runs the TLS 1.3 checks against an Enterprise server whose
+    `protocols` is `TLSv1.3`, `TLSv1.2` and both.
+  * [CLIENT-6075] `Client::new` panicked with a division by zero when
+    `ClientPolicy::buffer_pool_max_size` was above `1 << 62`: the size classes were counted by
+    doubling past the top of `usize`. The largest class is now built without the overflow.
+  * [CLIENT-6076] A compressed reply made the connection give up its pooled buffer: the inflated
+    reply went into a fresh allocation that replaced the lease, so the next large command leased
+    again and the allocation was never returned to the pool. The inflated reply now goes into a
+    pooled buffer and the one it replaces returns to the pool.
+  * [CLIENT-6077] With the buffer pool on, a command just under
+    `ClientPolicy::buffer_pool_threshold` could grow the connection's own buffer to twice its size,
+    past the threshold. The buffer was then given up and reallocated on the following commands.
+    With the default threshold of 64 KiB this affected commands of 32 KiB to 64 KiB. Growth in
+    place now stops at the threshold.
+  * [CLIENT-6078] With the buffer pool on and `buffer_pool_threshold` under 1024, a connection
+    reallocated its buffer on every command, because the 1024 bytes it starts with counted as
+    oversized. The connection keeps its own buffer up to 1024 bytes whatever the threshold.
+  * [CLIENT-6079] `Client::new` panicked with a division by zero when
+    `ClientPolicy::conn_pools_per_node` was 0. Zero is now taken as one pool.
+  * [CLIENT-6080] `Client::new` panicked with a capacity overflow when
+    `ClientPolicy::max_conns_per_node` was very large, such as `usize::MAX` for "no limit": each
+    pool set room aside for every connection it was allowed. A pool now sets aside room for at most
+    256 and grows as connections arrive. The idle sweep's bound overflowed for the same value and
+    no longer does. At the other end, `max_conns_per_node = 0` built a client that could run no
+    command: every one waited out its timeout on an empty pool. `Client::new` now refuses it with
+    an `InvalidArgument` error that names the field.
+  * [CLIENT-6081] A background open that never finished, because its task panicked or was dropped
+    with the runtime, kept its place in the count behind
+    `ClientPolicy::opening_connection_threshold` for good. With a threshold set, enough of them
+    stopped every node of the cluster from opening connections in the background. The place is now
+    given back however the open ends.
+  * [CLIENT-6100] Every tend read the peers list of every node, whether or not a peers generation
+    had changed: the flag that says "a generation changed" started raised and nothing lowered it. A
+    tend now reads the peers lists only when a node reports a new peers generation, a node's refresh
+    failed, or a listed peer has not joined yet. On a cluster that is not changing this is one info
+    request less for each node on each tend, and nodes are weighed for removal only on those tends.
+  * [CLIENT-6101] Under `ClientPolicy::seed_only_cluster`, with one seed unreachable, every tend
+    emptied the alias map and left the seeds that were connected without their aliases. Behind it,
+    on any cluster: a node the cluster did not take (a second node of a name it has, or a seed past
+    the count of a `seed_only_cluster`) was given aliases all the same, which kept the node and its
+    tend connection alive. Aliases now go only to the nodes the cluster takes.
+  * [CLIENT-6102] Under `ClientPolicy::seed_only_cluster`, a seed whose address started answering
+    as another node (a server replaced behind the address) stayed in the cluster as an inactive node
+    for the life of the client, and the node now behind the address was never connected. The
+    inactive node is now removed and its seed address is validated again on the next tend. A seed
+    that only fails is still kept.
+  * [CLIENT-6103] A `seed_only_cluster` could hold more nodes than it has seeds when one seeding
+    pass found several new nodes at once.
+  * [CLIENT-6104] A node removed from the cluster stayed in the partition map until another node
+    claimed each of its partitions. The map counted those partitions as owned, so `Client::new`
+    could take a map for complete while some partitions had no node to route to, and the map kept
+    the removed node alive: on a strong-consistency namespace with unavailable partitions, until the
+    node came back. A removed node is now taken out of the map in the tend that removes it.
+  * [CLIENT-6105] A `replicas` reply that declared more replicas than it carried bitmaps for was
+    accepted, and the rows without a bitmap kept their earlier owners. A reply whose bitmaps do not
+    match the replica count it declares is now refused and read again on the next tend.
+  * [CLIENT-6106] `Cluster::aliases` could lose the address of a node that is in the cluster.
+    Removing a node deleted its addresses from the alias map even when a newer node had taken one
+    over, as when a server restarts under a new node id on the same address.
+  * [CLIENT-6109] A connection that timed out in the middle of a reply is handed to a background
+    task that reads the rest of the reply (`timeout_delay`). When that task never finished, because
+    it panicked or was dropped with the runtime, the connection's place in the pool was never given
+    back, and the node could open one connection less for the life of the client. The place is now
+    given back however the task ends.
+  * [CLIENT-6110] The idle sweep looks only at the pooled connection that was returned first and
+    takes every other for fresher. A connection's idle deadline was set at its last read, not at
+    its return, so a connection could expire behind a fresher one and stay in the pool past
+    `ClientPolicy::idle_timeout` until the one in front of it expired too. The deadline is now set
+    as the connection is returned to the pool, so the pool is in the order of its deadlines.
+  * [CLIENT-6111] A node removed from the cluster closed only the connections that were idle at
+    that moment. A connection out with a command, and one being opened in the background, went back
+    into the removed node's pool afterwards and stayed open there until the last reference to the
+    node was gone. A removed node's pool now keeps nothing: such a connection is closed as it comes
+    back, and no new one is opened.
+  * [CLIENT-6112] A `seed_only_cluster` that was short of one seed validated all of its seeds on
+    every tend: it opened a connection to each seed it already held, built a node for it and threw
+    the node away. Only the seeds it is short of are validated now. A seed given by hostname is
+    still validated each time.
+  * [CLIENT-6113] `AddressTranslator::on_cluster_view_changed` was not called for a node that
+    joined from the seeds after construction: a seed of a `seed_only_cluster` that came up late,
+    and the nodes of a cluster that had lost every node and was seeded again. It is now called for
+    every tend that changes the node list, once per tend.
+  * [CLIENT-6119] A reply that declared a value shorter than its type takes made the client
+    panic with an out-of-bounds read: an integer or a float of fewer than 8 bytes, a GeoJSON value
+    shorter than its header. Every read of a reply is now checked, and a reply that is cut short
+    or declares a wrong length fails its command with `BadResponse`. A value is also held to the
+    length the reply declares for it, so one bad length no longer shifts the values after it.
+  * [CLIENT-6120] A reply with lists or maps nested a few hundred thousand deep ended the
+    process with a stack overflow, which no caller can catch: the value decoder and the parser of
+    the server's error detail call themselves once a level. Nesting deeper than 128
+    (`MAX_DEPTH`; the server allows 64) is now a `BadResponse`, and an error detail nested deeper
+    is read up to that point.
+  * [CLIENT-6121] A row of a query, a scan or a batch whose digest field was not 20 bytes made
+    the client panic. It is now a `BadResponse`. A Top-K row with such a field was ranked under an
+    all-zero digest; it is refused the same way.
+  * [CLIENT-6122] A reply field of length 0 made a debug build panic and a release build read the
+    rest of the reply from the wrong place, in the replies to `query_users`, `query_roles` and to
+    the command that adds keys to a transaction. A field of no length, or longer than the reply, is
+    now a `BadResponse`. A field of a user or a role is also held to the length the reply declares
+    for it, so a value that is read wrong cannot shift the fields after it.
+  * [CLIENT-6123] A reply to a single-record command (read, write, delete, touch, exists, the
+    transaction commands) whose declared size was smaller than its header made a debug build
+    panic; a release build failed the command with an invalid-argument error about a buffer size.
+    It is now a `BadResponse`.
+  * [CLIENT-6124] A reply to a read, an operate or a UDF call whose field section was corrupt (a
+    field of no length, or longer than the reply) was not refused: the bins were read from where
+    the walk of the fields had stopped, and the command could return a record made of the wrong
+    bytes. Such a reply is now a `BadResponse`. Where nothing follows the fields (a write, a
+    delete, a failed command) they stay optional, and what was read before the bad field is kept.
+  * [CLIENT-6127] A get, an exists and an operate that only reads never sent
+    `BasePolicy::read_mode_sc`: the header writer cleared the byte right after setting it. On a
+    strong-consistency namespace a read asked for as `Linearize`, `AllowReplica` or
+    `AllowUnavailable` ran as a `Session` read. Batch reads, queries and an operate that also writes
+    were not affected. The read mode is now sent. On an AP namespace the server refuses a
+    `Linearize` read with `UnsupportedFeature`: such a get used to succeed there, because the
+    mode never reached the server.
+  * [CLIENT-6128] A bin name longer than 15 bytes was refused by the client only in a put and
+    a get. In an operation (single-record, batch or query), in the bin list of a batch read and in
+    a query filter it was sent: the server refused one of 16 to 255 bytes, and one past 255 bytes
+    went out with its length cut to one byte, so the server read the rest of the name as the
+    operation's value. All of them are now refused with `InvalidArgument` before a byte is sent.
+  * [CLIENT-6129] A batch row with more than 65535 operations or bin names was sent with its
+    count cut to 16 bits, and the server read the operations past the count as the next row. It is
+    now refused with `InvalidArgument`, as a single-record command already was.
+  * [CLIENT-6130] `BatchWritePolicy::generation` and `BatchDeletePolicy::generation` above 65535
+    were sent cut to 16 bits, so a row that expected generation 65537 was applied to a record at
+    generation 1. A batch row carries its generation in 16 bits; a larger one is now refused with
+    `InvalidArgument`.
+  * [CLIENT-6131] With `use_compression` set on the policy a transaction command ran with, the
+    commands that verify, roll forward, roll back and close a transaction and that add keys to its
+    monitor were malformed: their header was written at a fixed place and not after the room kept
+    for compression. They are now written like every other command.
+  * [CLIENT-6132] An admin command larger than 1024 bytes made the client panic with an
+    out-of-bounds write: a login with a long external password or token, a role with many
+    privileges or a long allowlist, a long user or role name. The command is now given the room
+    it needs.
+  * [CLIENT-6133] More than 255 roles or privileges in one admin command, and a role name, a
+    privilege's namespace or a privilege's set name longer than 255 bytes, were sent with the count
+    or the length cut to one byte. They are now refused with `InvalidArgument`.
+  * [CLIENT-6139] A read with `Replica::MasterProles` could fail with an invalid-node error while
+    an active replica of its partition was in the map. The read drew its replica from a counter
+    that all such reads share, once for each try, so with another read in between it could try the
+    same closed node every time and never the active one. It now draws once and walks the
+    replicas from there. In a test with two readers and one of two replicas closed, about one
+    read in eight failed.
+  * [CLIENT-6140] A call that goes to any node (an info command, a UDF or index call, a read with
+    `Replica::Random`) could fail with "No active node" while the cluster had one, for the same
+    reason: a draw of a shared counter for each try. It now draws once and asks each node once.
+  * [CLIENT-6142] A single-record command whose policy sets `max_retries` to `usize::MAX` failed
+    before its first try: a debug build panicked on `max_retries + 1`, and a release build returned
+    `MaxRetriesExceeded` after 0 tries. The largest count now means retries until the deadline.
+  * [CLIENT-6143] The first retry of a command that had waited for a connection on its first try
+    (an empty pool) did not sleep for `sleep_between_retries` and did not move to the next
+    replica: a write that a node refused was sent to the same node again at once. It is now a
+    retry like any other.
+  * [CLIENT-6144] A batch whose `sleep_between_retries` was longer than the time it had left
+    slept until its total timeout ended it. It now returns at once with a timeout, as a
+    single-record command does.
+  * [CLIENT-6145] The error of a batch that reached its total timeout while a try was running had
+    no cause and no try count. It now carries both: `iteration()` and the failures of its tries in
+    the cause chain.
+  * [CLIENT-6146] The total timeout of a single-record command did not bound the reads of a try:
+    a try that started shortly before the deadline waited a whole socket timeout past it. Each
+    try now runs with the socket timeout or the time the call has left, whichever is less. And
+    an answer that came in more than one read, its head and then its body, gave each read that
+    time anew: a read with a total timeout of 400 ms whose head came after 300 ms waited until
+    700 ms for the body. The deadline of the call now bounds every read of the answer. The
+    stream of a query or a scan is not held to it, as before.
+  * [CLIENT-6147] An error kept the failure of every try of its call: `sub_errors()` of a
+    single-record command and the cause chain of a batch grew with the number of tries, and
+    a batch tried many times could overflow the stack when its error was dropped. A call now
+    keeps the failures of its last 32 tries; `iteration()` is still the number of tries made.
+  * [CLIENT-6148] A call that is retried with no `sleep_between_retries` and whose tries fail
+    without I/O (its node is refused for its error rate) kept its runtime thread until the call
+    ended. A retry with no sleep now yields to the runtime first.
+  * [CLIENT-6149] With a `sleep_multiplier` above 1, a `sleep_between_retries` longer than 60 s
+    was cut to 60 s after the first retry. The sleep is now never shorter than the one before.
+  * [CLIENT-6151] A write that was sent once and answered with `KEY_BUSY` or `DEVICE_OVERLOAD`
+    returned an error with `in_doubt()` true when no retry was left, although the server had
+    refused it. A write sent once is now in doubt only when that request got no answer or the
+    server's own timeout.
+  * [CLIENT-6152] The errors of the earlier tries of a call (`sub_errors()`, and the causes of a
+    batch error) were never in doubt. Each is now marked when its try ends: the failure of a
+    write that was sent and cut off is in doubt.
+  * [CLIENT-6153] A put, delete, touch, operate or UDF in a transaction that ended in doubt did
+    not add its key to the transaction's writes, so neither `commit` nor `abort` settled a
+    record the server may have written. The transaction is now told, as it is for batch rows.
+  * [CLIENT-6154] A write row of a batch that was sent twice and then answered with
+    `KEY_NOT_FOUND`, `FILTERED_OUT` or a UDF failure was not in doubt, although the first request
+    may have applied it. It is now, like rows answered with any other code, and a row in doubt
+    is added to the writes of the batch's transaction.
+  * [CLIENT-6155] The first write of a transaction, when the request that registers its key was
+    sent and not answered, returned an error that was not in doubt. And a `commit` whose mark
+    the server refused with `DEVICE_OVERLOAD` or `KEY_BUSY`, with no retry left, was reported in
+    doubt and the transaction could no longer be aborted. Both follow the in-doubt rule now.
+  * [CLIENT-6158] A node whose answer to the client's first questions held no `build` was let
+    into the cluster with version 0.0.0.0: the check for the oldest supported server (4.9.0.3)
+    was skipped, and the node was sent the info commands of servers before 8.1. Such a node is
+    now refused, like a node whose build cannot be read.
+  * [CLIENT-6160] A transaction that read a record that was not there (`get`, `exists`, a
+    reading `operate`, `touch`), or had a write refused for what the record is (create-only on a
+    record that exists, update-only on one that does not, a generation that does not match),
+    committed after another client had created or changed that record. The server sends the
+    record's version with such an answer; the single-record commands dropped it, and `exists`
+    recorded no version at all, found or not. The version is now a read of the transaction and the
+    commit verifies it, as for a row of a batch and as in the Java client.
+  * [CLIENT-6161] A commit took a verify answered `KEY_NOT_FOUND` or `FILTERED_OUT` for a read
+    that still held, and committed. Only `OK` is a read that verified, as in the Java client.
+  * [CLIENT-6162] The roll of a transaction's write whose connection was closed after the
+    request went out was reported as not in doubt: on its row, in `Txn::write_in_doubt` and on the
+    error of the commit (`RollForwardAbandoned`). A roll that timed out before anything was sent
+    was reported in doubt. A roll is now in doubt when it was sent and not answered, and the
+    error of a commit whose roll forward failed is in doubt when a row of the roll is.
+  * [CLIENT-6163] A commit or an abort called while a command of the transaction was still
+    running rolled the writes it knew of and closed the transaction; a write answered after that
+    was never rolled and stayed locked until the server gave the transaction up. Two commits, or
+    a commit and an abort, could also run side by side. `Client::commit` and `Client::abort` now
+    fail with `ClientResultCode::TxnFailed` and send nothing while a command of the transaction
+    is running or another commit or abort is; a command fails while a commit or an abort is
+    running. Call them once the commands of the transaction are over.
+  * [CLIENT-6165] A query or a scan that one node answered with an error no other round gets
+    past (a parameter error, for one) left a cursor that said done. `PartitionFilter::done()` was
+    true, and a query resumed from that cursor skipped the partitions of that node. The query now
+    ends with that error when the round is over, as in the Java client, and its cursor is not
+    done.
+  * [CLIENT-6166] `QueryHandle::wait` returned `Ok` for a query with a callback
+    (`query_foreach`) that a node had refused. The error went to the callback only. `wait` now
+    returns it.
+  * [CLIENT-6167] A query whose task for one node died, which a callback that panics does to
+    it, went on: it reported the panic as one error among the records, ran another round, gave
+    the callback the record it had panicked on a second time, and could end well with a cursor
+    that said done. Such a query now ends with that error, as in the Java client when a callback
+    throws: `QueryHandle::wait` returns it, a record stream ends with it, and the cursor is not
+    done.
+  * [CLIENT-6168] A node's answer to a query or a scan whose last message carried
+    `PARTITION_UNAVAILABLE` was taken for a complete answer: the records the node had not sent
+    were never asked for again, and the cursor said done. It is now the failure of that request,
+    and another round asks the next replica.
+  * [CLIENT-6169] A callback that stopped its query by returning `false` was called once more,
+    with "Max retries exceeded" or a timeout, and `QueryHandle::wait` returned that error, when
+    the policy allowed no other round (`max_retries` of 0) or the total timeout had passed. It
+    was also called again from the task of another node: with a record, when that node had not
+    given one yet (it waited for its turn under `max_concurrent_nodes`), and with the error of a
+    node that refused the query. A query its caller stopped now ends without an error and
+    without another call, and a node whose turn comes after the stop is not asked. A call that
+    was already running for another node when the callback returned `false` ends as before,
+    and one that starts in the same instant can still be made: the documentation of
+    `query_foreach` says so. A callback that panicked was called again as well, with records of
+    other nodes until their tasks ended and then with the error of its own panic. A panic now
+    stops the query at once and the callback is not called again; `QueryHandle::wait` returns
+    the error, as before.
+  * [CLIENT-6170] `PartitionFilter::by_range(begin, count)` with a count near `usize::MAX`
+    panicked on an overflow when the query started, in a build with overflow checks, and passed
+    the range check without them. A cursor read with `serde` had the same check. Both are now an
+    invalid-argument error.
+  * [CLIENT-6171] The error of `Client::query_operate` and `Client::query_execute_udf` never
+    said that the job might be running: `Error::in_doubt()` was false when a node was sent the
+    request and did not answer, and when one node refused a job that another node had taken.
+    Both are in doubt now. An error is not in doubt only when no node can be running the job.
+  * [CLIENT-6172] A query or a scan could give a record twice: once in a page, or in a query
+    that then failed, and once more from the cursor it left. It took a round that a node cut
+    short, another round after it, and a caller that took a record of the first after the second
+    had begun: the cursor did not count that record. The cursor now follows every record the
+    caller takes, whichever round delivered it.
+  * [CLIENT-6173] Every page of a query with `max_records` asked every node for every
+    partition again, the nodes that had already returned all their records among them. Each
+    such request came back empty, so the records were right and the work was not. A node that
+    returns fewer records than its share is now left out of the pages that follow, as in the
+    Java client. With that, a page asked from a cursor that says `done()` has no partition left
+    to ask, and it ends with the error the Java client throws there, where it was an empty page:
+    `ErrorKind::InvalidNode`, result code -3, "No nodes were assigned: the cursor is done, every
+    partition was read to its end". A query with no `max_records` from such a cursor is refused
+    the same way, before a node is asked; it asked every partition again and gave an empty
+    result (the Java client still does). The same error without that reason, for a query that
+    finds no node for another cause, had the code -1. Page with `while !cursor.done()`.
+  * [CLIENT-6174] A query or a scan asked a node again, round after round, when the node had
+    answered `DEVICE_OVERLOAD` or `KEY_BUSY`, and gave up at once on `INDEX_NOTFOUND` and
+    `INDEX_NOTREADABLE`, which an index that is still being built answers. It is now the other
+    way round, as in the Java client: another round follows a timeout, a node that cannot be
+    reached, `INDEX_NOTFOUND`, `INDEX_NOTREADABLE` and a partition the node does not serve; any
+    other answer ends the query with the node's own error, and its cursor is not done. A Top-K
+    query ends with any answer of a node that is an error, as before.
+  * [CLIENT-6176] `Client::batch` with no key that a node could take (every key in a namespace
+    the cluster does not have, or in partitions no node serves) failed and left `ops` holding
+    rows with no key, no policy and no error; `batch_foreach` did not call its hook. The rows now
+    come back, each with the reason it was not sent, and the hook is given every one.
+  * [CLIENT-6177] A node that refused a whole batch (`BATCH_DISABLED`, `BATCH_QUEUES_FULL`, a
+    request it could not read) says so in the last message of its answer. `Client::batch` took
+    that for the answer of the first row and returned `Ok(())`, with every other row left without
+    a record and without an error. The call now fails with the node's result code, and so do the
+    rows the node had not answered, as in the Java and Go clients. A batch refused with a code a
+    command is retried after (`DEVICE_OVERLOAD`, the server's timeout) is tried again.
+  * [CLIENT-6178] A row that a node left out of an answer that ended well had no record and no
+    error, like nothing a caller could tell from a success by its `error()`. It now has an error
+    with `ClientResultCode::NoResponse`. After `Client::batch` returns, every row has a record or
+    an error.
+  * [CLIENT-6179] A batch that was tried again on the same node (`Replica::Master`,
+    `MasterProles`, `Random`) sent every row again, the ones the node had answered among them:
+    a write was applied twice, and its second answer replaced the first, so a create-only write
+    that had succeeded came back as `KEY_EXISTS`. Only the rows that have no answer are sent
+    again now, as was already the case for `Sequence` and `PreferRack`. The Java client sends
+    them all again.
+  * [CLIENT-6180] A batch answer that named the same row twice replaced the first answer of
+    that row with the second. It now fails the batch like any answer that cannot be read; the
+    row keeps its first answer.
+  * [CLIENT-6181] A hook of `Client::batch_foreach` that panicked while the nodes were asked
+    at once (`Concurrency::Parallel`, the default) made the call return a client error and left
+    `ops` holding rows with no key. The panic now reaches the caller, as it did with
+    `Concurrency::Sequential`.
+  * [CLIENT-6183] A write of a transaction whose future was dropped after its request was sent
+    (a `tokio::time::timeout` or a `select!` around the call) was unknown to the transaction: the
+    commit did not roll it forward and the abort did not roll it back, and the record kept its
+    lock until the transaction expired on the server. The transaction is now told when the
+    future is dropped, as it is told of a write that timed out.
+  * [CLIENT-6184] A `commit` whose future was dropped while its mark was on the way to the
+    server left the transaction as it was before the mark, so an `abort` was accepted and could
+    roll back writes the server was rolling forward. The transaction is now left in
+    `TxnState::CommitFailed` and in doubt, as after a mark that timed out: the abort is refused
+    and another `commit` settles it.
+  * [CLIENT-6185] The writes of a batch of a transaction whose future was dropped after they
+    were sent were unknown to the transaction, like the single write above. They are now told
+    to it when the future is dropped.
+  * [CLIENT-6186] Dropping the future of a batch whose nodes are asked at once
+    (`Concurrency::Parallel`, the default, on Tokio) left the request of each node running in a
+    task of its own: the writes were still sent and answered, their connections stayed in use,
+    and inside a transaction a `commit` or an `abort` could start beside them. The tasks are now
+    stopped when the future is dropped, and none of them is left running beside a `commit` or an
+    `abort`: one made right after the drop waits until the tasks have stopped, for the total
+    timeout of the roll policy at most (a second when it is 0), and is refused after that.
+  * [CLIENT-6187] A `Client` that was dropped without `close` kept its tend task, and with the
+    task its nodes and their connections, until the process ended; a `close` whose future was
+    dropped at the wrong moment did the same. The tend task and the watcher of the configuration
+    file no longer keep the cluster alive: they end, and the connections are closed, within one
+    tend interval of the last `Client` (and the last query that reads from it) going away.
+  * [CLIENT-6188] With `timeout_delay` set, dropping the future of a call where no Tokio runtime
+    runs (a future kept after `block_on` returned, or dropped by a plain thread) panicked: the
+    connection was handed to a task that could not be started. The connection is closed there.
+  * [CLIENT-6189] With `timeout_delay` set, a read whose future was dropped in the middle of
+    its answer lost count of the bytes it had taken. The connection was read on from the wrong
+    place, went back to the pool in the middle of the answer, and the next command on it could
+    return the record of another key. The count is kept now.
+  * [CLIENT-6190] With `timeout_delay` set, a batch that gave up in the middle of the head of
+    a message left a connection whose late answer was read with a wrong length. The connection
+    could go back to the pool in the middle of the answer, and the next command on it could
+    return a row of the batch as its own answer; an answer that did not add up panicked the task
+    that read it. Such a connection is closed now, and so is one whose late answer cannot be
+    read.
+  * [CLIENT-6191] A connection kept the `timeout_delay` of the last command that set one. An
+    info or an admin command that took the connection later and whose future was dropped left it
+    to be read as the answer to a record command, and it could go back to the pool with a part
+    of the info answer unread. The setting is now cleared when a connection is taken from the
+    pool.
+  * [CLIENT-6192] `timeout_delay` bounded each read of a late answer, not the whole of it. An
+    answer that kept coming in pieces held its connection, and the place of that connection in
+    the pool, for as long as it came. The whole late answer now has `timeout_delay`, as the
+    policy says; after that the connection is closed.
+  * [CLIENT-6194] `Client::enable_metrics` with a policy of another `latency_unit`, called while
+    the metrics were read (`Client::metrics`, or the tend, every cycle), could leave times of the
+    old unit in the histograms of the new one: 5 milliseconds reported as 5 microseconds, for the
+    life of the client. With a policy of other buckets the same race lost the times. A change of
+    policy and a read of the metrics now exclude each other.
+  * [CLIENT-6195] A node that was being validated while `Client::enable_metrics` ran joined the
+    cluster with metrics off and with the policy of before, and nothing of it was counted until
+    the next `enable_metrics`; one that joined across a `disable_metrics` went on recording. A
+    node now takes the metrics policy of the moment it joins.
+  * [CLIENT-6249] A command that found a node's pool empty failed at once whenever the node's last
+    background open of a connection had failed, also on a healthy node that held many connections:
+    an open that fails on the client's own limit of open files says nothing of the node. Under a
+    burst every command that missed the pool then failed, the node's error rate tripped the
+    circuit breaker, and the node was locked out. Such a command now fails at once only when the
+    node holds no open connection; while it holds any, the command waits for one to come back to
+    the pool. A node that refuses connections still fails its commands at once.
+  * [CLIENT-6197] A background open of a connection that began while a node was down and failed
+    after the node had answered again left its failure with the node. The next command that found
+    the pool empty then failed at once with "Could not open network connection", although the node
+    was up; with `max_retries` of 0 the call was lost. Such a failure is now dropped: only an open
+    that began after the node last answered speaks for the node.
+  * [CLIENT-6198] `truncate`, `register_udf`, `remove_udf`, `set_xdr_filter` and the commands that
+    create or drop an index took a reply of the node that did not hold the command for success. A
+    reply that says nothing of the command now fails the call with `ErrorKind::BadResponse`, as the
+    Java client does.
+  * [CLIENT-6199] The first write of a transaction makes the monitor record when it registers its
+    key. When that command was sent and not answered, because the call timed out or was dropped, the
+    client did not know whether the record was there, and neither `commit` nor `abort` closed it:
+    the record stayed on the server until the transaction expired. Both now close a monitor that may
+    have been made.
+  * [CLIENT-6200] `Client::close` called while another `close` was at work returned at once, with
+    the tend task of the client still running; so did a `close` that followed one whose future had
+    been dropped. Every `close` now returns when the tend has ended.
+  * [CLIENT-6201] A query or a scan numbered the records of each partition in 32 bits. A partition
+    that gave more than 4,294,967,295 records in one run overflowed the number: a panic in a debug
+    build, and in a release build a cursor that stopped moving, so that a query resumed from it
+    delivered records again. The number has 64 bits now.
+  * [CLIENT-6202] `Txn::with_timeout` cut a timeout of more than `u32::MAX` seconds to its low 32
+    bits: `u32::MAX` + 6 seconds became 5 seconds. Such a timeout is now sent as `u32::MAX` seconds.
+  * [CLIENT-6203] The documentation of `BatchPolicy::respond_all_keys` said that the client stops
+    a batch at the first node that fails when the nodes are asked in sequence, and that of
+    `Concurrency::Sequential` said the nodes are asked one at a time. Neither was so: a failing node
+    never stops the batch for the others, and `Sequential` asks the nodes from the task of the
+    caller, those that hold several keys at the same time. The documentation now says what the
+    client does. No behaviour changes.
+  * [CLIENT-6204] The client named itself (`user-agent-set`) to every node it validated, also to
+    one it then dropped: a node found a second time, as a seed and as the peer of another seed, was
+    told twice at every start. A node is now told once, when it joins the cluster.
+  * [CLIENT-6205] The command that registers the keys of a write in the monitor record of a
+    transaction did not take `sleep_multiplier` from the policy of the write: its retries slept a
+    constant time where the caller had asked for a growing one. It takes it now, as the commands of
+    `commit` and `abort` already did.
+  * [CLIENT-6206] While the metrics policy changed, a command could be sampled by the range of the
+    old sampler and the threshold of the new one, a fraction that neither policy asked for: from 1
+    in 10 to 500 in 1000, such a command was always recorded. A command is now sampled by one
+    sampler or the other.
+  * [CLIENT-6207] The documentation of `LatencyUnit::Milliseconds` now says that a time is
+    recorded in whole milliseconds, rounded down: the sum and the average of commands that take less
+    than 1 ms read 0. No behaviour changes.
+  * [CLIENT-6208] A `commit` or an `abort` whose future was dropped in the middle of its roll, or
+    whose roll failed, could not be finished: the same call made again returned `AlreadyCommitted`
+    or `AlreadyAborted` and sent nothing, and the writes the roll had not reached stayed locked
+    until the transaction expired on the server. The call made again now finishes the roll and
+    closes the monitor, then returns the same status. A call on a transaction that was finished
+    still sends nothing.
+  * [CLIENT-6209] A request is built from one reading of the deadline of its transaction and of
+    the position each partition of a query resumes from. The pass that adds up the size of a request
+    and the pass that writes it each read them, so a deadline set by another command of the
+    transaction between the two gave a panic in the encoder or a request whose header did not count
+    a field, and a partition listed to resume with no position gave a request that did not add up;
+    such a partition is refused now. No call of the client was found that reaches either.
+  * [CLIENT-6210] A query or a scan whose `Recordset` is dropped before its end is closed, and so
+    is an aggregation whose `ResultSet` is dropped. The tasks of the query held the record set,
+    which holds both ends of its queue, so a stream dropped without `close` left them waiting for
+    room in the queue for the life of the process, each with a connection to its node.
+    `Recordset::close` and `ResultSet::close` are unchanged.
+  * [CLIENT-6228] A client with no credentials that connects to a cluster with security on was
+    told "Invalid cluster node: Missing node name". The server refuses such a client with one line,
+    `ERROR:80:not authenticated`, in place of every answer, and the client now reports that line:
+    the error is the server's code 80 with its text, "The node refused the client: not
+    authenticated". A node that refuses the client during a tend is reported the same way.
+  * [CLIENT-6227] With a password, adding a node hashed the password once for each of its connection
+    queues and once more for its tend connection, tens of milliseconds each on a runtime worker,
+    before the node could be used. And only the cluster learned of a password changed with
+    `change_password`: a node added afterwards logged in with the old password on its own
+    connections, and the nodes already there kept the old one for their later logins. The client now
+    has one password hash that every node and queue reads when it logs in: adding a node hashes
+    nothing, and a changed password is used by all of them from the next login on. A second
+    `change_password` of the client's own user also failed, because it gave the server the password
+    the client was made with as the old one; it now gives the current one. With external
+    authentication a login also sends the password itself, and that one stayed the password the
+    client was made with after a change, so every later login was sent the new hash beside the old
+    password; it is now the changed one too. Server 8.2 keeps no password of a directory user
+    and refuses the change, so this last case cannot happen there: the change keeps the client in
+    step with the Java client. The codes a server with LDAP answers a login with had no name, and
+    a wrong directory password read "Unknown server error code: 93"; `ResultCode` now has
+    `LdapNotEnabled` (90), `LdapSetup` (91), `LdapTlsSetup` (92), `LdapAuthentication` (93) and
+    `LdapQuery` (94). `change_password` of the client's own user hashed the new password twice,
+    once for the server and once to keep it; it hashes it once. The hash is no longer printed in
+    the `Debug` output of a node.
   * [CLIENT-6006] `query_roles` panicked, or returned garbled roles or a bogus server error, when a
     role held a privilege code this client has no name for that is below 10, such as backup-admin
     (5) or restore-admin (6) from a server started with `--preview backup-restore`. An unnamed code

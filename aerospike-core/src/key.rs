@@ -14,14 +14,12 @@
 // the License.
 
 use std::fmt;
-use std::io::Cursor;
 use std::result::Result as StdResult;
 
 use crate::cluster::node;
 use crate::errors::Result;
 use crate::Value;
 
-use byteorder::{LittleEndian, ReadBytesExt};
 use ripemd::digest::Digest;
 use ripemd::Ripemd160;
 
@@ -132,18 +130,15 @@ impl Key {
     }
 
     /// Returns the partitionId of the key.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the digest slice cannot be read as a `u32` in little-endian byte order.
-    pub fn partition_id(&self) -> usize {
-        let mut rdr = Cursor::new(&self.digest[0..4]);
-
-        // CAN'T USE MOD directly - mod will give negative numbers.
-        // First AND makes positive and negative correctly, then mod.
-        // For any x, y : x % 2^y = x & (2^y - 1); the second method is twice as fast
-        rdr.read_u32::<LittleEndian>().unwrap() as usize & (node::PARTITIONS - 1)
+    pub const fn partition_id(&self) -> usize {
+        partition_of(&self.digest)
     }
+}
+
+/// The partition a digest belongs to: its first two bytes as a
+/// little-endian number, of which the server keeps the low 12 bits.
+pub const fn partition_of(digest: &[u8; 20]) -> usize {
+    u16::from_le_bytes([digest[0], digest[1]]) as usize & (node::PARTITIONS - 1)
 }
 
 impl fmt::Display for Key {

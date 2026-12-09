@@ -177,11 +177,13 @@ async fn example_query() {
 
 #[aerospike_macro::test]
 async fn example_query_top_k() {
+    let _jobs = common::top_k_jobs().await;
     query_top_k_example::run().await;
 }
 
 #[aerospike_macro::test]
 async fn example_query_vector_top_k() {
+    let _jobs = common::top_k_jobs().await;
     query_vector_top_k_example::run().await;
 }
 

@@ -426,6 +426,34 @@ fn endpoint_of(input: &Value) -> Endpoint {
     )
 }
 
+/// A peer of a collision row: its one address (`host` and `port`) or its
+/// several (`hosts`, in advertised order), each as the endpoint the
+/// translator is given.
+fn peer_of(input: &Value) -> Vec<Endpoint> {
+    let Some(hosts) = get(input, "hosts").and_then(Value::as_sequence) else {
+        return vec![endpoint_of(input)];
+    };
+    let first = Endpoint::new(
+        str_of(input, "nodeName").to_string(),
+        get(input, "tlsName").and_then(Value::as_str).map(str::to_string),
+        String::new(),
+        0,
+        if str_of(input, "sourceList") == "alternate" {
+            SourceList::Alternate
+        } else {
+            SourceList::Standard
+        },
+    );
+    hosts
+        .iter()
+        .map(|host| Endpoint {
+            host: str_of(host, "host").to_string(),
+            port: port_of(host, "port"),
+            ..first.clone()
+        })
+        .collect()
+}
+
 fn translate_row(row: &Row) -> Outcome {
     let input = get(&row.data, "input").expect("input");
     let expect = get(&row.data, "expect").expect("expect");
@@ -496,11 +524,11 @@ fn collision_row(row: &Row) -> Outcome {
         Ok(policy) => policy,
         Err(outcome) => return outcome,
     };
-    let advertised: Vec<Endpoint> = get(&row.data, "input")
+    let advertised: Vec<Vec<Endpoint>> = get(&row.data, "input")
         .and_then(Value::as_sequence)
         .expect("input")
         .iter()
-        .map(endpoint_of)
+        .map(peer_of)
         .collect();
 
     let (mut nodes, collisions) = match collisions_with_policy(&policy, &advertised) {
@@ -890,8 +918,7 @@ fn aws_provider(block: &Value, http_port: u16) -> aerospike::Result<AwsEc2TagSee
         .region(str_of(block, "region"))
         .endpoint(format!("http://127.0.0.1:{http_port}"))
         .credentials(Credentials::new(FIXTURE_ACCESS_KEY_ID, FIXTURE_SECRET, None)?)
-        .timeout(timeout)
-        .init_timeout(timeout);
+        .timeout(timeout);
     for filter in get(block, "filters").and_then(Value::as_sequence).into_iter().flatten() {
         let values: Vec<String> = get(filter, "values")
             .and_then(Value::as_sequence)
