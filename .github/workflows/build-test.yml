@@ -134,7 +134,11 @@ jobs:
           # or aerospike-rt refuses to build.
           cargo test -p aerospike-core --lib \
             --no-default-features --features serialization,rt-tokio,tls,dynamic-config
+          # The L5 driver is left out with the benchmark: it depends on the
+          # client with its default features (Tokio), and one build with both
+          # runtimes on does not compile. The build above covers it.
           cargo build --workspace --exclude aerospike-client-rust-benchmark \
+            --exclude aerospike-client-rust-l5-driver \
             --no-default-features --features async,serialization,rt-async-std,dynamic-config
 
   # ────────────────────────────────────────────────────────────────────────
@@ -314,7 +318,10 @@ jobs:
 
       - name: Build workspace
         run: |
+          # The L5 driver always builds on Tokio; with rt-async-std it would
+          # turn both runtimes on. The lint and stable jobs build it.
           cargo build --verbose --workspace --exclude aerospike-client-rust-benchmark \
+            --exclude aerospike-client-rust-l5-driver \
             --no-default-features \
             --features ${{ matrix.features }}
 
@@ -420,7 +427,10 @@ jobs:
 
       - name: Build workspace
         run: |
+          # The L5 driver always builds on Tokio; with rt-async-std it would
+          # turn both runtimes on. The lint and stable jobs build it.
           cargo build --verbose --workspace --exclude aerospike-client-rust-benchmark \
+            --exclude aerospike-client-rust-l5-driver \
             --no-default-features \
             --features ${{ matrix.features }}
 
@@ -504,7 +514,10 @@ jobs:
 
       - name: Build workspace
         run: |
+          # The L5 driver always builds on Tokio; with rt-async-std it would
+          # turn both runtimes on. The lint and stable jobs build it.
           cargo build --verbose --workspace --exclude aerospike-client-rust-benchmark \
+            --exclude aerospike-client-rust-l5-driver \
             --no-default-features \
             --features ${{ matrix.features }}
 

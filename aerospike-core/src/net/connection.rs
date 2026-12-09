@@ -2964,10 +2964,9 @@ giXBCqFUdjj6IPPzkDZtMO1fU3lfoCm6z5EGqRhWg8An6dxdhFCdc2AZ
         version: &'static rustls::SupportedProtocolVersion,
     ) -> std::io::Result<Connection> {
         let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM).expect("test certificate");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let server = ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[version])
-            .unwrap()
+        let builder = ServerConfig::builder_with_protocol_versions(&[version]);
+        let provider = builder.crypto_provider().clone();
+        let server = builder
             .with_client_cert_verifier(Arc::new(RefuseEveryClient(provider)))
             .with_single_cert(vec![cert.clone()], PrivateKeyDer::from_pem_slice(TEST_KEY_PEM).expect("test key"))
             .unwrap();

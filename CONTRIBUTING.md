@@ -93,7 +93,9 @@ describes how to run each.
 - Every change to the public API gets a line in `CHANGELOG.md`; a breaking one
   also gets a row in `MIGRATION.md`.
 - New source files start with the licence header used throughout the tree.
-- Do not commit `Cargo.lock`, formatter-only churn, or generated files.
+- Do not commit formatter-only churn or generated files. `Cargo.lock` is checked in so that
+  every build of a commit uses the same dependency versions; change it only with a
+  dependency change or a deliberate `cargo update`.
 
 ## Pull requests
 
