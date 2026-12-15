@@ -13,7 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Functions used to create database operations used in the client's `operate()` method.
+//! Functions that create the database operations for the client's `operate()` method.
 
 pub mod bitwise;
 pub(crate) mod cdt;
@@ -84,12 +84,13 @@ pub(crate) enum OperationBin {
     Name(String),
 }
 
-/// Database operation definition. This data type is used in the client's `operate()` method.
+/// A database operation for the client's `operate()` method.
 ///
-/// Equality is used to detect batch wire-protocol repeats: cloned operations
-/// always compare equal; independently constructed CDT/HLL/bit/expression
-/// operations compare equal only when they share the same encoder instance
-/// (clone the operation list per record to benefit from batch compression).
+/// The client uses equality to find batch rows that repeat the operations of
+/// the row before. A clone of an operation is always equal to the original.
+/// Two CDT, HLL, bit or expression operations that are built separately are
+/// equal only when they share the same encoder instance. To let a batch send
+/// the operations once, clone the operation list for each record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Operation {
     // OpType determines type of operation.
@@ -214,7 +215,7 @@ impl Operation {
         size
     }
 
-    /// Set the context of the operation. Required for nested structures
+    /// Sets the context of the operation. A nested list or map needs a context.
     #[must_use]
     pub fn context(mut self, ctx: impl Into<Vec<CdtContext>>) -> Self {
         self.ctx = ctx.into();

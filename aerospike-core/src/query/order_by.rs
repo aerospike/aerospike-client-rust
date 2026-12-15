@@ -19,7 +19,7 @@
 //!
 /// Scalar comparator type for a Top-K order-by key.
 ///
-/// The order-by value type must be declared explicitly.
+/// The caller must state the type of the order-by value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum OrderByType {
@@ -27,8 +27,8 @@ pub enum OrderByType {
     Integer = 1,
     /// 64-bit float order key.
     Double = 2,
-    /// Raw bytes order key, compared as unsigned bytes; a prefix ranks before
-    /// the longer value.
+    /// Raw bytes order key, compared as unsigned bytes. A prefix ranks
+    /// before the longer value.
     Bytes = 4,
 }
 
@@ -42,8 +42,8 @@ pub enum Order {
     Desc = 1,
 }
 
-/// The order-by clause of a Top-K query: the order key's bin name, scalar
-/// type and sort direction.
+/// The order-by clause of a Top-K query: the bin name, scalar type and
+/// sort direction of the order key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderBy {
     /// Name of the returned bin to sort by.

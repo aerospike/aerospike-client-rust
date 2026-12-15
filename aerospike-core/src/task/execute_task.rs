@@ -22,33 +22,33 @@ use crate::AdminPolicy;
 
 /// What a background job has done so far.
 ///
-/// The server reports these in its `query-show` reply and they are the only way to learn how many
-/// records a background write actually changed — a `query_operate` sends the work and returns
-/// nothing, so without these there is no affected-row count.
+/// The server reports these figures in its `query-show` reply. They are the only way to learn
+/// how many records a background write changed, because a `query_operate` sends the work and
+/// returns no count.
 ///
-/// `succeeded + filtered_bins + filtered_meta` accounts for the records the job examined.
+/// `succeeded + filtered_bins + filtered_meta` is the number of records that the job examined.
 // No `Eq`: `percent` is a float.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct JobProgress {
-    /// Whether the job has finished.
+    /// Whether the job is complete.
     pub complete: bool,
     /// Records written. **This is the affected-row count.**
     pub succeeded: u64,
-    /// Records the job tried to write and could not. A non-zero value means the job partly failed,
-    /// which a caller must not read as success.
+    /// Records that the job tried to write and could not. A value above zero means that the job
+    /// failed in part. Do not treat such a job as a success.
     pub failed: u64,
-    /// Records a filter expression excluded after reading their bins.
+    /// Records that a filter expression excluded after it read their bins.
     pub filtered_bins: u64,
-    /// Records a filter expression excluded on metadata alone, without reading bins.
+    /// Records that a filter expression excluded on metadata alone, with no read of the bins.
     pub filtered_meta: u64,
-    /// Records delayed by the records-per-second limit. A large figure means the job was throttled
-    /// rather than slow.
+    /// Records that the records-per-second limit delayed. A large value means that the limit
+    /// slowed the job, not the server.
     pub throttled: u64,
-    /// Percent complete, as the server reports it.
+    /// Percent complete: the mean of the values that the nodes report.
     pub percent: f64,
 }
 
-/// Task used to poll for long running query execute job completion.
+/// Task that polls a background query or scan job until it is complete.
 #[derive(Debug, Clone)]
 pub struct ExecuteTask {
     cluster: Arc<Cluster>,
@@ -67,18 +67,18 @@ impl ExecuteTask {
         }
     }
 
-    /// Returns the task ID.
+    /// Returns the task id.
     pub const fn task_id(&self) -> u64 {
         self.task_id
     }
 
     /// What the job has done so far, summed over every node.
     ///
-    /// A background job runs on each node independently and each reports its own figures, so the
-    /// counts add and the job is complete only when every node says so.
+    /// A background job runs on each node separately, and each node reports its own figures. The
+    /// counts are sums, and the job is complete only when every node reports it complete.
     ///
     /// # Errors
-    /// When no node is reachable, or a node refuses the status command.
+    /// Fails when the client has no node, or when a node refuses the status command.
     pub async fn progress(&self) -> Result<JobProgress> {
         let nodes = self.cluster.nodes();
         if nodes.is_empty() {
@@ -118,10 +118,10 @@ impl ExecuteTask {
         Ok(total)
     }
 
-    /// Wait for the job to finish, and report what it did.
+    /// Waits until the job is complete, and reports what it did.
     ///
     /// # Errors
-    /// As [`ExecuteTask::progress`], or when the job does not finish within `timeout`.
+    /// Fails as [`ExecuteTask::progress`] does, or when the job is not complete within `timeout`.
     pub async fn wait_for_progress(
         &self,
         timeout: Option<std::time::Duration>,

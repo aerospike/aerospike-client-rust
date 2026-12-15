@@ -23,17 +23,18 @@ use super::provider::ConfigProvider;
 use super::ConfigDocument;
 use crate::errors::Result;
 
-/// A [`ConfigProvider`] backed by a YAML file on the local filesystem.
+/// A [`ConfigProvider`] that reads a YAML file on the local filesystem.
 ///
-/// Each [`load`](ConfigProvider::load) compares the file's modification time
-/// against the previously seen one and only re-reads/parses when it has changed
-/// (returning `Ok(None)` otherwise). A document missing the top-level `version`
-/// key is rejected (logged and treated as "no update"), matching the other
-/// Aerospike clients.
+/// Each [`load`](ConfigProvider::load) compares the modification time of the
+/// file with the last one it saw. It reads and parses the file only when the
+/// time is later, and returns `Ok(None)` otherwise. The provider refuses a
+/// document without the top-level `version` key, as the other Aerospike
+/// clients do. It logs a file that is missing, unreadable or invalid, and
+/// returns `Ok(None)`.
 ///
-/// Pass one to [`Client::new_with_config`](crate::Client::new_with_config) to
-/// drive dynamic configuration from a chosen path (instead of the
-/// `AEROSPIKE_CLIENT_CONFIG_URL` environment variable):
+/// Give one to [`Client::new_with_config`](crate::Client::new_with_config) to
+/// read the dynamic configuration from a path of your choice, in place of the
+/// `AEROSPIKE_CLIENT_CONFIG_URL` environment variable:
 ///
 /// ```rust,ignore
 /// use std::sync::Arc;
@@ -52,7 +53,7 @@ pub struct YamlFileProvider {
 }
 
 impl YamlFileProvider {
-    /// Creates a provider that reads the YAML config at `path`.
+    /// Creates a provider that reads the YAML configuration file at `path`.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),

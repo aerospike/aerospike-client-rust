@@ -19,85 +19,108 @@ use crate::policy::BasePolicyConfig;
 use crate::policy::{BasePolicy, PolicyLike};
 use crate::{CommitLevel, Expiration, GenerationPolicy, RecordExistsAction};
 
-/// `WritePolicy` encapsulates parameters for all write operations.
+/// `WritePolicy` holds the settings of the write commands.
+///
+/// Its `max_retries` default is 0, not the 2 of `BasePolicy::default()`.
 // A policy is a bag of independent switches; an enum per pair would not read better.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct WritePolicy {
-    /// Base policy instance
+    /// The settings that every command policy has.
     #[cfg_attr(feature = "dynamic-config", config(flatten))]
     pub base_policy: BasePolicy,
 
-    /// `RecordExistsAction` qualifies how to handle writes where the record already exists.
+    /// What the write does when the record exists already, and when it does
+    /// not.
+    ///
+    /// Default: `RecordExistsAction::Update`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub record_exists_action: RecordExistsAction,
 
-    /// `GenerationPolicy` qualifies how to handle record writes based on record generation.
-    /// The default (NONE) indicates that the generation is not used to restrict writes.
+    /// How the write uses the generation of the record.
+    ///
+    /// Default: `GenerationPolicy::None` (the generation does not restrict
+    /// the write)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub generation_policy: GenerationPolicy,
 
-    /// Desired consistency guarantee when committing a transaction on the server. The default
-    /// (`COMMIT_ALL`) indicates that the server should wait for master and all replica commits to
-    /// be successful before returning success to the client.
+    /// Which copies of the record the server must write before it answers.
+    ///
+    /// Default: `CommitLevel::CommitAll` (the server waits for the master
+    /// and all the replicas)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub commit_level: CommitLevel,
 
-    /// Generation determines expected generation.
-    /// Generation is the number of times a record has been
-    /// modified (including creation) on the server.
-    /// If a write operation is creating a record, the expected generation would be 0.
+    /// The expected generation of the record. The generation is the number
+    /// of times that the server changed the record, its creation included.
+    /// For a write that creates a record, the expected generation is 0.
+    ///
+    /// Default: 0
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub generation: u32,
 
-    /// Expiration determines record expiration in seconds. Also known as TTL (Time-To-Live).
-    /// Seconds record will live before being removed by the server.
+    /// The expiration of the record, also known as TTL (time to live): the
+    /// number of seconds before the server removes the record.
+    ///
+    /// Default: `Expiration::NamespaceDefault`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub expiration: Expiration,
 
-    /// Send user defined key in addition to hash digest on a record put.
-    /// The default is to not send the user defined key.
+    /// Send the user key with the digest of the key on a write.
+    ///
+    /// Default: false (the client does not send the user key)
     pub send_key: bool,
 
-    /// For `Client::operate()` method, return a result for every operation.
-    /// Some list operations do not return results by default (`operations::list::clear()` for
-    /// example). This can sometimes make it difficult to determine the desired result offset in
-    /// the returned bin's result list.
+    /// For `Client::operate()`, return a result for every operation. Some
+    /// operations return no result by default (`operations::lists::clear()`
+    /// for example). That makes it hard to find the result of one operation
+    /// in the result list of a bin.
     ///
-    /// Setting `respond_per_each_op` to true makes it easier to identify the desired result offset
-    /// (result offset equals bin's operate sequence). This only makes sense when multiple list
-    /// operations are used in one operate call and some of those operations do not return results
-    /// by default.
+    /// With `respond_per_each_op`, the position of a result in the list of a
+    /// bin is the position of its operation among the operations on that
+    /// bin. Use it when one `operate` call has several operations on a bin
+    /// and some of them return no result by default.
+    ///
+    /// Default: false
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub respond_per_each_op: bool,
 
-    /// If the transaction results in a record deletion, leave a tombstone for the record. This
-    /// prevents deleted records from reappearing after node failures. Valid for Aerospike Server
-    /// Enterprise Edition 3.10+ only.
+    /// When the command deletes a record, the server keeps a tombstone for
+    /// it. The tombstone prevents the return of the deleted record after a
+    /// node failure. Aerospike Server Enterprise Edition 3.10+ only.
+    ///
+    /// Default: false
     pub durable_delete: bool,
 
-    /// Limit the number of records processed per second on background
-    /// query executions (`Client::query_operate` /
-    /// `Client::query_execute_udf`). 0 (the default) means no limit.
-    /// Ignored by every other command type.
+    /// The maximum number of records per second that a background query
+    /// processes (`Client::query_operate`, `Client::query_execute_udf`).
+    /// Every other command ignores it.
+    ///
+    /// Default: 0 (no limit)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub records_per_second: u32,
 
-    /// If true, the MRT monitor record will only be written if the record is locked.
-    /// This is used internally by the transaction system.
+    /// Applies the write only when the transaction has not locked the record
+    /// yet. When the transaction already holds the lock, the server refuses the
+    /// write with [`ResultCode::MrtAlreadyLocked`](crate::ResultCode::MrtAlreadyLocked).
+    /// Use it to try a write that is not idempotent again without an abort of
+    /// the transaction.
+    ///
     /// Default: false
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub on_locking_only: bool,
 
-    /// Operate in XDR mode. Some external connectors may need to emulate an XDR
-    /// client. If enabled, an XDR bit is set for writes in the wire protocol.
+    /// Write as an XDR client. Some external connectors must act as an XDR
+    /// client. If `true`, the client sets the XDR bit of each write.
+    ///
     /// Default: false
     pub xdr: bool,
 }
 
 impl WritePolicy {
-    /// Creates a new write policy instance with the specified generation and expiration parameters.
+    /// Creates a write policy with this generation and expiration, and the
+    /// defaults for every other field.
     pub fn new(gen: u32, exp: Expiration) -> Self {
         Self {
             generation: gen,

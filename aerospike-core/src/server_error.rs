@@ -15,16 +15,16 @@
 
 //! Extended server-supplied error detail.
 //!
-//! When extended error detail is requested via
-//! [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity),
-//! the server may attach a numeric subcode, a human-readable message, and (at
-//! verbosity 3, on expression build failures) a structured expression trace to a
-//! failure response. The detail is surfaced on
-//! [`ErrorKind::Server`](crate::ErrorKind::Server) as a
-//! [`ServerErrorDetail`] and via the [`Error::server_error_detail`],
-//! [`Error::sub_code`] and [`Error::server_message`] accessors.
+//! When
+//! [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)
+//! asks for extended error detail, the server can attach three things to a
+//! failure response: a numeric subcode, a readable message, and (at verbosity
+//! 3, on an expression build failure) a structured expression trace. The
+//! detail is on [`ErrorKind::Server`](crate::ErrorKind::Server) as a
+//! [`ServerErrorDetail`]. The accessors [`Error::server_error_detail`],
+//! [`Error::sub_code`] and [`Error::server_message`] read it.
 //!
-//! Requires Aerospike server version 8.2.0 or later; older servers ignore the
+//! This needs Aerospike server 8.2.0 or later. An older server ignores the
 //! request flags.
 //!
 //! [`Error::server_error_detail`]: crate::errors::Error::server_error_detail
@@ -37,167 +37,167 @@ use crate::msgpack::decoder::MAX_DEPTH;
 
 /// Server error detail subcodes.
 ///
-/// When extended error detail is requested (see
+/// When the policy asks for extended error detail (see
 /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)),
-/// the server may attach a numeric subcode to a failure response. The subcode is
-/// surfaced on [`ServerErrorDetail::sub_code`].
+/// the server can attach a numeric subcode to a failure response. The subcode
+/// is on [`ServerErrorDetail::sub_code`].
 ///
-/// Match on the ([`ResultCode`](crate::ResultCode), subcode) pair. Subcode
-/// integer values are scoped to their parent result code and are NOT globally
-/// unique — the value 1, for example, recurs under every parent status. A
-/// subcode is only meaningful when interpreted together with the result code.
+/// Match on the pair ([`ResultCode`](crate::ResultCode), subcode). Subcode
+/// values belong to their result code and are NOT unique across result
+/// codes: the value 1, for example, occurs under every result code that has
+/// subcodes. A subcode has a meaning only together with the result code.
 /// Always check the result code first.
 ///
-/// [`NONE`](sub_code::NONE) (0) means "no subcode" — it is reserved universally
-/// and is the value returned when the server did not send a subcode (verbosity
-/// disabled, or the failing branch had no dispatchable subcode).
+/// [`NONE`](sub_code::NONE) (0) means "no subcode". It is reserved under
+/// every result code. It is the value when the server sent no subcode
+/// (verbosity off, or the branch that failed had no subcode).
 ///
-/// This catalogue mirrors the server's per-status enums and is
-/// server-version-specific. It is append-only: published values are immutable
-/// and are never renumbered or reused. New failure modes get new values appended
-/// to their group. Treat any subcode value not declared here as an opaque
-/// integer rather than assuming it is absent.
+/// This list follows the enums of the server for each result code, and it
+/// depends on the server version. Values are only added: a published value
+/// never changes its number and is never used again. A new failure mode
+/// gets a new value at the end of its group. Treat a subcode value that is
+/// not declared here as an opaque integer. Do not assume that it is absent.
 pub mod sub_code {
-    /// Returned when the server did not supply a subcode.
+    /// The value when the server sent no subcode.
     pub const NONE: u32 = 0;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::ParameterError (4)
     // -------------------------------------------------------
 
-    /// Per-record TTL exceeds the namespace's max-ttl.
+    /// The TTL of the record exceeds the max-ttl of the namespace.
     pub const PARAM_TTL_INVALID: u32 = 1;
-    /// Bit op offset lands past the blob (or above the proto cap).
+    /// The offset of a bit op is past the blob (or above the proto cap).
     pub const PARAM_BITS_OFFSET_OUT_OF_RANGE: u32 = 2;
-    /// Bit op size is out of range (e.g. zero, or too large).
+    /// The size of a bit op is out of range (for example zero, or too large).
     pub const PARAM_BITS_SIZE_OUT_OF_RANGE: u32 = 3;
-    /// Blob resize would exceed the maximum blob size.
+    /// The resize would exceed the maximum blob size.
     pub const PARAM_BITS_RESIZE_EXCEEDED: u32 = 4;
-    /// Write would exceed the per-record bin-count limit (write path).
+    /// The write would exceed the bin-count limit of a record (write path).
     pub const PARAM_BIN_COUNT_TOO_LARGE: u32 = 5;
-    /// String op wire/expression args malformed or out of range.
+    /// The wire or expression arguments of a string op are malformed or out of range.
     pub const PARAM_STRING_OP_PARAMS_INVALID: u32 = 6;
-    /// String op code or modifier/read class mismatch on the wire path.
+    /// The op code of a string op, or its modify or read class, does not match on the wire path.
     pub const PARAM_STRING_OP_INVALID: u32 = 7;
-    /// String `CONTEXT_EVAL` envelope malformed — wrong outer element count, a
-    /// missing context list, or a context the op cannot apply.
+    /// The string `CONTEXT_EVAL` envelope is malformed: a wrong outer element
+    /// count, a missing context list, or a context that the op cannot apply.
     pub const PARAM_STRING_CTX_MALFORMED: u32 = 8;
 
-    /// String modify/read index or code-point range out of bounds.
+    /// The index or code-point range of a string modify or read is out of bounds.
     pub const PARAM_STRING_INDEX_OUT_OF_BOUNDS: u32 = 9;
-    /// String regex pattern invalid (compile / ICU failure).
+    /// The string regex pattern is invalid (a compile or ICU failure).
     pub const PARAM_STRING_REGEX_INVALID: u32 = 10;
-    /// String or string op argument is not valid UTF-8.
+    /// The string, or an argument of the string op, is not valid UTF-8.
     pub const PARAM_STRING_UTF8_INVALID: u32 = 11;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::PartitionUnavailable (11)
     // -------------------------------------------------------
 
-    /// Cluster is still resolving initial partition balance at startup.
+    /// The cluster still resolves its initial partition balance at startup.
     pub const UNAVAIL_INITIAL_BALANCE_UNRESOLVED: u32 = 1;
     /// A needed replica is unavailable (likely a partition split).
     pub const UNAVAIL_REPLICA_UNAVAILABLE: u32 = 2;
-    /// This node is shutting down (for example an index-checkpoint save or
-    /// park) and is leaving the cluster. Fail over to another node: backing
-    /// off and retrying this one cannot succeed, it is going away.
+    /// This node shuts down (for example for an index-checkpoint save or a
+    /// park) and leaves the cluster. Use another node: a later retry on this
+    /// node cannot succeed.
     pub const UNAVAIL_NODE_SHUTTING_DOWN: u32 = 3;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::UnsupportedFeature (16)
     // -------------------------------------------------------
 
-    /// MRT attempted against a non-SC (AP) namespace.
+    /// A transaction (MRT) on a namespace that is not strong-consistency (an AP namespace).
     pub const UNSUPP_FEAT_MRT_REQUIRES_STRONG_CONSISTENCY: u32 = 1;
-    /// Requested feature is unsupported in this context (generic).
+    /// The requested feature is not supported in this context (generic).
     pub const UNSUPP_FEAT_GENERIC: u32 = 2;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::BinNotFound (17)
     // -------------------------------------------------------
 
-    /// HLL op needs an existing bin and can't auto-create one.
+    /// The HLL op needs an existing bin and cannot create one.
     pub const BIN_NOT_FOUND_HLL_CANNOT_CREATE_WITH_OP: u32 = 1;
-    /// String modify on a missing bin (non-NO_FAIL path).
+    /// A string modify on a missing bin (without `NO_FAIL`).
     pub const BIN_NOT_FOUND_STRING_VALUE_NOT_FOUND: u32 = 2;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::BinNameTooLong (21)
     // -------------------------------------------------------
 
-    /// Write would exceed the per-record bin-count limit (UDF path).
+    /// The write would exceed the bin-count limit of a record (UDF path).
     pub const BIN_NAME_COUNT_TOO_LARGE: u32 = 1;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::FailForbidden (22)
     // -------------------------------------------------------
 
-    /// Write bounced by an XDR ship filter at the destination.
+    /// An XDR ship filter at the destination refused the write.
     pub const FORBID_XDR_FILTER_BLOCKED: u32 = 1;
-    /// Set-level record-count stop-writes limit reached.
+    /// The set reached its record-count stop-writes limit.
     pub const FORBID_SET_COUNT_STOP_WRITES: u32 = 2;
-    /// Set-level size stop-writes limit reached.
+    /// The set reached its size stop-writes limit.
     pub const FORBID_SET_SIZE_STOP_WRITES: u32 = 3;
-    /// Writes stopped due to cluster clock skew.
+    /// Writes stopped because of cluster clock skew.
     pub const FORBID_CLOCK_SKEW_STOP_WRITES: u32 = 4;
-    /// `REPLACE` / `CREATE_OR_REPLACE` forbidden while resolving conflicts.
+    /// `REPLACE` and `CREATE_OR_REPLACE` are forbidden while the namespace resolves conflicts.
     pub const FORBID_REPLACE_CONFLICT_RESOLVING: u32 = 5;
-    /// Write forbidden because the set/namespace is mid-truncate.
+    /// The write is forbidden because a truncate of the set or namespace is in progress.
     pub const FORBID_TRUNCATED: u32 = 6;
     // Server subcodes 7 and 9 in this family are retired (masking violations
     // return ROLE_VIOLATION, not FORBIDDEN) and are intentionally not declared.
-    /// Non-durable delete forbidden (would violate durability).
+    /// A delete that is not durable is forbidden (it would violate durability).
     pub const FORBID_DURABILITY_VIOLATION: u32 = 8;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::OpNotApplicable (26)
     // -------------------------------------------------------
 
-    /// List index is outside the current element range.
+    /// The list index is outside the current element range.
     pub const OPNOT_CDT_INDEX_OUT_OF_BOUNDS: u32 = 1;
-    /// Requested rank is past the current population.
+    /// The requested rank is past the current number of elements.
     pub const OPNOT_CDT_RANK_OUT_OF_BOUNDS: u32 = 2;
-    /// Insert would exceed an ordered+bounded list's cap.
+    /// The insert would exceed the cap of an ordered and bounded list.
     pub const OPNOT_CDT_BOUNDED_LIST_OVERFLOW: u32 = 3;
-    /// HLL op needs `index_bits` but the sketch has none set.
+    /// The HLL op needs `index_bits`, but the sketch has none set.
     pub const OPNOT_HLL_INDEX_BITS_UNSET: u32 = 4;
-    /// Union needs to reduce `index_bits` but folding isn't allowed.
+    /// The union must reduce `index_bits`, but a fold is not allowed.
     pub const OPNOT_HLL_CANNOT_REDUCE_INDEX_BITS: u32 = 5;
-    /// As above, for the minhash dimension.
+    /// The union must reduce the minhash bits, but a fold is not allowed.
     pub const OPNOT_HLL_CANNOT_REDUCE_MINHASH_BITS: u32 = 6;
-    /// Fold blocked because the sketch carries minhash bits.
+    /// The fold is blocked because the sketch has minhash bits.
     pub const OPNOT_HLL_CANNOT_FOLD_MINHASH: u32 = 7;
-    /// Fold target `index_bits` >= current (fold can only reduce).
+    /// The `index_bits` target of the fold is not below the current value (a fold can only reduce).
     pub const OPNOT_HLL_FOLD_INDEX_BITS_TOO_LARGE: u32 = 8;
-    /// Intersect inputs have mismatched minhash parameters.
+    /// The inputs of the intersect have different minhash parameters.
     pub const OPNOT_HLL_INTERSECT_MINHASH_MISMATCH: u32 = 9;
-    /// String to numeric conversion failed.
+    /// The conversion of a string to a number failed.
     pub const OPNOT_STRING_CONVERSION_FAILED: u32 = 10;
-    /// Source blob/string is not valid UTF-8 for an `OPNOT_APPLICABLE` path.
+    /// The source blob or string is not valid UTF-8, on an `OPNOT_APPLICABLE` path.
     pub const OPNOT_STRING_UTF8_INVALID: u32 = 11;
 
-    /// Regex evaluation exceeded its resource budget (server 8.2+).
+    /// The regex evaluation exceeded its resource budget (server 8.2+).
     pub const OPNOT_STRING_REGEX_LIMIT_EXCEEDED: u32 = 12;
 
-    /// The string is not valid base64 — a length that is not a multiple of 4, a
-    /// character outside the alphabet, or misplaced `=` padding.
+    /// The string is not valid base64: a length that is not a multiple of 4, a
+    /// character outside the alphabet, or `=` padding in the wrong place.
     pub const OPNOT_STRING_B64_INVALID: u32 = 13;
 
     // -------------------------------------------------------
     // Pairs with ResultCode::MrtBlocked (120)
     // -------------------------------------------------------
 
-    /// Record is provisionally locked by another MRT.
+    /// Another transaction (MRT) holds a provisional lock on the record.
     pub const MRT_BLOCKED_RECORD_LOCKED: u32 = 1;
-    /// Op belongs to a different MRT than the one holding the lock.
+    /// The op belongs to another transaction (MRT) than the one that holds the lock.
     pub const MRT_BLOCKED_ID_MISMATCH: u32 = 2;
 
-    /// The constant's name for a `(result code, subcode)` pair.
+    /// The name of the constant for a `(result code, subcode)` pair.
     ///
-    /// `None` when the pair is not one this client knows. Scoped by the pair
-    /// because subcode values repeat across parent result codes (`1` is
+    /// `None` when this client does not know the pair. The name depends on
+    /// the pair, because subcode values repeat across result codes (`1` is
     /// `PARAM_TTL_INVALID` under `ParameterError` and `MRT_BLOCKED_RECORD_LOCKED`
-    /// under `MrtBlocked`).
+    /// under `MrtBlocked`). Subcode 0 is `"NONE"` under every result code.
     #[must_use]
     pub const fn name(rc: crate::ResultCode, sub_code: u32) -> Option<&'static str> {
         use crate::ResultCode as R;
@@ -277,25 +277,25 @@ pub mod sub_code {
 
 /// The expression build failed.
 pub const EXP_TRACE_PHASE_BUILD: u32 = 1;
-/// Expression evaluation failed (reserved for a future server branch).
+/// The expression evaluation failed (reserved for a later server version).
 pub const EXP_TRACE_PHASE_EVAL: u32 = 2;
 
-/// Eval-phase outcome: evaluation faulted.
+/// Eval-phase outcome: the evaluation faulted.
 pub const EXP_TRACE_OUTCOME_FAULT: u32 = 1;
-/// Eval-phase outcome: the expression evaluated cleanly to FALSE, so the record
-/// simply did not match. This is the case [`ExpressionTrace::operands`] explains.
+/// Eval-phase outcome: the expression evaluated to FALSE with no fault, so the
+/// record did not match. [`ExpressionTrace::operands`] explains this case.
 pub const EXP_TRACE_OUTCOME_FALSE: u32 = 2;
 /// Eval-phase outcome: a referenced bin or map key was absent.
 pub const EXP_TRACE_OUTCOME_ABSENT: u32 = 3;
 
-/// The msgpack source language (the implied default when the lang key is absent).
+/// The msgpack source language (the default when the lang key is absent).
 pub const EXP_TRACE_LANG_MSGPACK: u32 = 1;
-/// The AEL DSL source language (reserved for a future server branch).
+/// The AEL DSL source language (reserved for a later server version).
 pub const EXP_TRACE_LANG_AEL: u32 = 2;
 
-/// The `"..."` sentinel the server splices into [`ExpressionTrace::path`] when
-/// the true nesting depth exceeds the path-frame cap. [`ExpressionTrace::depth`]
-/// still reports the true count.
+/// The `"..."` sentinel that the server puts into [`ExpressionTrace::path`]
+/// when the true nesting depth exceeds the path-frame cap.
+/// [`ExpressionTrace::depth`] still reports the true count.
 pub const EXP_TRACE_PATH_TRUNCATION_SENTINEL: &str = "...";
 
 // Wire keys of the top-level error-detail map (field 45). Append-only.
@@ -316,90 +316,93 @@ const TRACE_KEY_AEL_OFFSET: u32 = 9;
 const TRACE_KEY_AEL_SPAN: u32 = 10;
 const TRACE_KEY_OPERANDS: u32 = 13;
 
-/// A structured expression build/eval trace surfaced at error-detail verbosity 3.
+/// A structured expression build or eval trace, at error-detail verbosity 3.
 ///
-/// When extended error detail is requested at verbosity 3 (see
-/// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity))
-/// and the server fails to build an expression — a metadata/predicate filter
-/// (`filter_expression`) or an `exp_read`/`exp_write` operation — it attaches
-/// this trace to the error detail. It is surfaced on
+/// The server attaches this trace to the error detail when two things are
+/// true. The policy asks for verbosity 3 (see
+/// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)).
+/// And the server cannot build an expression: a filter (`filter_expression`)
+/// or an `exp_read` or `exp_write` operation. The trace is on
 /// [`ServerErrorDetail::exp_trace`].
 ///
-/// Expression build failures carry
+/// An expression build failure carries
 /// [`ResultCode::ParameterError`](crate::ResultCode::ParameterError) and no
-/// subcode; the contextual message is on the error. The trace is purely
-/// additive diagnostic detail — it never changes the result code, subcode, or
-/// message-string format.
+/// subcode. The message with the context is on the error. The trace only
+/// adds diagnostic detail: it never changes the result code, the subcode or
+/// the format of the message.
 ///
-/// Every field is optional. The server caps the whole error-detail payload and
-/// drops `snippet` first, then `path`, when the budget is tight, so those may
-/// be absent even within a present trace. Never require any field.
+/// Every field is optional. The server caps the whole error-detail payload.
+/// When space is short it drops `snippet` first, then `path`, so a trace can
+/// be present without them. Never require any field.
 ///
-/// Two coordinate spaces — do not conflate them. `byte_offset` is a byte offset
-/// into the msgpack expression payload the client sent. The `ael_offset` /
-/// `ael_span` pair are offsets into AEL source text — a different coordinate
-/// space, reserved for a future server branch and absent on today's msgpack
-/// build traces.
+/// There are two coordinate spaces. Do not mix them. `byte_offset` is a byte
+/// offset into the msgpack expression payload that the client sent.
+/// `ael_offset` and `ael_span` are offsets into AEL source text. They are
+/// reserved for a later server version and absent on the msgpack build
+/// traces of today.
 #[cfg_attr(feature = "serialization", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExpressionTrace {
-    /// Phase that failed: [`EXP_TRACE_PHASE_BUILD`] or [`EXP_TRACE_PHASE_EVAL`];
-    /// `None` when absent. Today the server emits build traces only.
+    /// The phase that failed: [`EXP_TRACE_PHASE_BUILD`] or
+    /// [`EXP_TRACE_PHASE_EVAL`]. `None` when absent. Today the server sends
+    /// build traces only.
     pub phase: Option<u32>,
 
-    /// Byte offset into the msgpack expression payload of the failing element,
-    /// or `None` when absent. This is a coordinate into the wire payload the
-    /// client sent — not into AEL source text (see `ael_offset`).
+    /// Byte offset of the failing element in the msgpack expression payload,
+    /// or `None` when absent. The offset is into the wire payload that the
+    /// client sent, not into AEL source text (see `ael_offset`).
     pub byte_offset: Option<u32>,
 
-    /// The failing op name (pre-rendered server-side), or `None` when absent.
+    /// The name of the failing op, as the server renders it, or `None` when absent.
     pub op: Option<String>,
 
-    /// True nesting depth of the fault, or `None` when absent. Reports the
-    /// true count even when `path` was truncated to the frame cap.
+    /// True nesting depth of the fault, or `None` when absent. It is the
+    /// true count even when the server cut `path` to the frame cap.
     pub depth: Option<u32>,
 
-    /// Op-name chain from root to fault, or `None` when absent. May contain an
-    /// [`EXP_TRACE_PATH_TRUNCATION_SENTINEL`] (`"..."`) element mid-list when
-    /// the true nesting exceeded the server's path-frame cap; `depth` still
-    /// reports the true count.
+    /// The chain of op names from the root to the fault, or `None` when
+    /// absent. It can contain an [`EXP_TRACE_PATH_TRUNCATION_SENTINEL`]
+    /// (`"..."`) element in the middle of the list when the true nesting
+    /// exceeded the path-frame cap of the server. `depth` still reports the
+    /// true count.
     pub path: Option<Vec<String>>,
 
-    /// Human-only rendered snippet of the failing element, or `None` when
-    /// absent (it is the first field the server drops under a tight byte
-    /// budget).
+    /// A rendered snippet of the failing element, for a person to read, or
+    /// `None` when absent. It is the first field that the server drops when
+    /// space is short.
     pub snippet: Option<String>,
 
     /// Why the record was not matched, on an eval-phase trace:
     /// [`EXP_TRACE_OUTCOME_FAULT`], [`EXP_TRACE_OUTCOME_FALSE`] or
-    /// [`EXP_TRACE_OUTCOME_ABSENT`]. `None` when absent — the build phase never
-    /// emits it.
+    /// [`EXP_TRACE_OUTCOME_ABSENT`]. `None` when absent: the build phase never
+    /// sends it.
     pub outcome: Option<u32>,
 
-    /// The decisive comparison's operand values as `[lhs, rhs]` — e.g.
-    /// `["15", "18"]` — or `None` when absent.
+    /// The operand values of the decisive comparison as `[lhs, rhs]`, for
+    /// example `["15", "18"]`, or `None` when absent.
     ///
-    /// Emitted only for an [`EXP_TRACE_OUTCOME_FALSE`] trace whose decisive op is
-    /// a comparison, and it is the first tier the server drops when its trace
-    /// budget is tight, so a FALSE outcome does not guarantee it. The strings are
-    /// rendered server-side and capped at 48 bytes: numbers always fit,
-    /// non-scalars arrive as a placeholder (`"<blob>"`, `"<collection>"`), and
-    /// only a long string bin is silently clipped.
+    /// The server sends it only for an [`EXP_TRACE_OUTCOME_FALSE`] trace whose
+    /// decisive op is a comparison. It is the first part that the server
+    /// drops when space is short, so a FALSE outcome does not guarantee it.
+    /// The server renders the strings and caps them at 48 bytes. Numbers
+    /// always fit. A value that is not a scalar arrives as a placeholder
+    /// (`"<blob>"`, `"<collection>"`). Only a long string bin is cut, with
+    /// no mark.
     pub operands: Option<Vec<String>>,
 
     /// Source language: [`EXP_TRACE_LANG_MSGPACK`] or [`EXP_TRACE_LANG_AEL`].
-    /// An absent lang key means msgpack (the default), so this reads as
-    /// `None` only before parsing; the parser fills [`EXP_TRACE_LANG_MSGPACK`]
-    /// when the server omitted it.
+    /// An absent lang key means msgpack (the default). The parser sets
+    /// [`EXP_TRACE_LANG_MSGPACK`] when the server sent no lang key, so a
+    /// parsed trace never has `None` here.
     pub lang: Option<u32>,
 
-    /// Char offset into the AEL source text, or `None` when absent. Reserved
-    /// for the AEL DSL branch; absent on today's msgpack build traces. A
-    /// different coordinate space from `byte_offset`.
+    /// Character offset into the AEL source text, or `None` when absent.
+    /// Reserved for AEL traces, and absent on the msgpack build traces of
+    /// today. This is another coordinate space than `byte_offset`.
     pub ael_offset: Option<u32>,
 
-    /// Byte width of the offending AEL source region, or `None` when absent.
-    /// Reserved for the AEL DSL branch.
+    /// Byte width of the failing AEL source region, or `None` when absent.
+    /// Reserved for AEL traces.
     pub ael_span: Option<u32>,
 }
 
@@ -442,37 +445,37 @@ impl fmt::Display for ExpressionTrace {
     }
 }
 
-/// Extended error detail the server attached to a failure response.
+/// Extended error detail that the server attached to a failure response.
 ///
-/// Populated only when
+/// The server sends it only when
 /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)
-/// is greater than zero and the failing branch dispatched a detail. Requires
-/// server version 8.2.0+.
+/// is greater than zero and the branch that failed has a detail. It needs
+/// server 8.2.0 or later.
 #[cfg_attr(feature = "serialization", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServerErrorDetail {
-    /// The server-supplied error subcode (see the [`sub_code`] constants).
+    /// The error subcode of the server (see the [`sub_code`] constants).
     /// [`sub_code::NONE`] (0) when the server sent a message without a subcode.
     ///
-    /// A subcode is only meaningful when interpreted together with the result
-    /// code: subcode integer values are scoped to their parent result code and
-    /// are NOT globally unique. Dispatch on the (result code, subcode) pair.
+    /// A subcode has a meaning only together with the result code: subcode
+    /// values belong to their result code and are NOT unique across result
+    /// codes. Dispatch on the pair (result code, subcode).
     pub sub_code: u32,
 
-    /// The server-supplied error message, **verbatim**. Empty when the server
+    /// The error message of the server, **verbatim**. Empty when the server
     /// sent a subcode or a trace without a message.
     ///
-    /// The subcode is deliberately not folded in here: it is
-    /// [`sub_code`](Self::sub_code), and `Error`'s `Display` renders it beside
-    /// the result code, so dispatching on `(result code, subcode)` never
-    /// requires parsing this string.
+    /// The subcode is not part of this text. It is
+    /// [`sub_code`](Self::sub_code), and the `Display` of `Error` shows it
+    /// next to the result code. A dispatch on `(result code, subcode)` thus
+    /// never needs to parse this string.
     pub message: String,
 
-    /// The server-supplied expression build trace, or `None` when absent.
+    /// The expression build trace of the server, or `None` when absent.
     ///
-    /// Populated only at error-detail verbosity 3 on an expression build
-    /// failure. `None` on every other failure (including non-expression
-    /// failures at verbosity 3).
+    /// The server sends it only at error-detail verbosity 3 on an expression
+    /// build failure. It is `None` on every other failure, also at
+    /// verbosity 3.
     pub exp_trace: Option<ExpressionTrace>,
 }
 

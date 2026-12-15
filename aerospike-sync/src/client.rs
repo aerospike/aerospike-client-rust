@@ -103,22 +103,18 @@ pub(crate) fn block_on<F: Future>(f: F) -> F::Output {
     async_std::task::block_on(f)
 }
 
-/// Instantiate a Client instance to access an Aerospike database cluster and perform database
-/// operations.
+/// A blocking client for an Aerospike database cluster.
 ///
-/// The client is thread-safe, and cloning it is cheap: every clone shares
-/// the same cluster, connection pools and background tasks, so hand a clone
-/// to each task or thread rather than opening a second client to the same
-/// cluster. [`close`](Self::close) shuts that shared cluster down for every
-/// clone.
+/// The client is thread-safe, and a clone is cheap. Every clone shares the
+/// same cluster, connection pools and background tasks. Give a clone to each
+/// thread, and do not open a second client to the same cluster.
+/// [`close`](Self::close) shuts that shared cluster down for every clone.
 ///
-/// Your application uses this class' API to perform database operations such as writing and
-/// reading records, and selecting sets of records. Write operations include specialized
-/// functionality such as append/prepend and arithmetic addition.
-///
-/// Each record may have multiple bins, unless the Aerospike server nodes are configured as
-/// "single-bin". In "multi-bin" mode, partial records may be written or read by specifying the
-/// relevant subset of bins.
+/// Each method wraps the method of the same name on
+/// [`aerospike_core::Client`] and blocks until it returns. The methods read
+/// and write records, run batches, queries and transactions, and manage
+/// indexes, UDF modules, users and roles. A command can read or write a
+/// subset of the bins of a record.
 #[derive(Clone)]
 pub struct Client {
     async_client: aerospike_core::Client,
@@ -131,28 +127,28 @@ const _: () = {
 };
 
 impl Client {
-    /// Initializes Aerospike client with suitable hosts to seed the cluster map. The client policy
-    /// is used to set defaults and size internal data structures. For each host connection that
-    /// succeeds, the client will:
+    /// Creates a client and connects it to the cluster that the seed hosts
+    /// belong to.
     ///
-    /// - Add host to the cluster map
-    /// - Request host's list of other nodes in cluster
-    /// - Add these nodes to the cluster map
+    /// For each seed host that answers, the client adds the node to the
+    /// cluster map, asks the node for its peers, and adds those nodes too. One
+    /// seed is usually enough. The client keeps the other hosts as seeds for
+    /// the case that it loses every node.
     ///
-    /// In most cases, only one host is necessary to seed the cluster. The remaining hosts are
-    /// added as future seeds in case of a complete network failure.
+    /// With `fail_if_not_connected` set in the policy (the default), `new`
+    /// fails when the client cannot connect to the cluster. With it off, `new`
+    /// fails only for a policy that is not valid, and the commands of the
+    /// client fail until the tend connects the cluster. See
+    /// [`aerospike_core::Client::new`] for the full list of failures.
     ///
-    /// If one connection succeeds, the client is ready to process database requests. If all
-    /// connections fail and the policy's `fail_
-    ///
-    /// The seed hosts to connect to (one or more) can be specified as a comma-separated list of
-    /// hostnames or IP addresses with optional port numbers, e.g.
+    /// The seed hosts are a comma-separated list of host names or IP
+    /// addresses, each with an optional port:
     ///
     /// ```text
     /// 10.0.0.1:3000,10.0.0.2:3000,10.0.0.3:3000
     /// ```
     ///
-    /// Port 3000 is used by default if the port number is omitted for any of the hosts.
+    /// A host without a port uses port 3000.
     ///
     /// # Examples
     ///
@@ -171,10 +167,11 @@ impl Client {
         })
     }
 
-    /// Initializes the client like [`new`](Self::new) and attaches a dynamic
-    /// configuration provider (e.g.
-    /// [`YamlFileProvider`](aerospike_core::config::YamlFileProvider)) whose
-    /// policy overrides are applied at runtime.
+    /// Creates the client like [`new`](Self::new), with a dynamic
+    /// configuration provider such as
+    /// [`YamlFileProvider`](aerospike_core::config::YamlFileProvider). The
+    /// client reads the configuration before it seeds the cluster, and applies
+    /// the policy overrides of the provider while it runs.
     #[cfg(feature = "dynamic-config")]
     pub fn new_with_config(
         policy: &ClientPolicy,
@@ -190,36 +187,36 @@ impl Client {
     }
 
     /// Closes the connection to the Aerospike cluster, for this client and
-    /// every clone of it.
+    /// every clone of it. It returns when the tend task has ended.
     pub fn close(&self) -> Result<()> {
         block_on(self.async_client.close())?;
         Ok(())
     }
 
-    /// Returns `true` if the client is connected to any cluster nodes.
+    /// Returns `true` if the client is connected to a cluster node.
     pub fn is_connected(&self) -> bool {
         self.async_client.is_connected()
     }
 
-    /// Returns this client library's version string (e.g. `"3.1.0"`).
+    /// Returns the version of this client library, for example `"3.1.0"`.
     #[must_use]
     pub const fn client_version() -> &'static str {
         aerospike_core::Client::client_version()
     }
 
-    /// Returns a list of the names of the active server nodes in the cluster.
+    /// Returns the names of the active server nodes in the cluster.
     pub fn node_names(&self) -> Vec<String> {
         self.async_client.node_names()
     }
 
-    /// Return node given its name.
+    /// Returns the node with the given name. Fails when the cluster has no
+    /// node of that name.
     pub fn get_node(&self, name: &str) -> Result<Arc<Node>> {
         self.async_client.get_node(name)
     }
 
-    /// Send info commands to a randomly selected cluster node and return
-    /// the parsed key/value response. The map preserves the server's
-    /// response order — one entry per command, in request order.
+    /// Sends info commands to a random node and returns the parsed answer.
+    /// The map has one entry for each command, in the order of the request.
     pub fn info(
         &self,
         policy: &AdminPolicy,
@@ -228,14 +225,14 @@ impl Client {
         block_on(self.async_client.info(policy, commands))
     }
 
-    /// Returns a list of active server nodes in the cluster.
+    /// Returns the active server nodes in the cluster.
     pub fn nodes(&self) -> Vec<Arc<Node>> {
         self.async_client.nodes()
     }
 
-    /// Read record for the specified key. Depending on the bins value provided, all record bins,
-    /// only selected record bins or only the record headers will be returned. The policy can be
-    /// used to specify timeouts.
+    /// Reads the record for the specified key. The `bins` value selects what
+    /// the call returns: all bins, the named bins, or only the record header.
+    /// The policy sets the timeouts.
     ///
     /// # Examples
     ///
@@ -284,15 +281,15 @@ impl Client {
         block_on(self.async_client.get(policy, key, bins.into()))
     }
 
-    /// Read multiple record for specified batch keys in one batch call. This method allows
-    /// different namespaces/bins to be requested for each key in the batch. If the `BatchRead` key
-    /// field is not found, the corresponding record field will be `None`. The policy can be used
-    /// to specify timeouts and maximum concurrent threads. This method requires Aerospike Server
-    /// version >= 3.6.0.
+    /// Runs a batch of operations (read, write, delete or UDF, one for each
+    /// key) in one call. Each row can name its own namespace and bins. The
+    /// client writes the result of each operation into the operation itself.
+    /// A row whose key is not found has a `record()` of `None`, and the call
+    /// still succeeds. The policy sets the timeouts and the concurrency.
     ///
     /// # Examples
     ///
-    /// Fetch multiple records in a single client request
+    /// Fetch multiple records in a single client request.
     ///
     /// ```rust,edition2021
     /// # use aerospike_sync::*;
@@ -320,17 +317,17 @@ impl Client {
     /// }
     /// ```
     ///
-    /// Results are written into the operations themselves; see the async
-    /// `Client::batch` for the full contract.
+    /// See [`aerospike_core::Client::batch`] for the full contract.
     pub fn batch(&self, policy: &BatchPolicy, batch_records: &mut [BatchOperation]) -> Result<()> {
         block_on(self.async_client.batch(policy, batch_records))
     }
 
-    /// Execute a batch, reporting each row to `on_row` as its result
-    /// arrives. Blocking equivalent of the async `Client::batch_foreach`:
-    /// same exactly-once-per-row contract, same abort-on-`false`. The hook
-    /// is async on the wire side; a plain closure returns
-    /// `std::future::ready(true)`.
+    /// Runs a batch and reports each row to `on_row` when its result
+    /// arrives. This is the blocking form of
+    /// [`aerospike_core::Client::batch_foreach`]: the client calls the hook
+    /// once for each row, and the hook returns `false` to stop the remaining
+    /// work. Here the hook is a plain closure, not an async one. A panic in
+    /// the hook reaches the caller.
     pub fn batch_foreach<F>(
         &self,
         policy: &BatchPolicy,
@@ -347,8 +344,8 @@ impl Client {
         ))
     }
 
-    /// Write record bin(s). The policy specifies the transaction timeout, record expiration and
-    /// how the transaction is handled when the record already exists.
+    /// Writes the bins of a record. The policy sets the timeouts, the record
+    /// expiration and what the write does when the record already exists.
     ///
     /// # Examples
     ///
@@ -387,9 +384,9 @@ impl Client {
         block_on(self.async_client.put(policy, key, bins))
     }
 
-    /// Add integer bin values to existing record bin values. The policy specifies the transaction
-    /// timeout, record expiration and how the transaction is handled when the record already
-    /// exists. This call only works for integer values.
+    /// Adds integer bin values to the bin values of a record. The policy sets
+    /// the timeouts, the record expiration and what the write does when the
+    /// record already exists. This call works only for integer values.
     ///
     /// # Examples
     ///
@@ -413,16 +410,16 @@ impl Client {
         block_on(self.async_client.add(policy, key, bins))
     }
 
-    /// Append bin string values to existing record bin values. The policy specifies the
-    /// transaction timeout, record expiration and how the transaction is handled when the record
-    /// already exists. This call only works for string values.
+    /// Appends bin string values to the bin values of a record. The policy
+    /// sets the timeouts, the record expiration and what the write does when
+    /// the record already exists. This call works only for string values.
     pub fn append<'a>(&self, policy: &'a WritePolicy, key: &'a Key, bins: &'a [Bin]) -> Result<()> {
         block_on(self.async_client.append(policy, key, bins))
     }
 
-    /// Prepend bin string values to existing record bin values. The policy specifies the
-    /// transaction timeout, record expiration and how the transaction is handled when the record
-    /// already exists. This call only works for string values.
+    /// Prepends bin string values to the bin values of a record. The policy
+    /// sets the timeouts, the record expiration and what the write does when
+    /// the record already exists. This call works only for string values.
     pub fn prepend<'a>(
         &self,
         policy: &'a WritePolicy,
@@ -432,8 +429,9 @@ impl Client {
         block_on(self.async_client.prepend(policy, key, bins))
     }
 
-    /// Delete record for specified key. The policy specifies the transaction timeout.
-    /// The call returns `true` if the record existed on the server before deletion.
+    /// Deletes the record for the specified key. The policy sets the timeouts.
+    /// The call returns `true` if the record existed on the server before the
+    /// delete.
     ///
     /// # Examples
     ///
@@ -455,12 +453,13 @@ impl Client {
         block_on(self.async_client.delete(policy, key))
     }
 
-    /// Reset record's time to expiration using the policy's expiration. Fail if the record does
-    /// not exist.
+    /// Resets the time to expiration of a record to the expiration of the
+    /// policy. Fails if the record does not exist.
     ///
     /// # Examples
     ///
-    /// Reset a record's time to expiration to the default ttl for the namespace.
+    /// Reset the time to expiration of a record to the default TTL of the
+    /// namespace.
     ///
     /// ```rust,edition2021
     /// # use aerospike_sync::*;
@@ -479,16 +478,16 @@ impl Client {
         block_on(self.async_client.touch(policy, key))
     }
 
-    /// Determine if a record key exists. The policy can be used to specify timeouts.
+    /// Returns whether a record exists for the key. The policy sets the timeouts.
     pub fn exists(&self, policy: &ReadPolicy, key: &Key) -> Result<bool> {
         block_on(self.async_client.exists(policy, key))
     }
 
-    /// Perform multiple read/write operations on a single key in one batch call.
+    /// Runs several read and write operations on one record in one call.
     ///
-    /// Operations on scalar values, lists and maps can be performed in the same call.
-    ///
-    /// Operations execute in the order specified by the client application.
+    /// One call can mix operations on scalar values, lists and maps. The
+    /// server runs the operations in the order of `ops`. The record that the
+    /// call returns holds the results of the operations.
     ///
     /// # Examples
     ///
@@ -512,18 +511,16 @@ impl Client {
     ///     Err(err) => println!("Error writing record: {}", err),
     /// }
     /// ```
-    /// # Panics
-    ///  Panics if the return is invalid
     pub fn operate(&self, policy: &WritePolicy, key: &Key, ops: &[Operation]) -> Result<Record> {
         block_on(self.async_client.operate(policy, key, ops))
     }
 
-    /// Register a package containing user-defined functions (UDF) with the cluster. This
-    /// asynchronous server call will return before the command is complete. The client registers
-    /// the UDF package with a single, random cluster node; from there a copy will get distributed
-    /// to all other cluster nodes automatically.
+    /// Registers a package of user-defined functions (UDF) with the cluster.
+    /// The call returns before the registration is complete: wait on the
+    /// returned task. The client registers the package with one random node,
+    /// and the cluster copies it to the other nodes.
     ///
-    /// Lua is the only supported scripting language for UDFs at the moment.
+    /// Lua is the only supported UDF language.
     ///
     /// # Examples
     ///
@@ -572,12 +569,12 @@ impl Client {
         ).map(Task::new)
     }
 
-    /// Register a package containing user-defined functions (UDF) with the cluster. This
-    /// asynchronous server call will return before the command is complete. The client registers
-    /// the UDF package with a single, random cluster node; from there a copy will get distributed
-    /// to all other cluster nodes automatically.
+    /// Registers a package of user-defined functions (UDF) from a file on the
+    /// client with the cluster. The call returns before the registration is
+    /// complete: wait on the returned task. The client registers the package
+    /// with one random node, and the cluster copies it to the other nodes.
     ///
-    /// Lua is the only supported scripting language for UDFs at the moment.
+    /// Lua is the only supported UDF language.
     pub fn register_udf_from_file(
         &self,
         policy: &AdminPolicy,
@@ -593,13 +590,15 @@ impl Client {
         )).map(Task::new)
     }
 
-    /// Remove a user-defined function (UDF) module from the server.
+    /// Removes a user-defined function (UDF) module from the server. The call
+    /// returns before the removal is complete: wait on the returned task.
     pub fn remove_udf(&self, policy: &AdminPolicy, server_path: &str) -> Result<Task<UdfRemoveTask>> {
         block_on(self.async_client.remove_udf(policy, server_path)).map(Task::new)
     }
 
-    /// Execute a user-defined function on the server and return the results. The function operates
-    /// on a single record. The UDF package name is required to locate the UDF.
+    /// Runs a user-defined function on one record on the server and returns
+    /// its result. `package_name` names the UDF package that holds the
+    /// function.
     pub fn execute_udf(
         &self,
         policy: &WritePolicy,
@@ -614,9 +613,9 @@ impl Client {
         )
     }
 
-    /// Execute a query on all server nodes and return a record iterator. The query executor puts
-    /// records on a queue in separate threads. The calling thread concurrently pops records off
-    /// the queue through the record iterator.
+    /// Runs a query on the server nodes and returns a record iterator.
+    /// Background tasks of the client put the records on a queue, and the
+    /// calling thread takes them off the queue through the iterator.
     ///
     /// # Examples
     ///
@@ -636,9 +635,6 @@ impl Client {
     ///     Err(err) => println!("Error fetching record: {}", err),
     /// }
     /// ```
-    ///
-    /// # Panics
-    /// Panics if the async block fails
     pub fn query(
         &self,
         policy: &QueryPolicy,
@@ -648,16 +644,17 @@ impl Client {
         block_on(self.async_client.query(policy, partition_filter, statement))
     }
 
-    /// Runs a query and hands every record to `callback` as it arrives,
-    /// without buffering a [`Recordset`]. The callback returns `false` to stop
-    /// the query: it is not called again after that, with a record or with
-    /// an error. Calls run in parallel across nodes, so one that is running
-    /// for another node at that moment runs to its end, and one that starts
-    /// in the same instant can still be made. A callback that panics has
-    /// stopped the query the same way, and is not called again.
-    /// Returns a [`QueryHandle`] to [`wait`](QueryHandle::wait) for
-    /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
-    /// leaving the query running.
+    /// Runs a query and gives every record to `callback` when it arrives,
+    /// with no [`Recordset`] between. The callback returns `false` to stop
+    /// the query. The client then does not call it again, with a record or
+    /// with an error. Calls run in parallel across nodes. A call that runs
+    /// for another node at that moment runs to its end, and a call that
+    /// starts in the same instant can still occur. A callback that panics
+    /// stops the query the same way, and the client does not call it again.
+    ///
+    /// Returns a [`QueryHandle`]. Use [`wait`](QueryHandle::wait) to block
+    /// until the query ends, or [`cancel`](QueryHandle::cancel) to stop it.
+    /// A dropped handle leaves the query running.
     pub fn query_foreach<F>(
         &self,
         policy: &QueryPolicy,
@@ -677,15 +674,15 @@ impl Client {
         .map(QueryHandle::new)
     }
 
-    /// Execute a stream UDF aggregation query and return a
-    /// [`aerospike_core::query::ResultSet`] with the aggregated values
-    /// (requires the `lua` feature).
+    /// Runs a stream UDF aggregation query and returns a
+    /// [`aerospike_core::query::ResultSet`] with the aggregated values.
+    /// Requires the `lua` feature.
     ///
-    /// The client-side portion of the UDF runs in an embedded Lua
-    /// interpreter; the UDF source must be available locally — see
+    /// The client part of the UDF runs in an embedded Lua interpreter, so
+    /// the client needs the UDF source: see
     /// [`aerospike_core::lua::set_lua_path`] and
-    /// [`aerospike_core::lua::register_package`]. Iterate the returned set
-    /// with its blocking `Iterator` impl (`for value in rs.as_ref() { … }`).
+    /// [`aerospike_core::lua::register_package`]. The returned set is a
+    /// blocking `Iterator` (`for value in rs.as_ref() { … }`).
     #[cfg(feature = "lua")]
     pub fn query_aggregate(
         &self,
@@ -704,9 +701,11 @@ impl Client {
         ))
     }
 
-    /// Apply the statement's operations ([`Statement::set_operations`]) to
-    /// every matching record on the server. Returns an `ExecuteTask` that can
-    /// be used to monitor the progress of the background job.
+    /// Applies the operations of the statement
+    /// ([`Statement::set_operations`]) to every matching record, as a
+    /// background job on the server. Returns an `ExecuteTask` that reports the
+    /// progress of the job. An error that is in doubt means that the job may
+    /// run on a node.
     pub fn query_operate(
         &self,
         write_policy: &WritePolicy,
@@ -715,9 +714,10 @@ impl Client {
         block_on(self.async_client.query_operate(write_policy, statement)).map(Task::new)
     }
 
-    /// Apply a user-defined function to records matching the statement filter.
-    /// Returns an `ExecuteTask` that can be used to monitor the progress of the
-    /// background job.
+    /// Applies a user-defined function to every record that matches the
+    /// statement, as a background job on the server. Returns an `ExecuteTask`
+    /// that reports the progress of the job. An error that is in doubt means
+    /// that the job may run on a node.
     pub fn query_execute_udf(
         &self,
         write_policy: &WritePolicy,
@@ -735,9 +735,9 @@ impl Client {
         )).map(Task::new)
     }
 
-    /// Sets XDR filter for given datacenter name and namespace. The expression filter indicates
-    /// which records XDR should ship to the datacenter.
-    /// Pass nil as filter to remove the current filter on the server.
+    /// Sets the XDR filter for the given datacenter and namespace. The filter
+    /// expression selects the records that XDR ships to the datacenter.
+    /// Pass `None` to remove the current filter from the server.
     pub fn set_xdr_filter(
         &self,
         policy: &AdminPolicy,
@@ -751,18 +751,17 @@ impl Client {
         )
     }
 
-    /// Removes all records in the specified namespace/set efficiently.
+    /// Removes all records in the specified namespace or set.
     ///
-    /// This method is many orders of magnitude faster than deleting records one at a time. It
-    /// requires Aerospike Server version 3.12 or later. See
-    /// <https://www.aerospike.com/docs/reference/info#truncate> for further info.
+    /// This is much faster than a delete of each record. See
+    /// <https://www.aerospike.com/docs/reference/info#truncate>.
     ///
-    /// The `set_name` is optional; set to `""` to delete all sets in `namespace`.
+    /// Pass `""` as `set_name` to remove the records of every set in
+    /// `namespace`.
     ///
-    /// `before_nanos` optionally specifies a last update timestamp (lut); if it is greater than
-    /// zero, only records with a lut less than `before_nanos` are deleted. Units are in
-    /// nanoseconds since unix epoch (1970-01-01). Pass in zero to delete all records in the
-    /// namespace/set recardless of last update time.
+    /// `before_nanos` is a last update time (LUT), in nanoseconds since the
+    /// Unix epoch. When it is greater than zero, the server removes only the
+    /// records with a LUT before it. Pass zero to remove all records.
     pub fn truncate(
         &self,
         policy: &AdminPolicy,
@@ -776,8 +775,26 @@ impl Client {
         )
     }
 
-    /// Create a secondary index on a bin. This asynchronous server call
-    /// returns before the command is complete.
+    /// Creates a set index: an index on the presence of records in a set,
+    /// with no bin, type, context or expression. The call returns before the
+    /// server has built the index: wait on the returned task. Requires server
+    /// 8.1.2 or later. See [`aerospike_core::Client::create_set_index`].
+    pub fn create_set_index(
+        &self,
+        policy: &AdminPolicy,
+        namespace: &str,
+        set_name: &str,
+        index_name: &str,
+    ) -> Result<Task<IndexTask>> {
+        block_on(
+            self.async_client
+                .create_set_index(policy, namespace, set_name, index_name),
+        ).map(Task::new)
+    }
+
+    /// Creates a secondary index on a bin, or on a value inside the bin that
+    /// `ctx` selects. The call returns before the server has built the index:
+    /// wait on the returned task.
     ///
     /// # Examples
     ///
@@ -792,24 +809,6 @@ impl Client {
     /// let _ = client.create_index_on_bin(&AdminPolicy::default(), "foo", "bar", "baz",
     ///     "idx_foo_bar_baz", IndexType::Numeric, CollectionIndexType::Default, None);
     /// ```
-    /// Creates a set index (record presence per set; no bin, type, context or
-    /// expression). Requires server 8.1.2+. See the async client's
-    /// `create_set_index`.
-    pub fn create_set_index(
-        &self,
-        policy: &AdminPolicy,
-        namespace: &str,
-        set_name: &str,
-        index_name: &str,
-    ) -> Result<Task<IndexTask>> {
-        block_on(
-            self.async_client
-                .create_set_index(policy, namespace, set_name, index_name),
-        ).map(Task::new)
-    }
-
-    /// Creates a secondary index on a bin, optionally inside a CDT context.
-    /// Blocking wrapper over the async client's `create_index_on_bin`.
     pub fn create_index_on_bin(
         &self,
         policy: &AdminPolicy,
@@ -833,8 +832,9 @@ impl Client {
         )).map(Task::new)
     }
 
-    /// Create a secondary index using an expression. This asynchronous server call
-    /// returns before the command is complete.
+    /// Creates a secondary index on the value of an expression. The call
+    /// returns before the server has built the index: wait on the returned
+    /// task.
     ///
     /// # Examples
     ///
@@ -872,7 +872,8 @@ impl Client {
         )).map(Task::new)
     }
 
-    /// Delete secondary index.
+    /// Deletes a secondary index. The call returns before the server has
+    /// removed the index: wait on the returned task.
     pub fn drop_index(
         &self,
         policy: &AdminPolicy,
@@ -886,8 +887,8 @@ impl Client {
         ).map(Task::new)
     }
 
-    /// Creates a new user with password and roles. Clear-text password will be hashed using bcrypt
-    /// before sending to server.
+    /// Creates a user with a password and roles. The client hashes the
+    /// clear-text password with bcrypt before it sends it to the server.
     pub fn create_user(
         &self,
         policy: &AdminPolicy,
@@ -903,30 +904,31 @@ impl Client {
         block_on(self.async_client.drop_user(policy, user))
     }
 
-    /// Changes a user's password. Clear-text password will be hashed using bcrypt before sending to server.
+    /// Changes the password of a user. The client hashes the clear-text
+    /// password with bcrypt before it sends it to the server.
     pub fn change_password(&self, policy: &AdminPolicy, user: &str, password: &str) -> Result<()> {
         block_on(self.async_client.change_password(policy, user, password))
     }
 
-    /// Adds roles to user's list of roles.
+    /// Adds roles to the roles of a user.
     pub fn grant_roles(&self, policy: &AdminPolicy, user: &str, roles: &[&str]) -> Result<()> {
         block_on(self.async_client.grant_roles(policy, user, roles))
     }
 
-    /// Removes roles from user's list of roles.
+    /// Removes roles from the roles of a user.
     pub fn revoke_roles(&self, policy: &AdminPolicy, user: &str, roles: &[&str]) -> Result<()> {
         block_on(self.async_client.revoke_roles(policy, user, roles))
     }
 
-    /// Retrieves users and their roles.
-    /// If None is passed for the user argument, all users will be returned.
+    /// Returns users and their roles. Pass `None` as `user` to get all
+    /// users.
     pub fn query_users(&self, policy: &AdminPolicy, user: Option<&str>) -> Result<Vec<User>> {
         block_on(self.async_client.query_users(policy, user))
     }
 
-    /// Creates a user-defined role.
-    /// Quotas require server security configuration "enable-quotas" to be set to true.
-    /// Pass 0 for quota values for no limit.
+    /// Creates a user-defined role. Pass an empty `allowlist` for no
+    /// allowlist, and 0 as a quota for no limit. Quotas need `enable-quotas`
+    /// set to true in the security configuration of the server.
     pub fn create_role(
         &self,
         policy: &AdminPolicy,
@@ -946,8 +948,8 @@ impl Client {
         ))
     }
 
-    /// Retrieves roles and their privileges.
-    /// If None is passed for the role argument, all roles will be returned.
+    /// Returns roles and their privileges. Pass `None` as `role` to get all
+    /// roles.
     pub fn query_roles(&self, policy: &AdminPolicy, role: Option<&str>) -> Result<Vec<Role>> {
         block_on(self.async_client.query_roles(policy, role))
     }
@@ -983,8 +985,8 @@ impl Client {
         )
     }
 
-    /// Sets IP address allowlist for a role.
-    /// If allowlist is nil or empty, it removes existing allowlist from role.
+    /// Sets the IP address allowlist of a role. An empty `allowlist` removes
+    /// the current allowlist from the role.
     pub fn set_allowlist(
         &self,
         policy: &AdminPolicy,
@@ -997,10 +999,9 @@ impl Client {
         )
     }
 
-    /// Sets maximum reads/writes per second limits for a role.
-    /// If a quota is zero, the limit is removed.
-    /// Quotas require server security configuration "enable-quotas" to be set to true.
-    /// Pass 0 for quota values for no limit.
+    /// Sets the limits of a role on reads and writes for each second. A quota
+    /// of zero removes the limit. Quotas need `enable-quotas` set to true in
+    /// the security configuration of the server.
     pub fn set_quotas(
         &self,
         policy: &AdminPolicy,
@@ -1014,19 +1015,19 @@ impl Client {
         )
     }
 
-    /// Creates a PKI user on the cluster: authentication is via client
-    /// certificate, so no password is stored for the user.
+    /// Creates a PKI user on the cluster. The user authenticates with a
+    /// client certificate, so the server stores no password for the user.
     pub fn create_pki_user(&self, policy: &AdminPolicy, user: &str, roles: &[&str]) -> Result<()> {
         block_on(self.async_client.create_pki_user(policy, user, roles))
     }
 
-    /// Commit a multi-record transaction (MRT) with default verify/roll
-    /// policies. See [`aerospike_core::Client::commit`].
+    /// Commits a transaction with the default verify and roll policies.
+    /// See [`aerospike_core::Client::commit`].
     pub fn commit(&self, txn: &Arc<Txn>) -> Result<CommitStatus> {
         block_on(self.async_client.commit(txn))
     }
 
-    /// Commit a multi-record transaction with explicit verify and roll policies.
+    /// Commits a transaction with the given verify and roll policies.
     pub fn commit_with_policies(
         &self,
         verify_policy: &TxnVerifyPolicy,
@@ -1039,13 +1040,13 @@ impl Client {
         )
     }
 
-    /// Abort a multi-record transaction (MRT) with the default roll policy.
+    /// Aborts a transaction with the default roll policy.
     /// See [`aerospike_core::Client::abort`].
     pub fn abort(&self, txn: &Arc<Txn>) -> Result<AbortStatus> {
         block_on(self.async_client.abort(txn))
     }
 
-    /// Abort a multi-record transaction with an explicit roll policy.
+    /// Aborts a transaction with the given roll policy.
     pub fn abort_with_policy(
         &self,
         roll_policy: &TxnRollPolicy,
@@ -1054,28 +1055,28 @@ impl Client {
         block_on(self.async_client.abort_with_policy(roll_policy, txn))
     }
 
-    /// Enable metrics collection with the given policy.
+    /// Turns on metrics collection with the given policy.
     /// See [`aerospike_core::Client::enable_metrics`].
     pub fn enable_metrics(&self, policy: aerospike_core::MetricsPolicy) {
         self.async_client.enable_metrics(policy);
     }
 
-    /// Disable metrics collection.
+    /// Turns off metrics collection.
     pub fn disable_metrics(&self) {
         self.async_client.disable_metrics();
     }
 
-    /// Whether metrics collection is currently enabled.
+    /// Whether metrics collection is on.
     pub fn metrics_enabled(&self) -> bool {
         self.async_client.metrics_enabled()
     }
 
-    /// Snapshot of the cluster-wide metrics.
+    /// A snapshot of the metrics of the cluster.
     pub fn metrics(&self) -> aerospike_core::ClusterMetrics {
         self.async_client.metrics()
     }
 
-    /// The cluster name reported by the servers, discovered during tend.
+    /// The cluster name that the servers report. The tend reads it.
     /// See [`aerospike_core::Client::server_cluster_name`].
     pub fn server_cluster_name(&self) -> Option<String> {
         self.async_client.server_cluster_name()

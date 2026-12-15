@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `#[serde(with = "...")]` helper modules for the `#[record(serde)]`
-//! engine, covering representations the serde data model cannot express
-//! or defaults it gets wrong (the `bson::serde_helpers` analog):
+//! Helper modules for `#[serde(with = "...")]` in the `#[record(serde)]`
+//! engine.
+//!
+//! They give the encodings that the serde data model cannot express, or for
+//! which its default is not correct. They are equivalent to
+//! `bson::serde_helpers`.
 //!
 //! ```
 //! use aerospike::mapping::serde_helpers;
@@ -32,11 +35,11 @@
 //! }
 //! ```
 //!
-//! Every helper's encoding matches the bespoke engine's `ToValue` /
-//! `FromValue` impl for the same type, so the two engines stay
-//! byte-compatible for these fields. Under serde-based serializers other
-//! than Aerospike's, the helpers degrade gracefully (`GeoJSON` to a plain
-//! string, HLL/blob to the serializer's byte representation).
+//! The encoding of each helper is the same as that of the `ToValue` and
+//! `FromValue` implementations of the default engine for the same type. Thus
+//! the two engines write the same bytes for these fields. With a serde
+//! serializer other than that of Aerospike, a `GeoJSON` field becomes a
+//! string, and an HLL or blob field becomes the bytes of that serializer.
 
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -113,12 +116,12 @@ impl<'de> Deserialize<'de> for Hll {
 
 // ===== field helper modules ===================================================
 
-/// Store a `String` field as the server's queryable `GeoJSON` particle:
-/// `#[serde(with = "serde_helpers::geo_json")]`.
+/// Stores a `String` field as the `GeoJSON` type of the server, which
+/// geospatial filters can query: `#[serde(with = "serde_helpers::geo_json")]`.
 pub mod geo_json {
     use super::{Deserialize, Deserializer, Serializer, GEO_JSON_TOKEN};
 
-    /// Emit the `GeoJSON` marker around the document string.
+    /// Emits the `GeoJSON` marker around the document string.
     ///
     /// # Errors
     /// Errors of the underlying serializer.
@@ -126,7 +129,7 @@ pub mod geo_json {
         serializer.serialize_newtype_struct(GEO_JSON_TOKEN, value)
     }
 
-    /// Read the document back as a string.
+    /// Reads the document back as a string.
     ///
     /// # Errors
     /// Errors of the underlying deserializer.
@@ -135,12 +138,12 @@ pub mod geo_json {
     }
 }
 
-/// Store a `Vec<u8>` field as the server's `HyperLogLog` particle:
+/// Stores a `Vec<u8>` field as the `HyperLogLog` type of the server:
 /// `#[serde(with = "serde_helpers::hll")]`.
 pub mod hll {
     use super::{BytesShim, BytesVisitor, Deserializer, Serializer, HLL_TOKEN};
 
-    /// Emit the HLL marker around the raw bytes.
+    /// Emits the HLL marker around the raw bytes.
     ///
     /// # Errors
     /// Errors of the underlying serializer.
@@ -148,7 +151,7 @@ pub mod hll {
         serializer.serialize_newtype_struct(HLL_TOKEN, &BytesShim(value))
     }
 
-    /// Read the raw bytes back.
+    /// Reads the raw bytes back.
     ///
     /// # Errors
     /// Errors of the underlying deserializer.
@@ -157,13 +160,13 @@ pub mod hll {
     }
 }
 
-/// Store a `Vec<u8>` field as a Blob instead of a List of integers:
-/// `#[serde(with = "serde_helpers::blob")]` (equivalent to depending on
-/// `serde_bytes`).
+/// Stores a `Vec<u8>` field as a blob and not as a list of integers:
+/// `#[serde(with = "serde_helpers::blob")]`. It is equivalent to the
+/// `serde_bytes` crate.
 pub mod blob {
     use super::{BytesVisitor, Deserializer, Serializer};
 
-    /// Serialize through `serialize_bytes`.
+    /// Serializes through `serialize_bytes`.
     ///
     /// # Errors
     /// Errors of the underlying serializer.
@@ -171,7 +174,7 @@ pub mod blob {
         serializer.serialize_bytes(value)
     }
 
-    /// Read the bytes back (accepts blobs and integer sequences).
+    /// Reads the bytes back (accepts blobs and integer sequences).
     ///
     /// # Errors
     /// Errors of the underlying deserializer.
@@ -216,8 +219,8 @@ fn nanos_to_system_time<E: de::Error>(nanos: i64) -> Result<SystemTime, E> {
     time.ok_or_else(|| E::custom(format!("timestamp {nanos}ns is unrepresentable")))
 }
 
-/// Store a [`SystemTime`] field as epoch **milliseconds** (the bespoke
-/// engine's `ToValue` encoding): `#[serde(with =
+/// Stores a [`SystemTime`] field as **milliseconds** since the Unix epoch,
+/// as the `ToValue` encoding of the default engine does: `#[serde(with =
 /// "serde_helpers::system_time_as_millis")]`.
 pub mod system_time_as_millis {
     use super::{
@@ -225,7 +228,7 @@ pub mod system_time_as_millis {
         SystemTime,
     };
 
-    /// Serialize as an epoch-milliseconds integer.
+    /// Serializes as an epoch-milliseconds integer.
     ///
     /// # Errors
     /// Timestamps out of `i64` millisecond range.
@@ -233,7 +236,7 @@ pub mod system_time_as_millis {
         serializer.serialize_i64(system_time_to_millis(value)?)
     }
 
-    /// Read an epoch-milliseconds integer back.
+    /// Reads an epoch-milliseconds integer back.
     ///
     /// # Errors
     /// Unrepresentable timestamps.
@@ -242,16 +245,16 @@ pub mod system_time_as_millis {
     }
 }
 
-/// Store a [`SystemTime`] field as epoch **nanoseconds** (full
-/// precision, representable for years ~1678–2261): `#[serde(with =
-/// "serde_helpers::system_time_as_nanos")]`.
+/// Stores a [`SystemTime`] field as **nanoseconds** since the Unix epoch,
+/// with full precision. The range is approximately the years 1678 to 2261:
+/// `#[serde(with = "serde_helpers::system_time_as_nanos")]`.
 pub mod system_time_as_nanos {
     use super::{
         nanos_to_system_time, system_time_to_nanos, Deserialize, Deserializer, Serializer,
         SystemTime,
     };
 
-    /// Serialize as an epoch-nanoseconds integer.
+    /// Serializes as an epoch-nanoseconds integer.
     ///
     /// # Errors
     /// Timestamps out of `i64` nanosecond range.
@@ -259,7 +262,7 @@ pub mod system_time_as_nanos {
         serializer.serialize_i64(system_time_to_nanos(value)?)
     }
 
-    /// Read an epoch-nanoseconds integer back.
+    /// Reads an epoch-nanoseconds integer back.
     ///
     /// # Errors
     /// Unrepresentable timestamps.
@@ -268,13 +271,15 @@ pub mod system_time_as_nanos {
     }
 }
 
-/// Store a [`Duration`] field as **nanoseconds** (the bespoke engine's
-/// `ToValue` encoding; errors above `i64::MAX` nanoseconds):
-/// `#[serde(with = "serde_helpers::duration_as_nanos")]`.
+/// Stores a [`Duration`] field as **nanoseconds**, as the `ToValue` encoding
+/// of the default engine does.
+///
+/// A duration above `i64::MAX` nanoseconds is an error: `#[serde(with =
+/// "serde_helpers::duration_as_nanos")]`.
 pub mod duration_as_nanos {
     use super::{de, Deserialize, Deserializer, Duration, Serializer};
 
-    /// Serialize as a nanoseconds integer.
+    /// Serializes as a nanoseconds integer.
     ///
     /// # Errors
     /// Durations above `i64::MAX` nanoseconds.
@@ -284,7 +289,7 @@ pub mod duration_as_nanos {
         serializer.serialize_i64(nanos)
     }
 
-    /// Read a nanoseconds integer back.
+    /// Reads a nanoseconds integer back.
     ///
     /// # Errors
     /// Negative values.
@@ -296,13 +301,13 @@ pub mod duration_as_nanos {
     }
 }
 
-/// Store a [`Duration`] field as **milliseconds** (sub-millisecond
-/// precision truncates): `#[serde(with =
+/// Stores a [`Duration`] field as **milliseconds**. The encoding drops the
+/// part of the duration below one millisecond: `#[serde(with =
 /// "serde_helpers::duration_as_millis")]`.
 pub mod duration_as_millis {
     use super::{de, Deserialize, Deserializer, Duration, Serializer};
 
-    /// Serialize as a milliseconds integer.
+    /// Serializes as a milliseconds integer.
     ///
     /// # Errors
     /// Durations above `i64::MAX` milliseconds.
@@ -312,7 +317,7 @@ pub mod duration_as_millis {
         serializer.serialize_i64(millis)
     }
 
-    /// Read a milliseconds integer back.
+    /// Reads a milliseconds integer back.
     ///
     /// # Errors
     /// Negative values.

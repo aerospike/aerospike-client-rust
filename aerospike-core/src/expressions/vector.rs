@@ -13,12 +13,13 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Vector-distance filter expressions.
+//! Vector-distance filter expressions. Requires server 8.2.1 or later.
 //!
-//! Query vectors use the complete little-endian VECTOR wire value.
-//! Incomparable vector operands evaluate as unknown. For an expression read,
-//! use [`ExpReadFlags::EVAL_NO_FAIL`](crate::operations::exp::ExpReadFlags::EVAL_NO_FAIL)
-//! to receive that as an absent result instead of `OpNotApplicable`.
+//! The client sends the query vector as the complete little-endian VECTOR
+//! wire value. Vector operands that the server cannot compare evaluate as
+//! unknown. For an expression read, set
+//! [`ExpReadFlags::EVAL_NO_FAIL`](crate::operations::exp::ExpReadFlags::EVAL_NO_FAIL)
+//! to get an absent result in that case, not `OpNotApplicable`.
 
 use crate::expressions::{ExpOp, Expression};
 use crate::vector::Vector;

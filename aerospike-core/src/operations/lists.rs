@@ -13,10 +13,10 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! List bin operations. Create list operations used by the client's `operate()` method.
+//! List bin operations, for the client's `operate()` method.
 //!
-//! List operations support negative indexing. If the index is negative, the resolved index starts
-//! backwards from the end of the list.
+//! A list operation takes a negative index. A negative index counts backwards from the end of
+//! the list.
 //!
 //! Index/Count examples:
 //!
@@ -28,17 +28,18 @@
 //! * Index -3, Count 3: Last three items in list.
 //! * Index -5, Count 4: Range between fifth to last item to second to last item inclusive.
 //!
-//! If an index is out of bounds, a parameter error will be returned. If a range is partially out of
-//! bounds, the valid part of the range will be returned.
+//! An index that is out of bounds fails with
+//! [`ResultCode::OpNotApplicable`](crate::ResultCode::OpNotApplicable).
+//! When a range is partly or fully out of bounds, the server returns the valid part of the
+//! range, which can be empty.
 //!
-//! Ordering (used by [`sort`], ordered lists, rank- and value-range
-//! operations) follows the server's canonical value order: types rank
-//! `Nil < Bool < Int < String < List < Map < Bytes < Float < GeoJSON`,
-//! with each type ordered naturally (numbers numerically, strings and
-//! blobs byte-wise, lists element-wise, maps by length then entries).
-//! [`Value`]'s `Ord` implementation matches this order
-//! exactly, so a client-side `Vec<Value>::sort()` reproduces the
-//! server's sort.
+//! [`sort`], ordered lists, and rank and value-range operations use the
+//! value order of the server. Types rank
+//! `Nil < Bool < Int < String < List < Map < Bytes < Float < GeoJSON`.
+//! Inside a type, numbers order by value, strings and blobs by byte, lists
+//! by element, and maps by length and then by entry.
+//! The `Ord` implementation of [`Value`] matches this order, so a
+//! `Vec<Value>::sort()` on the client gives the order of the server.
 
 use std::sync::Arc;
 
@@ -109,13 +110,13 @@ crate::flags::return_type! {
     /// Do not return a result.
     const NONE = 0;
     /// Return index offset order.
-    /// 0 = first key
-    /// N = Nth key
-    /// -1 = last key
+    /// 0 = first item
+    /// N = Nth item
+    /// -1 = last item
     const INDEX = 1;
     /// Return reverse index offset order.
-    /// 0 = last key
-    /// -1 = first key
+    /// 0 = last item
+    /// -1 = first item
     const REVERSE_INDEX = 2;
     /// Return value order.
     /// 0 = smallest value
@@ -127,11 +128,11 @@ crate::flags::return_type! {
     /// N = Nth largest value
     /// -1 = smallest value
     const REVERSE_RANK = 4;
-    /// Return count of items selected.
+    /// Return the number of items selected.
     const COUNT = 5;
-    /// Return value for single key read and value list for range read.
+    /// Return the value for a single-item read, and a list of values for a range read.
     const VALUES = 7;
-    /// Return true if count > 0.
+    /// Return true when the count is more than 0.
     const EXISTS = 13;
 }
 
@@ -151,28 +152,29 @@ crate::flags::bit_flags! {
     pub struct ListWriteFlags(u8);
     /// Allow duplicate values and insertions at any index.
     const DEFAULT = 0;
-    /// Only add unique values; reject duplicates.
+    /// Add a value only when the list does not hold it. Reject duplicates.
     const ADD_UNIQUE = 1;
-    /// Enforce list boundaries when inserting; do not allow insertions at an index outside the current list range.
+    /// Enforce the list boundaries on an insert. Do not allow an insert at an index outside the
+    /// current list.
     const INSERT_BOUNDED = 2;
-    /// Do not raise an error if a list item fails due to write-flag constraints.
+    /// Do not raise an error when a write flag denies a list item.
     const NO_FAIL = 4;
-    /// If one list item fails due to write-flag constraints, still commit other valid list items.
+    /// When a write flag denies one list item, commit the other valid list items.
     const PARTIAL = 8;
 }
 
-/// [`ListPolicy`] directives when creating a list and writing list items.
+/// Policy for list write operations: the order of a new list and the write flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListPolicy {
-    /// [`ListOrderType`]
+    /// The order of the list when the operation creates it.
     pub attributes: ListOrderType,
     /// The write flags.
     pub flags: ListWriteFlags,
 }
 
 impl ListPolicy {
-    /// Creates unique key list with specified order when list does not exist.
-    /// Use the given write flags (combine them with `|`) when writing list items.
+    /// Creates a policy. `order` applies when the operation creates the list.
+    /// `write_flags` apply to each write of list items. Combine flags with `|`.
     pub const fn new(order: ListOrderType, write_flags: ListWriteFlags) -> Self {
         ListPolicy {
             attributes: order,
@@ -198,19 +200,17 @@ pub(crate) const fn list_order_flag(order: ListOrderType, pad: bool) -> u8 {
     0x40
 }
 
-/// Create a list with full control over both the `pad` and
-/// `persist_index` knobs.
+/// Creates a list create operation with both `pad` and `persist_index`.
 ///
-/// - **Top-level (no [`crate::operations::Operation::context`] attached)**:
-///   the `persist_index` bit is honored on the order byte; `pad` is
-///   ignored (padding only makes sense for nested CTX paths).
-/// - **Nested (a CTX is later attached via `.context(...)`)**: the `pad`
-///   flag is honored on the type-flag byte; `persist_index` is ignored
-///   (persisted indexes only apply at the top level).
+/// - **Top level** (the operation has no
+///   [context](crate::operations::Operation::context)): the client sends
+///   `persist_index`. `pad` has no use without a context.
+/// - **Nested** (the operation has a context): the client sends `pad` and
+///   drops `persist_index`. A persisted index applies to a top-level list
+///   only. `pad` has no effect on an ordered list.
 ///
-/// This is the canonical form. The other `create*` helpers in this
-/// module (`create`, `create_with_index`) delegate to this function
-/// after fixing one of the two flags.
+/// [`create`] and [`create_with_index`] call this function with one of the
+/// two flags fixed.
 #[must_use]
 pub fn create_persistent(
     bin: impl Into<String>,
@@ -246,35 +246,32 @@ pub fn create_persistent(
     }
 }
 
-/// Creates list create operation.
+/// Creates a list create operation.
 ///
-/// Server creates list at given context level. The context is allowed
-/// to be beyond list boundaries only if `pad` is set to true. In that
-/// case, nil list entries will be inserted to satisfy the context
-/// position.
+/// The server creates a list at the given context level. The context can
+/// be beyond the list boundaries only when `pad` is true. The server then
+/// inserts nil list entries up to the context position.
 ///
-/// Convenience wrapper for [`create_persistent`] without a persisted
-/// index.
+/// Same as [`create_persistent`] without a persisted index.
 #[must_use]
 pub fn create(bin: impl Into<String>, list_order: ListOrderType, pad: bool) -> Operation {
     create_persistent(bin, list_order, pad, false)
 }
 
-/// Creates list create operation with a persisted index.
+/// Creates a list create operation with a persisted index.
 ///
-/// Server creates list at given context level with a persisted index.
-/// Similar to [`create`], but the server maintains a separate index
-/// data structure for the list, improving lookup performance.
+/// The server creates a list and keeps a separate index for it, which
+/// makes lookups faster. With a context, the client does not send the
+/// persisted index flag.
 ///
-/// Convenience wrapper for [`create_persistent`] with `pad=false` and
-/// `persist_index=true`.
+/// Same as [`create_persistent`] with `pad` false and `persist_index` true.
 #[must_use]
 pub fn create_with_index(bin: impl Into<String>, list_order: ListOrderType) -> Operation {
     create_persistent(bin, list_order, false, true)
 }
 
 /// Creates a set list order operation.
-/// Server sets list order. Server returns null.
+/// The server sets the list order. The server returns nil.
 #[must_use]
 pub fn set_order(bin: impl Into<String>, list_order: ListOrderType) -> Operation {
     let cdt_op = CdtOperation {
@@ -291,9 +288,8 @@ pub fn set_order(bin: impl Into<String>, list_order: ListOrderType) -> Operation
 }
 /// Creates a set list order operation with a persisted index.
 ///
-/// Server sets list order and enables a persisted index for the list.
-/// The persisted index flag (0x10) is OR'd with the list order to signal the server.
-/// Server returns null.
+/// The server sets the list order and keeps a persisted index for the list.
+/// The server returns nil.
 #[must_use]
 pub fn set_order_with_index(bin: impl Into<String>, list_order: ListOrderType) -> Operation {
     let cdt_op = CdtOperation {
@@ -309,8 +305,8 @@ pub fn set_order_with_index(bin: impl Into<String>, list_order: ListOrderType) -
     }
 }
 
-/// Creates list append operation. Server appends value to the end of list bin. Server returns
-/// list size.
+/// Creates a list append operation. The server appends `value` to the end of the list bin. The
+/// server returns the list size.
 #[must_use]
 pub fn append(policy: &ListPolicy, bin: impl Into<String>, value: Value) -> Operation {
     let cdt_op = CdtOperation {
@@ -330,11 +326,11 @@ pub fn append(policy: &ListPolicy, bin: impl Into<String>, value: Value) -> Oper
     }
 }
 
-/// Creates list append items operation. Server appends each input list item to the end of list
-/// bin. Server returns list size.
+/// Creates a list append items operation. The server appends each item of `values` to the end
+/// of the list bin. The server returns the list size.
 ///
 /// # Panics
-/// Will panic if values is empty
+/// Panics when `values` is empty.
 #[must_use]
 pub fn append_items(policy: &ListPolicy, bin: impl Into<String>, values: Vec<Value>) -> Operation {
     assert!(!values.is_empty());
@@ -356,8 +352,8 @@ pub fn append_items(policy: &ListPolicy, bin: impl Into<String>, values: Vec<Val
     }
 }
 
-/// Creates list insert operation. Server inserts value to the specified index of the list bin.
-/// Server returns list size.
+/// Creates a list insert operation. The server inserts `value` at the specified index of the
+/// list bin. The server returns the list size.
 #[must_use]
 pub fn insert(policy: &ListPolicy, bin: impl Into<String>, index: i64, value: Value) -> Operation {
     let cdt_op = CdtOperation {
@@ -377,11 +373,11 @@ pub fn insert(policy: &ListPolicy, bin: impl Into<String>, index: i64, value: Va
     }
 }
 
-/// Creates list insert items operation. Server inserts each input list item starting at the
-/// specified index of the list bin. Server returns list size.
+/// Creates a list insert items operation. The server inserts each item of `values`, starting
+/// at the specified index of the list bin. The server returns the list size.
 ///
 /// # Panics
-/// will panic if values is empty
+/// Panics when `values` is empty.
 #[must_use]
 pub fn insert_items(policy: &ListPolicy, bin: impl Into<String>, index: i64, values: Vec<Value>) -> Operation {
     assert!(!values.is_empty());
@@ -403,7 +399,7 @@ pub fn insert_items(policy: &ListPolicy, bin: impl Into<String>, index: i64, val
     }
 }
 
-/// Creates list pop operation. Server returns the item at the specified index and removes the
+/// Creates a list pop operation. The server returns the item at the specified index and removes the
 /// item from the list bin.
 #[must_use]
 pub fn pop(bin: impl Into<String>, index: i64) -> Operation {
@@ -420,7 +416,7 @@ pub fn pop(bin: impl Into<String>, index: i64) -> Operation {
     }
 }
 
-/// Creates list pop range operation. Server returns `count` items starting at the specified
+/// Creates a list pop range operation. The server returns `count` items starting at the specified
 /// index and removes the items from the list bin.
 #[must_use]
 pub fn pop_range(bin: impl Into<String>, index: i64, count: i64) -> Operation {
@@ -437,7 +433,7 @@ pub fn pop_range(bin: impl Into<String>, index: i64, count: i64) -> Operation {
     }
 }
 
-/// Creates list pop range operation. Server returns the items starting at the specified index
+/// Creates a list pop range operation. The server returns the items starting at the specified index
 /// to the end of the list and removes those items from the list bin.
 #[must_use]
 pub fn pop_range_from(bin: impl Into<String>, index: i64) -> Operation {
@@ -454,8 +450,8 @@ pub fn pop_range_from(bin: impl Into<String>, index: i64) -> Operation {
     }
 }
 
-/// Creates list remove operation. Server removes the item at the specified index from the list
-/// bin. Server returns the number of items removed.
+/// Creates a list remove operation. The server removes the item at the specified index from the
+/// list bin. The server returns the number of items removed.
 #[must_use]
 pub fn remove(bin: impl Into<String>, index: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -471,8 +467,8 @@ pub fn remove(bin: impl Into<String>, index: i64) -> Operation {
     }
 }
 
-/// Creates list remove range operation. Server removes `count` items starting at the specified
-/// index from the list bin. Server returns the number of items removed.
+/// Creates a list remove range operation. The server removes `count` items starting at the
+/// specified index from the list bin. The server returns the number of items removed.
 #[must_use]
 pub fn remove_range(bin: impl Into<String>, index: i64, count: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -488,8 +484,8 @@ pub fn remove_range(bin: impl Into<String>, index: i64, count: i64) -> Operation
     }
 }
 
-/// Creates list remove range operation. Server removes the items starting at the specified
-/// index to the end of the list. Server returns the number of items removed.
+/// Creates a list remove range operation. The server removes the items starting at the specified
+/// index to the end of the list. The server returns the number of items removed.
 #[must_use]
 pub fn remove_range_from(bin: impl Into<String>, index: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -505,8 +501,8 @@ pub fn remove_range_from(bin: impl Into<String>, index: i64) -> Operation {
     }
 }
 
-/// Creates list remove value operation. Server removes all items that are equal to the
-/// specified value. Server returns the number of items removed.
+/// Creates a list remove by value operation. The server removes all items that are equal to
+/// `value`. The server returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_value(
     bin: impl Into<String>,
@@ -529,8 +525,8 @@ pub fn remove_by_value(
     }
 }
 
-/// Creates list remove by value list operation. Server removes all items that are equal to
-/// one of the specified values. Server returns the number of items removed
+/// Creates a list remove by value list operation. The server removes all items that are equal
+/// to one of `values`. The server returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_value_list(
     bin: impl Into<String>,
@@ -555,10 +551,10 @@ pub fn remove_by_value_list(
 
 /// Creates a list remove operation.
 ///
-/// Server removes list items identified by value range (valueBegin inclusive, valueEnd exclusive).
-/// If valueBegin is nil, the range is less than valueEnd.
-/// If valueEnd is nil, the range is greater than equal to valueBegin.
-/// Server returns removed data specified by returnType
+/// The server removes the list items in the given value range (`begin` inclusive, `end` exclusive).
+/// If `begin` is nil, the range is everything less than `end`.
+/// If `end` is nil, the range is everything greater than or equal to `begin`.
+/// The server returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_value_range(
     bin: impl Into<String>,
@@ -589,8 +585,9 @@ pub fn remove_by_value_range(
 }
 
 /// Creates a list remove by value relative to rank range operation.
-/// Server removes list items nearest to value and greater by relative rank.
-/// Server returns removed data specified by returnType.
+///
+/// The server removes the list items nearest to `value` and greater, by relative rank. The server
+/// returns the removed data that `return_type` selects.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -628,8 +625,8 @@ pub fn remove_by_value_relative_rank_range(
 
 /// Creates a list remove by value relative to rank range operation.
 ///
-/// Server removes list items nearest to value and greater by relative rank with a count limit.
-/// Server returns removed data specified by returnType.
+/// The server removes the list items nearest to `value` and greater, by relative rank, up to
+/// `count` items. The server returns the removed data that `return_type` selects.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -667,8 +664,8 @@ pub fn remove_by_value_relative_rank_range_count(
     }
 }
 
-/// Creates a list remove operation.
-/// Server removes list item identified by index and returns removed data specified by returnType.
+/// Creates a list remove operation. The server removes the list item at the given index and returns
+/// the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_index(
     bin: impl Into<String>,
@@ -691,9 +688,8 @@ pub fn remove_by_index(
     }
 }
 
-/// Creates a list remove operation.
-/// Server removes list items starting at specified index to the end of list and returns removed
-/// data specified by returnType.
+/// Creates a list remove operation. The server removes the list items from the given index to the
+/// end of the list and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_index_range(
     bin: impl Into<String>,
@@ -716,8 +712,8 @@ pub fn remove_by_index_range(
     }
 }
 
-/// Creates a list remove operation.
-/// Server removes "count" list items starting at specified index and returns removed data specified by returnType.
+/// Creates a list remove operation. The server removes `count` list items starting at the given
+/// index and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_index_range_count(
     bin: impl Into<String>,
@@ -742,8 +738,8 @@ pub fn remove_by_index_range_count(
     }
 }
 
-/// Creates a list remove operation.
-/// Server removes list item identified by rank and returns removed data specified by returnType.
+/// Creates a list remove operation. The server removes the list item at the given rank and returns
+/// the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_rank(
     bin: impl Into<String>,
@@ -766,9 +762,8 @@ pub fn remove_by_rank(
     }
 }
 
-/// Creates a list remove operation.
-/// Server removes list items starting at specified rank to the last ranked item and returns removed
-/// data specified by returnType.
+/// Creates a list remove operation. The server removes the list items from the given rank to the
+/// last ranked item and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_rank_range(
     bin: impl Into<String>,
@@ -791,8 +786,8 @@ pub fn remove_by_rank_range(
     }
 }
 
-/// Creates a list remove operation.
-/// Server removes "count" list items starting at specified rank and returns removed data specified by returnType.
+/// Creates a list remove operation. The server removes `count` list items starting at the given
+/// rank and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_rank_range_count(
     bin: impl Into<String>,
@@ -817,11 +812,11 @@ pub fn remove_by_rank_range_count(
     }
 }
 
-/// Creates list set operation. Server sets the item value at the specified index in the list
-/// bin. Server does not return a result by default.
+/// Creates a list set operation. The server sets the item value at the specified index in the list
+/// bin. The server does not return a result by default.
 ///
 /// # Panics
-/// Panics if value is empty
+/// Panics when `value` is nil.
 #[must_use]
 pub fn set(bin: impl Into<String>, index: i64, value: Value) -> Operation {
     assert!(!value.is_nil());
@@ -839,12 +834,12 @@ pub fn set(bin: impl Into<String>, index: i64, value: Value) -> Operation {
     }
 }
 
-/// Creates list set operation with policy. Server sets the item value at the specified index
-/// in the list bin, applying the given write policy flags. Server does not return a result
-/// by default.
+/// Creates a list set operation with policy. The server sets the item value at the specified index
+/// in the list bin, with the write flags of `policy`. The server does not return a result by
+/// default.
 ///
 /// # Panics
-/// Panics if value is empty
+/// Panics when `value` is nil.
 #[must_use]
 pub fn set_with_policy(policy: &ListPolicy, bin: impl Into<String>, index: i64, value: Value) -> Operation {
     assert!(!value.is_nil());
@@ -866,11 +861,11 @@ pub fn set_with_policy(policy: &ListPolicy, bin: impl Into<String>, index: i64, 
     }
 }
 
-/// Creates list trim operation.
+/// Creates a list trim operation.
 ///
-/// Server removes `count` items in the list bin that do not fall into the range specified by
-/// `index` and `count`. If the range is out of bounds, then all items will be removed.
-/// Server returns list size after trim.
+/// The server removes the items of the list bin that are outside the range that `index` and
+/// `count` give. If the range is out of bounds, the server removes all items.
+/// The server returns the list size after the trim.
 #[must_use]
 pub fn trim(bin: impl Into<String>, index: i64, count: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -886,8 +881,8 @@ pub fn trim(bin: impl Into<String>, index: i64, count: i64) -> Operation {
     }
 }
 
-/// Creates list clear operation. Server removes all items in the list bin. Server does not
-/// return a result by default.
+/// Creates a list clear operation. The server removes all items in the list bin. The server does
+/// not return a result by default.
 #[must_use]
 pub fn clear(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -903,8 +898,8 @@ pub fn clear(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates list increment operation. Server increments the item value at the specified index by the
-/// given amount and returns the final result.
+/// Creates a list increment operation. The server increments the item value at the specified index
+/// by the given amount and returns the final result.
 #[must_use]
 pub fn increment(policy: &ListPolicy, bin: impl Into<String>, index: i64, value: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -924,7 +919,7 @@ pub fn increment(policy: &ListPolicy, bin: impl Into<String>, index: i64, value:
     }
 }
 
-/// Creates list increment by one operation. Server increments the item value at the specified
+/// Creates a list increment by one operation. The server increments the item value at the specified
 /// index by 1 and returns the final result.
 #[must_use]
 pub fn increment_by_one(bin: impl Into<String>, index: i64) -> Operation {
@@ -941,8 +936,8 @@ pub fn increment_by_one(bin: impl Into<String>, index: i64) -> Operation {
     }
 }
 
-/// Creates list increment by one operation with policy. Server increments the item value at the
-/// specified index by 1 and returns the final result.
+/// Creates a list increment by one operation with policy. The server increments the item value at
+/// the specified index by 1 and returns the final result.
 #[must_use]
 pub fn increment_by_one_with_policy(policy: &ListPolicy, bin: impl Into<String>, index: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -963,7 +958,7 @@ pub fn increment_by_one_with_policy(policy: &ListPolicy, bin: impl Into<String>,
     }
 }
 
-/// Creates list size operation. Server returns size of the list.
+/// Creates a list size operation. The server returns the size of the list.
 #[must_use]
 pub fn size(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -979,7 +974,8 @@ pub fn size(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates list get operation. Server returns the item at the specified index in the list bin.
+/// Creates a list get operation. The server returns the item at the specified index in the list
+/// bin.
 #[must_use]
 pub fn get(bin: impl Into<String>, index: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -995,7 +991,7 @@ pub fn get(bin: impl Into<String>, index: i64) -> Operation {
     }
 }
 
-/// Creates list get range operation. Server returns `count` items starting at the specified
+/// Creates a list get range operation. The server returns `count` items starting at the specified
 /// index in the list bin.
 #[must_use]
 pub fn get_range(bin: impl Into<String>, index: i64, count: i64) -> Operation {
@@ -1012,7 +1008,7 @@ pub fn get_range(bin: impl Into<String>, index: i64, count: i64) -> Operation {
     }
 }
 
-/// Creates list get range operation. Server returns items starting at the index to the end of
+/// Creates a list get range operation. The server returns items starting at the index to the end of
 /// the list.
 #[must_use]
 pub fn get_range_from(bin: impl Into<String>, index: i64) -> Operation {
@@ -1031,11 +1027,11 @@ pub fn get_range_from(bin: impl Into<String>, index: i64) -> Operation {
 
 /// Creates a list join operation.
 ///
-/// Server concatenates the string items of the list bin and returns the result.
-/// The list must hold only strings; anything else is a `PARAMETER_ERROR`.
+/// The server concatenates the string items of the list bin and returns the result.
+/// The list must hold only strings. Anything else is a `PARAMETER_ERROR`.
 ///
 /// This is the inverse of [`operations::string::split`](crate::operations::string::split)
-/// with no separator. Requires Aerospike Server version 8.2.0 or later.
+/// with no separator. Needs Aerospike server 8.2.0 or later.
 #[must_use]
 pub fn join(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -1053,14 +1049,14 @@ pub fn join(bin: impl Into<String>) -> Operation {
 
 /// Creates a list join operation with a separator between consecutive items.
 ///
-/// Server concatenates the string items of the list bin, inserting `separator`
-/// between them, and returns the result. The list must hold only strings;
-/// anything else is a `PARAMETER_ERROR`. An empty list joins to an empty
+/// The server concatenates the string items of the list bin, inserting `separator`
+/// between them, and returns the result. The list must hold only strings.
+/// Anything else is a `PARAMETER_ERROR`. An empty list joins to an empty
 /// string.
 ///
 /// This is the inverse of
 /// [`operations::string::split_by_separator`](crate::operations::string::split_by_separator).
-/// Requires Aerospike Server version 8.2.0 or later.
+/// Needs Aerospike server 8.2.0 or later.
 #[must_use]
 pub fn join_by_separator(bin: impl Into<String>, separator: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -1076,8 +1072,8 @@ pub fn join_by_separator(bin: impl Into<String>, separator: impl Into<String>) -
     }
 }
 
-/// Creates a list get by value operation.
-/// Server selects list items identified by value and returns selected data specified by returnType.
+/// Creates a list get by value operation. The server selects the list items with the given value
+/// and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_value(
     bin: impl Into<String>,
@@ -1101,8 +1097,8 @@ pub fn get_by_value(
     }
 }
 
-/// Creates list get by value list operation.
-/// Server selects list items identified by values and returns selected data specified by returnType.
+/// Creates a list get by value list operation. The server selects the list items with one of the
+/// given values and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_value_list(
     bin: impl Into<String>,
@@ -1127,10 +1123,10 @@ pub fn get_by_value_list(
 
 /// Creates a list get by value range operation.
 ///
-/// Server selects list items identified by value range (valueBegin inclusive, valueEnd exclusive)
-/// If valueBegin is null, the range is less than valueEnd.
-/// If valueEnd is null, the range is greater than equal to valueBegin.
-/// Server returns selected data specified by returnType.
+/// The server selects the list items in the given value range (`begin` inclusive, `end` exclusive).
+/// If `begin` is nil, the range is everything less than `end`.
+/// If `end` is nil, the range is everything greater than or equal to `begin`.
+/// The server returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_value_range(
     bin: impl Into<String>,
@@ -1160,8 +1156,8 @@ pub fn get_by_value_range(
     }
 }
 
-/// Creates list get by index operation.
-/// Server selects list item identified by index and returns selected data specified by returnType
+/// Creates a list get by index operation. The server selects the list item at the given index and
+/// returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_index(
     bin: impl Into<String>,
@@ -1185,9 +1181,8 @@ pub fn get_by_index(
     }
 }
 
-/// Creates list get by index range operation.
-/// Server selects list items starting at specified index to the end of list and returns selected
-/// data specified by returnType.
+/// Creates a list get by index range operation. The server selects the list items from the given
+/// index to the end of the list and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_index_range(
     bin: impl Into<String>,
@@ -1211,9 +1206,8 @@ pub fn get_by_index_range(
     }
 }
 
-/// Creates list get by index range operation.
-/// Server selects "count" list items starting at specified index and returns selected data specified
-/// by returnType.
+/// Creates a list get by index range operation. The server selects `count` list items starting at
+/// the given index and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_index_range_count(
     bin: impl Into<String>,
@@ -1239,8 +1233,8 @@ pub fn get_by_index_range_count(
     }
 }
 
-/// Creates a list get by rank operation.
-/// Server selects list item identified by rank and returns selected data specified by returnType.
+/// Creates a list get by rank operation. The server selects the list item at the given rank and
+/// returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_rank(
     bin: impl Into<String>,
@@ -1263,9 +1257,8 @@ pub fn get_by_rank(
     }
 }
 
-/// Creates a list get by rank range operation.
-/// Server selects list items starting at specified rank to the last ranked item and returns selected
-/// data specified by returnType.
+/// Creates a list get by rank range operation. The server selects the list items from the given
+/// rank to the last ranked item and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_rank_range(
     bin: impl Into<String>,
@@ -1288,8 +1281,8 @@ pub fn get_by_rank_range(
     }
 }
 
-/// Creates a list get by rank range operation.
-/// Server selects "count" list items starting at specified rank and returns selected data specified by returnType.
+/// Creates a list get by rank range operation. The server selects `count` list items starting at
+/// the given rank and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_rank_range_count(
     bin: impl Into<String>,
@@ -1315,8 +1308,9 @@ pub fn get_by_rank_range_count(
 }
 
 /// Creates a list get by value relative to rank range operation.
-/// Server selects list items nearest to value and greater by relative rank.
-/// Server returns selected data specified by returnType.
+///
+/// The server selects the list items nearest to `value` and greater, by relative rank. The server
+/// returns the data that `return_type` selects.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -1354,8 +1348,8 @@ pub fn get_by_value_relative_rank_range(
 
 /// Creates a list get by value relative to rank range operation.
 ///
-/// Server selects list items nearest to value and greater by relative rank with a count limit.
-/// Server returns selected data specified by returnType.
+/// The server selects the list items nearest to `value` and greater, by relative rank, up to
+/// `count` items. The server returns the data that `return_type` selects.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -1393,9 +1387,9 @@ pub fn get_by_value_relative_rank_range_count(
     }
 }
 
-/// Creates list sort operation.
-/// Server sorts list according to sortFlags.
-/// Server does not return a result by default.
+/// Creates a list sort operation.
+/// The server sorts the list as `sort_flags` set.
+/// The server does not return a result by default.
 #[must_use]
 pub fn sort(bin: impl Into<String>, sort_flags: ListSortFlags) -> Operation {
     let cdt_op = CdtOperation {

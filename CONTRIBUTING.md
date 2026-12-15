@@ -92,6 +92,12 @@ describes how to run each.
 - Public items carry doc comments, and the examples in them compile and run.
 - Every change to the public API gets a line in `CHANGELOG.md`; a breaking one
   also gets a row in `MIGRATION.md`.
+- A changelog entry says what changed for a user, in one to four sentences. A fix
+  says what went wrong and what the client does now. A breaking change says what
+  to do. How the client behaves (timeouts, retries, limits, error rules) goes in
+  the rustdoc of the item a user reads, and the reasons for a design go in the
+  commit message. Write in plain English: active voice, short sentences, no
+  semicolons.
 - New source files start with the licence header used throughout the tree.
 - Do not commit formatter-only churn or generated files. `Cargo.lock` is checked in so that
   every build of a commit uses the same dependency versions; change it only with a

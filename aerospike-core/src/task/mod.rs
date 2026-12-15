@@ -13,7 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Types and methods used for long running status queries.
+//! Tasks that poll the status of long-running server jobs.
 #![allow(clippy::missing_errors_doc)]
 
 pub use self::drop_index_task::DropIndexTask;

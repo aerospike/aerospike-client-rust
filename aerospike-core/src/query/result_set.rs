@@ -21,21 +21,20 @@ use async_channel::{Receiver, Sender};
 use crate::errors::Result;
 use crate::Value;
 
-/// A stream over the values of a [`ResultSet`] that can be iterated over
-/// asynchronously.
+/// An asynchronous stream over the values of a [`ResultSet`].
 pub struct ResultStream(Arc<ResultSet>);
 
-/// Virtual collection of the values produced by an aggregation query
-/// ([`Client::query_aggregate`](crate::Client::query_aggregate)).
+/// The values that an aggregation query
+/// ([`Client::query_aggregate`](crate::Client::query_aggregate)) gives.
 ///
-/// The counterpart of [`Recordset`](crate::Recordset) for queries that
-/// return computed values instead of records: the client-side Lua stream
-/// pipeline pushes its output values onto an internal queue, and the user
-/// consumes them through [`ResultSet::into_stream`]. Most aggregations
-/// produce a single final value; a UDF whose last operation is a `map` or
-/// `filter` can produce many.
+/// It is the counterpart of [`Recordset`](crate::Recordset) for a query
+/// that returns computed values, not records. The Lua stream pipeline of
+/// the client puts its output values in a queue, and the caller reads them
+/// through [`ResultSet::into_stream`]. Most aggregations give one final
+/// value. A UDF whose last operation is a `map` or a `filter` can give
+/// many.
 ///
-/// Dropping the last handle to a result set closes it, as
+/// A drop of the last handle to a result set closes it, as
 /// [`close`](Self::close) does: the tasks that feed it stop.
 #[derive(Debug)]
 pub struct ResultSet {
@@ -93,12 +92,12 @@ impl ResultSet {
         &self.queue
     }
 
-    /// Close the result set. Further values are discarded.
+    /// Closes the result set. The client discards later values.
     pub fn close(&self) {
         self.queue.close();
     }
 
-    /// Check whether the aggregation is still producing values.
+    /// Whether the aggregation still gives values.
     pub fn is_active(&self) -> bool {
         self.queue.active.load(Ordering::Relaxed)
     }
@@ -109,14 +108,14 @@ impl ResultSet {
     }
 
     #[cfg(feature = "sync")]
-    /// Returns a result from the queue if one is available. Otherwise,
-    /// returns None. Available via the blocking `aerospike-sync` client.
+    /// Returns a value from the queue if one is ready, and `None`
+    /// otherwise. The blocking `aerospike-sync` client uses it.
     pub fn next_value(&self) -> Option<Result<Value>> {
         self.queue.rx.try_recv().ok()
     }
 
-    /// Converts a reference to a [`ResultSet`] into a [`ResultStream`] that
-    /// can be used to iterate over the aggregation values.
+    /// Converts a shared [`ResultSet`] into a [`ResultStream`] over the
+    /// aggregation values.
     pub const fn into_stream(self: Arc<Self>) -> ResultStream {
         ResultStream(self)
     }
@@ -126,9 +125,9 @@ impl ResultSet {
 impl Iterator for &ResultSet {
     type Item = Result<Value>;
 
-    /// Blocking iterator: parks the calling thread until the next value
-    /// arrives; ends once the result set is closed and drained. Available
-    /// via the blocking `aerospike-sync` client.
+    /// Blocking iterator. It parks the calling thread until the next value
+    /// arrives, and ends when the result set is closed and empty. The
+    /// blocking `aerospike-sync` client uses it.
     fn next(&mut self) -> Option<Result<Value>> {
         self.queue.rx.recv_blocking().ok()
     }

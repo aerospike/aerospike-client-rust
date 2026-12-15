@@ -248,6 +248,12 @@ The sync client's `batch` has the same new signature.
   rebuild a cursor, and are not part of the supported API.
 - `BatchPolicy.filter_expression` is gone. Set `base_policy.filter_expression`,
   as on every other policy; that is the field the batch encoder reads.
+- `EqFilterValue`, `RangeFilterValue`, `MapLike` and `Task` are sealed. Your
+  code can use them, but it cannot implement them for its own types.
+- The static `CITRUSLEAF_EPOCH` is the function `citrusleaf_epoch()`. The
+  constant `CITRUSLEAF_EPOCH_UNIX_SECS` gives the same instant in Unix seconds.
+- Every expression and operation builder is `#[must_use]`. A builder whose
+  result is dropped now gives a compiler warning.
 
 ### Server-defined enums are non-exhaustive
 
@@ -394,9 +400,9 @@ type by value. Selectors are numbers, not bits, so there is no `|` on them.
 - `Value::Unknown(particle_type, bytes)` carries a particle type the client
   does not interpret. Exhaustive matches on `Value` need an arm for it and for
   `SortedMap`.
-- `From<Value> for i64` is `TryFrom<Value>` and `TryFrom<&Value>` with a
-  `String` error: `let n: i64 = value.into()` becomes
-  `let n = i64::try_from(&value)?`.
+- `From<Value> for i64` is `TryFrom<Value>` and `TryFrom<&Value>`, and both
+  fail with the crate `Error` (`InvalidArgument`): `let n: i64 = value.into()`
+  becomes `let n = i64::try_from(&value)?`.
 - `From<u64> for Value` panics on a value above `i64::MAX`; 2.x cast it to
   `i64` silently. Serializing `Value::Infinity`, `Value::Wildcard` or
   `Value::MultiResult` is a serde error instead of a panic.
@@ -456,6 +462,9 @@ type by value. Selectors are numbers, not bits, so there is no `|` on them.
   (Java 5000).
 - A write command that fails on the client after its request was sent is
   always in doubt. 2.x marked only timeouts and connection failures.
+- An `operate` whose operations are all reads now routes like a read: the
+  policy's `replica` and `read_mode_sc` select the node, as for `get`. 2.x sent
+  every `operate` to the master.
 
 ### New in 3.0
 

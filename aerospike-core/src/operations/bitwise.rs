@@ -12,20 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bit operations. Create bit operations used by client operate command.
+//! Bit operations on bytes bins, for the client's `operate()` method.
 //!
-//! Offset orientation is left-to-right. Negative offsets are supported.
-//! If the offset is negative, the offset starts backwards from end of the bitmap.
-//! If an offset is out of bounds, a parameter error will be returned.
+//! Offsets count from left to right. A negative offset counts backwards from
+//! the end of the bitmap. An offset or a range that is out of bounds fails with
+//! [`ResultCode::OpNotApplicable`](crate::ResultCode::OpNotApplicable).
 //!
-//! Nested CDT operations are supported by optional CTX context arguments. Example:
+//! Example:
 //!
 //! ```
 //! use aerospike::operations::bitwise::{resize, BitwiseResizeFlags, BitPolicy};
-//! // bin = [[0b00000001, 0b01000010], [0b01011010]]
-//! // Resize first bitmap (in a list of bitmaps) to 3 bytes.
+//! // bin = [0b00000001, 0b01000010]
+//! // Resize the bitmap to 3 bytes.
 //! let _ = resize("bin", 3, BitwiseResizeFlags::DEFAULT, &BitPolicy::default());
-//! // bin result = [[0b00000001, 0b01000010, 0b00000000], [0b01011010]]
+//! // bin result = [0b00000001, 0b01000010, 0b00000000]
 //! ```
 
 use std::sync::Arc;
@@ -64,45 +64,47 @@ crate::flags::bit_flags! {
     pub struct BitwiseResizeFlags(u8);
     /// Resize at the end, in either direction.
     const DEFAULT = 0;
-    /// Add/remove bytes from the beginning instead of the end.
+    /// Add or remove bytes at the beginning, not at the end.
     const FROM_FRONT = 1;
-    /// Only allow the byte[] size to increase.
+    /// Allow the size of the bytes bin to increase only.
     const GROW_ONLY = 2;
-    /// Only allow the byte[] size to decrease.
+    /// Allow the size of the bytes bin to decrease only.
     const SHRINK_ONLY = 4;
 }
 
 crate::flags::bit_flags! {
     /// Write flags for bitwise operations, carried by [`BitPolicy`]. Combine with `|`.
     pub struct BitwiseWriteFlags(u8);
-    /// Allow create or update.
+    /// Create the bin or update it.
     const DEFAULT = 0;
-    /// If the bin already exists, the operation will be denied.
-    /// If the bin does not exist, a new bin will be created.
+    /// Create the bin only when it does not exist.
+    /// When the bin exists, the server denies the operation.
     const CREATE_ONLY = 1;
-    /// If the bin already exists, the bin will be overwritten.
-    /// If the bin does not exist, the operation will be denied.
+    /// Overwrite the bin only when it exists.
+    /// When the bin does not exist, the server denies the operation.
     const UPDATE_ONLY = 2;
-    /// Do not raise an error if the operation is denied.
+    /// Do not raise an error when the server denies the operation.
     const NO_FAIL = 4;
-    /// Allow other valid operations to be committed if this operation is
-    /// denied due to flag constraints.
+    /// Let the server commit the other valid operations when it denies this
+    /// operation because of a flag.
     const PARTIAL = 8;
 }
 
-/// [`BitwiseOverflowActions`] specifies the action to take when bitwise add/subtract results in overflow/underflow.
+/// The action that the server takes when a bitwise add or subtract overflows
+/// or underflows.
 #[derive(Debug, Clone)]
 pub enum BitwiseOverflowActions {
-    /// Fail specifies to fail operation with error.
+    /// Fail the operation with an error.
     Fail = 0,
-    /// Saturate specifies that in add/subtract overflows/underflows, set to max/min value.
+    /// On an overflow, set the maximum value. On an underflow, set the minimum value.
     /// Example: MAXINT + 1 = MAXINT
     Saturate = 2,
-    /// Wrap specifies that in add/subtract overflows/underflows, wrap the value.
-    /// Example: MAXINT + 1 = -1
+    /// On an overflow or underflow, wrap the value.
+    /// Example: for a signed number, MAXINT + 1 = MININT. For an unsigned
+    /// number, the maximum value + 1 = 0.
     Wrap = 4,
 }
-/// `BitPolicy` determines the Bit operation policy.
+/// Policy for bit write operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitPolicy {
     /// The write flags.
@@ -117,15 +119,15 @@ impl BitPolicy {
 }
 
 impl Default for BitPolicy {
-    /// Returns the default `BitPolicy`
+    /// Returns the default `BitPolicy`.
     fn default() -> Self {
         BitPolicy::new(BitwiseWriteFlags::DEFAULT)
     }
 }
 
-/// Creates byte "resize" operation.
-/// Server resizes byte[] to byteSize according to resizeFlags.
-/// Server does not return a value.
+/// Creates a byte "resize" operation.
+/// The server resizes the bytes bin to `byte_size`, as `resize_flags` sets.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -159,9 +161,9 @@ pub fn resize(
     }
 }
 
-/// Creates byte "insert" operation.
-/// Server inserts value bytes into byte[] bin at byteOffset.
-/// Server does not return a value.
+/// Creates a byte "insert" operation.
+/// The server inserts the bytes of `value` into the bytes bin at `byte_offset`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -190,9 +192,9 @@ pub fn insert(bin: impl Into<String>, byte_offset: i64, value: Value, policy: &B
     }
 }
 
-/// Creates byte "remove" operation.
-/// Server removes bytes from byte[] bin at byteOffset for byteSize.
-/// Server does not return a value.
+/// Creates a byte "remove" operation.
+/// The server removes `byte_size` bytes from the bytes bin at `byte_offset`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -221,9 +223,9 @@ pub fn remove(bin: impl Into<String>, byte_offset: i64, byte_size: i64, policy: 
     }
 }
 
-/// Creates bit "set" operation.
-/// Server sets value on byte[] bin at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "set" operation.
+/// The server sets `value` on the bytes bin at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -260,9 +262,9 @@ pub fn set(
     }
 }
 
-/// Creates bit "or" operation.
-/// Server performs bitwise "or" on value and byte[] bin at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "or" operation.
+/// The server does a bitwise "or" of `value` and the bytes bin at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -299,9 +301,9 @@ pub fn or(
     }
 }
 
-/// Creates bit "exclusive or" operation.
-/// Server performs bitwise "xor" on value and byte[] bin at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "exclusive or" operation.
+/// The server does a bitwise "xor" of `value` and the bytes bin at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -338,9 +340,9 @@ pub fn xor(
     }
 }
 
-/// Creates bit "and" operation.
-/// Server performs bitwise "and" on value and byte[] bin at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "and" operation.
+/// The server does a bitwise "and" of `value` and the bytes bin at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -377,9 +379,9 @@ pub fn and(
     }
 }
 
-/// Creates bit "not" operation.
-/// Server negates byte[] bin starting at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "not" operation.
+/// The server negates the bytes bin starting at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -408,9 +410,9 @@ pub fn not(bin: impl Into<String>, bit_offset: i64, bit_size: i64, policy: &BitP
     }
 }
 
-/// Creates bit "left shift" operation.
-/// Server shifts left byte[] bin starting at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "left shift" operation.
+/// The server shifts the bytes bin left by `shift` bits, starting at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -447,9 +449,9 @@ pub fn lshift(
     }
 }
 
-/// Creates bit "right shift" operation.
-/// Server shifts right byte[] bin starting at bitOffset for bitSize.
-/// Server does not return a value.
+/// Creates a bit "right shift" operation.
+/// The server shifts the bytes bin right by `shift` bits, starting at `bit_offset` for `bit_size`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -486,12 +488,12 @@ pub fn rshift(
     }
 }
 
-/// Creates bit "add" operation.
+/// Creates a bit "add" operation.
 ///
-/// Server adds value to byte[] bin starting at bitOffset for bitSize. `BitSize` must be <= 64.
-/// Signed indicates if bits should be treated as a signed number.
-/// If add overflows/underflows, `CdtBitwiseOverflowAction` is used.
-/// Server does not return a value.
+/// The server adds `value` to the bytes bin starting at `bit_offset` for `bit_size`.
+/// `bit_size` must be 64 or less. `signed` says whether the bits are a signed number.
+/// When the add overflows or underflows, the server takes the given `action`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -537,12 +539,12 @@ pub fn add(
     }
 }
 
-/// Creates bit "subtract" operation.
+/// Creates a bit "subtract" operation.
 ///
-/// Server subtracts value from byte[] bin starting at bitOffset for bitSize. `bit_size` must be <= 64.
-/// Signed indicates if bits should be treated as a signed number.
-/// If add overflows/underflows, `CdtBitwiseOverflowAction` is used.
-/// Server does not return a value.
+/// The server subtracts `value` from the bytes bin starting at `bit_offset` for `bit_size`.
+/// `bit_size` must be 64 or less. `signed` says whether the bits are a signed number.
+/// When the subtract overflows or underflows, the server takes the given `action`.
+/// The server does not return a value.
 ///
 /// Example:
 /// ```text
@@ -551,7 +553,7 @@ pub fn add(
 /// bitSize = 16
 /// value = 128
 /// signed = false
-/// bin result = [0b00000001, 0b01000010, 0b00000011, 0b0000011, 0b10000101]
+/// bin result = [0b00000001, 0b01000010, 0b00000011, 0b00000011, 0b10000101]
 /// ```
 #[must_use]
 pub fn subtract(
@@ -588,9 +590,9 @@ pub fn subtract(
     }
 }
 
-/// Creates bit "setInt" operation.
-/// Server sets value to byte[] bin starting at bitOffset for bitSize. Size must be <= 64.
-/// Server does not return a value.
+/// Creates a bit "set integer" operation. The server sets the integer `value` on the bytes
+/// bin starting at `bit_offset` for `bit_size`. `bit_size` must be 64 or less. The server
+/// does not return a value.
 ///
 /// Example:
 /// ```text
@@ -598,7 +600,7 @@ pub fn subtract(
 /// bitOffset = 1
 /// bitSize = 8
 /// value = 127
-/// bin result = [0b00111111, 0b11000010, 0b00000011, 0b0000100, 0b00000101]
+/// bin result = [0b00111111, 0b11000010, 0b00000011, 0b00000100, 0b00000101]
 /// ```
 #[must_use]
 pub fn set_int(
@@ -627,8 +629,8 @@ pub fn set_int(
     }
 }
 
-/// Creates bit "get" operation.
-/// Server returns bits from byte[] bin starting at bitOffset for bitSize.
+/// Creates a bit "get" operation.
+/// The server returns the bits of the bytes bin starting at `bit_offset` for `bit_size`.
 ///
 /// Example:
 /// ```text
@@ -653,8 +655,8 @@ pub fn get(bin: impl Into<String>, bit_offset: i64, bit_size: i64) -> Operation 
     }
 }
 
-/// Creates bit "count" operation.
-/// Server returns integer count of set bits from byte[] bin starting at bitOffset for bitSize.
+/// Creates a bit "count" operation. The server returns the number of set bits in the bytes
+/// bin starting at `bit_offset` for `bit_size`.
 ///
 /// Example:
 /// ```text
@@ -679,9 +681,9 @@ pub fn count(bin: impl Into<String>, bit_offset: i64, bit_size: i64) -> Operatio
     }
 }
 
-/// Creates bit "left scan" operation.
-/// Server returns integer bit offset of the first specified value bit in byte[] bin
-/// starting at bitOffset for bitSize.
+/// Creates a bit "left scan" operation.
+/// The server returns the bit offset of the first bit equal to `value` in the bytes bin,
+/// starting at `bit_offset` for `bit_size`.
 ///
 /// Example:
 /// ```text
@@ -711,9 +713,9 @@ pub fn lscan(bin: impl Into<String>, bit_offset: i64, bit_size: i64, value: bool
     }
 }
 
-/// Creates bit "right scan" operation.
-/// Server returns integer bit offset of the last specified value bit in byte[] bin
-/// starting at bitOffset for bitSize.
+/// Creates a bit "right scan" operation.
+/// The server returns the bit offset of the last bit equal to `value` in the bytes bin,
+/// starting at `bit_offset` for `bit_size`.
 ///
 /// Example:
 /// ```text
@@ -743,9 +745,9 @@ pub fn rscan(bin: impl Into<String>, bit_offset: i64, bit_size: i64, value: bool
     }
 }
 
-/// Creates bit "get integer" operation.
-/// Server returns integer from byte[] bin starting at bitOffset for bitSize.
-/// Signed indicates if bits should be treated as a signed number.
+/// Creates a bit "get integer" operation.
+/// The server returns the integer in the bytes bin starting at `bit_offset` for `bit_size`.
+/// `signed` says whether the bits are a signed number.
 ///
 /// Example:
 /// ```text
@@ -779,9 +781,9 @@ pub fn get_int(bin: impl Into<String>, bit_offset: i64, bit_size: i64, signed: b
 /// from the end of the bitmap rather than forward from `byte_offset`.
 const B64_FLAGS_INVERT_SIZE: u8 = 1;
 
-/// Creates bit "base64 encode" operation.
+/// Creates a bit "base64 encode" operation.
 ///
-/// Server returns the base64 text of the whole byte[] bin.
+/// The server returns the base64 text of the whole bytes bin.
 ///
 /// # Example
 /// ```text
@@ -789,7 +791,7 @@ const B64_FLAGS_INVERT_SIZE: u8 = 1;
 /// returns "AUI="
 /// ```
 ///
-/// Requires Aerospike Server version 8.2.0 or later.
+/// Needs Aerospike server 8.2.0 or later.
 #[must_use]
 pub fn b64_encode(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -806,13 +808,12 @@ pub fn b64_encode(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates bit "base64 encode" operation on a byte range.
+/// Creates a bit "base64 encode" operation on a byte range.
 ///
-/// Server returns the base64 text of byte[] bin starting at `byte_offset` for
+/// The server returns the base64 text of the bytes bin starting at `byte_offset` for
 /// `byte_size`. A negative `byte_offset` counts backwards from the end of the
 /// bitmap. When `invert_size` is true, `byte_size` counts back from the end of
-/// the bitmap instead, so an inverted `byte_size` of 0 encodes through to the
-/// end.
+/// the bitmap. An inverted `byte_size` of 0 therefore encodes to the end.
 ///
 /// # Example
 /// ```text
@@ -823,7 +824,7 @@ pub fn b64_encode(bin: impl Into<String>) -> Operation {
 /// returns "QgM="
 /// ```
 ///
-/// Requires Aerospike Server version 8.2.0 or later.
+/// Needs Aerospike server 8.2.0 or later.
 #[must_use]
 pub fn b64_encode_range(
     bin: impl Into<String>,

@@ -20,17 +20,17 @@
 /// failed. A node that fails does not stop the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Concurrency {
-    /// The nodes are asked from the task of the caller, with no task started
-    /// for them. The nodes that hold two keys or more of the batch are asked
-    /// at the same time; then the nodes that hold one key each are asked one
-    /// after another, each with a single-record command. No task is started,
-    /// which is the cheaper way for a small or medium batch.
+    /// The client asks the nodes from the task of the caller and starts no
+    /// task for them. It asks the nodes that hold two keys or more of the
+    /// batch at the same time. Then it asks the nodes that hold one key each,
+    /// one after another, each with a single-record command. This is the
+    /// cheaper mode for a small or medium batch.
     Sequential,
 
-    /// Every node is asked at the same time. With Tokio, each node that
-    /// holds two keys or more gets a task of its own, so the nodes are served
-    /// by all the threads of the runtime. That pays for a very large batch;
-    /// starting the tasks costs a small one more than it gains.
+    /// The client asks every node at the same time. With Tokio, each node
+    /// that holds two keys or more gets a task of its own, so all the threads
+    /// of the runtime serve the nodes. This is the faster mode for a very
+    /// large batch. For a small batch, the tasks cost more than they gain.
     #[default]
     Parallel,
 }

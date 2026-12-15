@@ -15,21 +15,21 @@
 
 //! Runtime shim for the Aerospike client. **Not meant to be used directly.**
 //!
-//! The client is written once against the names re-exported here — `spawn`,
-//! `timeout`, `sleep`, `TcpStream`, `Semaphore`, `RwLock` and friends — and this
-//! crate binds them to whichever runtime the `rt-tokio` or `rt-async-std`
-//! feature selects. Exactly one must be enabled (`rt-tokio` is the default, so
-//! the crate builds standalone; the client crates turn the default off and
-//! choose); the alternatives differ enough that a few capabilities are
-//! runtime-specific, and the `compile_error!`s below reject the combinations
-//! that cannot work (notably `tls`, which needs tokio).
+//! The client uses the names that this crate re-exports: `spawn`, `timeout`,
+//! `sleep`, `net`, `Semaphore`, `RwLock` and others. This crate binds them to
+//! the runtime that the `rt-tokio` or `rt-async-std` feature selects.
 //!
-//! Nothing here is a stable API: items appear and disappear as the client's
-//! needs change, and versions move in lock-step with `aerospike-core`.
+//! Enable exactly one of the two features. `rt-tokio` is the default, so the
+//! crate builds alone. The client crates turn the default off and select
+//! one. A build with both, with neither, or with `tls` on async-std is a
+//! compile error: `tls` needs Tokio.
 //!
-//! `rt-async-std` is maintained on a best-effort basis: async-std is
-//! discontinued upstream (its maintainers point at smol), so the feature stays
-//! for existing users and may be removed in a later major release.
+//! Nothing here is a stable API. Items come and go with the needs of the
+//! client, and the version follows `aerospike-core`.
+//!
+//! `rt-async-std` is in maintenance only, because async-std is discontinued
+//! upstream. The feature stays for current users, and a later major release
+//! can remove it.
 #![warn(missing_docs)]
 
 #[cfg(not(any(feature = "rt-tokio", feature = "rt-async-std")))]
@@ -56,8 +56,8 @@ pub use tokio::{
 #[cfg(feature = "rt-async-std")]
 pub use std::time;
 
-/// Resolve `host:port` on the selected runtime without blocking a worker
-/// thread on the system resolver.
+/// Resolves `host:port` on the selected runtime. The call does not block a
+/// worker thread on the system resolver.
 pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
     #[cfg(feature = "rt-tokio")]
     {
@@ -70,7 +70,7 @@ pub async fn lookup_host(host: &str, port: u16) -> std::io::Result<Vec<std::net:
     }
 }
 
-/// Cancel a spawned task without waiting for it to finish.
+/// Cancels a spawned task and does not wait for it to end.
 pub fn abort<T: Send + 'static>(handle: task::JoinHandle<T>) {
     #[cfg(feature = "rt-tokio")]
     handle.abort();

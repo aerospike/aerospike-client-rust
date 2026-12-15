@@ -14,14 +14,15 @@
 // the License.
 //
 
-/// `CommitLevel` determines how to handle record writes based on record generation.
+/// `CommitLevel` says which copies of a record the server must write before
+/// it answers a write.
 #[derive(Debug, PartialEq, Eq, Clone, Default, Copy)]
 pub enum CommitLevel {
-    /// `CommitAll` indicates the server should wait until successfully committing master and all
-    /// replicas.
+    /// The server waits until the master and all the replicas have committed
+    /// the write.
     #[default]
     CommitAll = 0,
 
-    /// `CommitMaster` indicates the server should wait until successfully committing master only.
+    /// The server waits until the master has committed the write.
     CommitMaster,
 }

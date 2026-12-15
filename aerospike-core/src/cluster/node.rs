@@ -96,8 +96,8 @@ impl OpenVerdict {
     }
 }
 
-/// The node instance holding connections and node settings.
-/// Exposed for usage in the sync client interface.
+/// A server node of the cluster: its name, address and version, its
+/// connection pool and its tend state.
 #[derive(Debug)]
 pub struct Node {
     client_policy: ClientPolicy,
@@ -420,31 +420,33 @@ impl Node {
         changed
     }
 
-    /// Returns the Node address
+    /// The address of the node, as `host:port`.
     pub fn address(&self) -> &str {
         &self.address
     }
 
-    /// Returns the Node name
+    /// The name of the node, as the server reports it.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// Returns the Node name
+    /// The server version of the node.
     pub const fn version(&self) -> &Version {
         &self.version
     }
 
-    // Returns the active client policy
+    /// The client policy that the node was built with.
     pub const fn client_policy(&self) -> &ClientPolicy {
         &self.client_policy
     }
 
+    /// The host that the client connects to for this node.
     pub fn host(&self) -> Host {
         self.host.clone()
     }
 
-    /// Returns the hostname resolved to this node's IP, if cached.
+    /// The hostname that resolves to the IP address of this node, when the
+    /// client has cached one.
     pub fn cached_hostname(&self) -> Option<&str> {
         self.hostname.get().map(String::as_str)
     }
@@ -456,7 +458,7 @@ impl Node {
         let _ = self.hostname.set(name);
     }
 
-    // Returns the reference count
+    /// The number of times the current tend found this node in a peers list.
     pub fn reference_count(&self) -> usize {
         self.reference_count.load(Ordering::Relaxed)
     }
@@ -486,12 +488,12 @@ impl Node {
         self.rebalance_changed.store(changed, Ordering::Relaxed);
     }
 
-    // Returns whether partition changed during this tend cycle
+    /// Whether the partition generation of the node changed in this tend.
     pub fn partition_changed(&self) -> bool {
         self.partition_changed.load(Ordering::Relaxed)
     }
 
-    // Returns whether rebalance generation changed during this tend cycle
+    /// Whether the rebalance generation of the node changed in this tend.
     pub fn rebalance_changed(&self) -> bool {
         self.rebalance_changed.load(Ordering::Relaxed)
     }
@@ -815,13 +817,13 @@ impl Node {
         }
     }
 
-    /// Cluster name as reported by this node's server on the last tend
-    /// (`cluster-name` info), or `None` when the server has none configured.
+    /// The cluster name that the server of this node reported on the last
+    /// tend (`cluster-name` info). `None` when the server has no cluster name.
     ///
-    /// This is the *discovered* name, independent of
-    /// [`ClientPolicy::cluster_name`], which only sets what to validate
-    /// against. Use it to select per-cluster settings (`system.<name>`
-    /// blocks) without opting into validation.
+    /// The tend reads this name whether or not
+    /// [`ClientPolicy::cluster_name`] is set. That field sets only the name
+    /// to validate against. Use this method to select per-cluster settings
+    /// (`system.<name>` blocks) without validation.
     pub fn cluster_name(&self) -> Option<String> {
         crate::locks::read(&self.server_cluster_name).clone()
     }
@@ -907,8 +909,8 @@ impl Node {
         Ok(())
     }
 
-    /// Returns true if this node hosts the given namespace on exactly the
-    /// given rack. Rack preference ordering is the caller's concern.
+    /// Whether this node holds `namespace` on rack `rack_id`. The caller
+    /// decides the order of rack preference.
     pub fn has_rack(&self, namespace: &str, rack_id: usize) -> bool {
         self.rack_ids
             .load()
@@ -1034,21 +1036,22 @@ impl Node {
         });
     }
 
-    /// Returns the per-node metrics sink.
+    /// The metrics of this node.
     pub const fn metrics(&self) -> &Arc<NodeMetrics> {
         &self.metrics
     }
 
-    /// Number of connections currently owned by this node (open-connections
-    /// gauge for metrics).
+    /// The number of connections that this node owns. A connection that the
+    /// client still opens counts too.
     pub fn open_connections(&self) -> u64 {
         self.connection_pool.reserved_conns() as u64
     }
 
-    /// Point-in-time connection-pool gauges (metrics Tier 0, read at snapshot
-    /// time by walking the pool): total owned, idle in the pool, and in
-    /// background timeout recovery. `total` counts reserved slots, so a
-    /// connection still being opened is already "in use".
+    /// The connection pool gauges of this node at this instant: the
+    /// connections it owns (`total`), those idle in the pool (`in_pool`) and
+    /// those in background timeout recovery (`recovering`). `total` counts
+    /// reserved slots, so it includes a connection that the client still
+    /// opens.
     pub fn pool_gauges(&self) -> PoolGauges {
         PoolGauges {
             total: self.connection_pool.reserved_conns() as u64,
@@ -1067,7 +1070,8 @@ impl Node {
         drop(pconn);
     }
 
-    // Amount of failures
+    /// The number of refresh steps that failed since the last refresh that
+    /// succeeded.
     pub fn failures(&self) -> usize {
         self.failures.load(Ordering::Relaxed)
     }
@@ -1085,12 +1089,14 @@ impl Node {
         self.active.store(false, Ordering::Relaxed);
     }
 
-    // Returns true if the node is active
+    /// Whether the node is active. The client sets a node inactive when it
+    /// removes the node from the cluster, and when the address of the node
+    /// answers with another node name or another cluster name.
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
 
-    // Get a list of aliases to the node
+    /// The hosts that the client knows this node by.
     pub fn aliases(&self) -> Vec<Host> {
         self.aliases.load().to_vec()
     }
@@ -1105,10 +1111,13 @@ impl Node {
         self.connection_pool.close();
     }
 
-    /// Send info commands to this node and return the parsed key/value
-    /// response. The map preserves the server's response order — one entry
-    /// per command, in request order. For an arbitrary-node request use
+    /// Sends info commands to this node and returns the reply as a map of
+    /// command to value. The map keeps the order of the reply: one entry
+    /// for each command, in the order of the request. To ask any node, use
     /// [`Client::info`](crate::Client::info).
+    ///
+    /// When the pool has no connection ready, the call waits for one for
+    /// the timeout of the policy, and for 1 second at least.
     pub async fn info(
         &self,
         policy: &AdminPolicy,
@@ -1141,13 +1150,8 @@ impl Node {
         res
     }
 
-    /// Run an info command over this node's long-lived tend socket. Lazily
-    /// opens it on first use; on any error tears the socket down so the
-    /// next call reopens. Use this for tend-time traffic only —
-    /// operational commands should go through the pool via
-    /// [`info`](Self::info).
-    /// Tear down the tend connection if open, so the next call opens a
-    /// fresh socket.
+    /// Closes the tend connection if it is open, so the next call opens a
+    /// new one.
     #[doc(hidden)] // test support, not a stable API
     pub async fn close_tend_connection(&self) {
         let mut guard = self.tend_connection.lock().await;
@@ -1156,6 +1160,10 @@ impl Node {
         }
     }
 
+    /// Runs info commands on the tend connection of this node. The first
+    /// call opens the connection, and an error closes it so the next call
+    /// opens a new one. This is for the tend only: other commands use the
+    /// pool through [`info`](Self::info).
     #[doc(hidden)] // test support, not a stable API
     pub async fn tend_info(
         &self,
@@ -1203,30 +1211,34 @@ impl Node {
         }
     }
 
-    // Get the partition generation
+    /// The partition generation that the node last reported. `-1` before
+    /// the first refresh and after a refresh that failed.
     pub fn partition_generation(&self) -> isize {
         self.partition_generation.load(Ordering::Relaxed)
     }
 
-    // Get the rebalance generation
+    /// The rebalance generation that the node last reported. On a rack-aware
+    /// client it is `-1` before the first refresh and after a refresh that
+    /// failed.
     pub fn rebalance_generation(&self) -> isize {
         self.rebalance_generation.load(Ordering::Relaxed)
     }
 
-    /// Peers-generation reported on the last successful refresh, or `-1` if
-    /// this node has never been refreshed.
+    /// The peers generation that the node last reported and the client
+    /// accepted. `-1` before the first refresh and after a refresh that
+    /// failed.
     pub fn peers_generation(&self) -> isize {
         self.peers_generation.load(Ordering::Relaxed)
     }
 
-    /// Number of peers this node advertised on its last successful refresh.
-    /// `0` indicates either a single-node cluster or a split-cluster view.
+    /// The number of peers that this node advertised when the client last
+    /// read its peers. `0` means a single-node cluster or a split cluster.
     pub fn peers_count(&self) -> usize {
         self.peers_count.load(Ordering::Relaxed)
     }
 
-    /// Total number of times the node has been refreshed by the tend loop
-    /// (whether or not it succeeded). Used as a split-cluster guard.
+    /// The number of tend refreshes of this node that succeeded. A refresh
+    /// that fails does not count.
     pub fn refresh_count(&self) -> usize {
         self.refresh_count.load(Ordering::Relaxed)
     }
@@ -1287,16 +1299,17 @@ impl Node {
             .store(next_ceiling, Ordering::Relaxed);
     }
 
-    /// Current error-rate sample, exposed for diagnostics / metrics.
+    /// The errors counted against this node in the current
+    /// `error_rate_window`.
     pub fn error_rate_count(&self) -> usize {
         self.error_rate_count.load(Ordering::Relaxed)
     }
 
-    /// Current per-node error-rate ceiling. Adapts on every call to
-    /// [`reset_error_rate`](Self::reset_error_rate); converges back to the
-    /// cluster setting when windows stay clean. Mostly useful for
-    /// diagnostics / tests — production code paths consult the cluster
-    /// cap, not this value.
+    /// The error-rate ceiling of this node. Each `error_rate_window` changes
+    /// it: a window within the ceiling doubles it, up to `max_error_rate`,
+    /// and a window over the ceiling halves it, down to 1. The value
+    /// is for diagnostics: the client checks a command against
+    /// `max_error_rate`, not against this ceiling.
     pub fn node_max_error_rate(&self) -> usize {
         self.node_max_error_rate.load(Ordering::Relaxed)
     }

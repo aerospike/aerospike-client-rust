@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Cluster-wide metrics snapshot returned to the user.
+//! The metrics snapshot of the whole cluster.
 
 use std::collections::HashMap;
 
@@ -21,62 +21,61 @@ use super::node_metrics::NodeMetricsSnapshot;
 #[cfg(feature = "serialization")]
 use serde::Serialize;
 
-/// Aggregated statistics for the whole cluster, returned by
-/// [`crate::Client::metrics`].
+/// The statistics of the whole cluster, which [`crate::Client::metrics`]
+/// returns.
 ///
-/// The per-host snapshots are flattened in alongside
-/// the synthetic `cluster_aggregated_metrics`, `total_nodes` and
-/// `open_connections` keys.
+/// In the serialized form, the snapshot of each host is a key next to the
+/// `cluster_aggregated_metrics`, `total_nodes` and `open_connections` keys.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub struct ClusterMetrics {
-    /// Per-node statistics keyed by host address.
+    /// The statistics of each node, by host address.
     #[cfg_attr(feature = "serialization", serde(flatten))]
     pub nodes: HashMap<String, NodeMetricsSnapshot>,
 
-    /// Statistics aggregated across every node (carries the cluster labels).
+    /// The statistics of all nodes together. It carries the cluster labels.
     #[cfg_attr(
         feature = "serialization",
         serde(rename = "cluster_aggregated_metrics")
     )]
     pub cluster_aggregated: NodeMetricsSnapshot,
 
-    /// Number of active nodes in the cluster.
+    /// The number of active nodes in the cluster.
     #[cfg_attr(feature = "serialization", serde(rename = "total_nodes"))]
     pub total_nodes: usize,
 
-    /// Total number of open connections across all nodes (idle, checked out,
-    /// opening or recovering).
+    /// The number of open connections of all nodes (idle, in use, opening or
+    /// recovering).
     #[cfg_attr(feature = "serialization", serde(rename = "open_connections"))]
     pub open_connections: u64,
 
-    /// Connections checked out, opening or recovering across all nodes
-    /// (`open_connections - connections_in_pool`). Read live from the pools
-    /// when the snapshot is taken, so it moves in either direction.
+    /// The connections of all nodes that are in use, opening or recovering
+    /// (`open_connections - connections_in_pool`). The snapshot reads it live
+    /// from the pools, so it can go up or down.
     #[cfg_attr(feature = "serialization", serde(rename = "connections_in_use"))]
     pub connections_in_use: u64,
 
-    /// Idle connections sitting in the pools across all nodes, read live when
-    /// the snapshot is taken.
+    /// The idle connections in the pools of all nodes. The snapshot reads it
+    /// live.
     #[cfg_attr(feature = "serialization", serde(rename = "connections_in_pool"))]
     pub connections_in_pool: u64,
 
-    /// Connections currently handed to background timeout-recovery tasks
-    /// across all nodes (the `timeout_delay` back-pressure gauge).
+    /// The connections of all nodes that background timeout-recovery tasks
+    /// hold (the `timeout_delay` gauge).
     #[cfg_attr(feature = "serialization", serde(rename = "recover_queue_size"))]
     pub recover_queue_size: u64,
 
-    /// Peer hosts that failed node validation during tend, accumulated over
-    /// the client's lifetime while metrics are enabled. A host that stays
-    /// unreachable adds one per tend it is tried in.
+    /// The peer hosts that failed node validation during a tend, counted
+    /// over the life of the client while metrics are enabled. A host that
+    /// stays unreachable adds one for each tend that tries it.
     #[cfg_attr(feature = "serialization", serde(rename = "nodes_invalid"))]
     pub nodes_invalid: u64,
 
-    /// Number of commands that exhausted their retry budget.
+    /// The number of commands that used all their retries.
     #[cfg_attr(feature = "serialization", serde(rename = "exceeded_max_retries"))]
     pub exceeded_max_retries: u64,
 
-    /// Number of commands that exceeded their total timeout.
+    /// The number of commands that exceeded their total timeout.
     #[cfg_attr(feature = "serialization", serde(rename = "exceeded_total_timeout"))]
     pub exceeded_total_timeout: u64,
 }

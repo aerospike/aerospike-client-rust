@@ -18,32 +18,36 @@ use crate::{Error, Key, Record, ResultCode};
 #[cfg(feature = "serialization")]
 use serde::Serialize;
 
-/// Encapsulates the Batch key and record result.
+/// The key of a batch row and the outcome of the row.
 ///
-/// A row has three states, read off two fields: failed when [`error`](Self::error)
-/// is set, succeeded when it is not and [`record`](Self::record) is — every
-/// answered row has a record, a bin-less one for an operation that returns
-/// nothing — and pending (never answered) when neither is. Every error
-/// attribute a caller may want — the result code, whether a write is in doubt,
-/// the node, the server's extended detail — is read off that one error through
-/// the accessors here, so the row never keeps a parallel copy of what [`Error`]
-/// already models. A row the server answered `KeyNotFound` or `FilteredOut` is
-/// a *failed* row in this sense, exactly as the single-key `get` returns `Err`
-/// for it; the batch call itself still succeeds, because per-key outcomes do
-/// not fail the call.
+/// A row has three states:
 ///
-/// Serializes field for field: `key`, `record`, `error` (see [`Error`]'s own
-/// serialization), `has_write`.
+/// - Failed: [`error`](Self::error) is set.
+/// - Succeeded: no error, and [`record`](Self::record) is set. Every
+///   answered row has a record. For an operation that returns nothing, the
+///   record has no bins.
+/// - Pending (never answered): neither is set.
+///
+/// The accessors here read every attribute of a failure from that one
+/// error: the result code, whether a write is in doubt, the node and the
+/// extended detail from the server.
+///
+/// A row that the server answered `KeyNotFound` or `FilteredOut` is a failed
+/// row, as the single-key `get` returns `Err` for it. The batch call still
+/// succeeds, because the outcome of one key does not fail the call.
+///
+/// Serializes field for field: `key`, `record`, `error` (see the
+/// serialization of [`Error`]), `has_write`.
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 #[derive(Debug, Clone)]
 pub struct BatchRecord {
     /// Key.
     pub key: Key,
 
-    /// Record result after batch command has completed: `Some` for every
-    /// answered row that did not fail (bin-less for an operation that returns
-    /// nothing, such as a delete), `None` for a pending row and for most
-    /// failures — a UDF failure keeps its `FAILURE` bin here.
+    /// The record of the row after the batch call. `Some` for every answered
+    /// row that did not fail (without bins for an operation that returns
+    /// nothing, such as a delete). `None` for a pending row and for most
+    /// failures. A UDF failure keeps its `FAILURE` bin here.
     pub record: Option<Record>,
 
     /// The failure, when the row failed. Everything about it — result code,
@@ -57,13 +61,11 @@ pub struct BatchRecord {
 impl BatchRecord {
     /// An empty row for `key`, before the server has answered for it.
     ///
-    /// `has_write` says whether the command this row belongs to writes, and it is
-    /// not cosmetic: only a write row can ever be
-    /// [`in_doubt`](Self::in_doubt), and [`has_write`](Self::has_write) is what
-    /// enforces that.
+    /// `has_write` says whether the command of this row writes. Only a write
+    /// row can be [`in_doubt`](Self::in_doubt).
     ///
     /// A new row is pending: no record, no error, no result code. The client
-    /// fills it in as the batch runs; callers only read it.
+    /// fills the row as the batch runs, and the caller only reads it.
     ///
     /// ```
     /// use aerospike::{BatchRecord, Key, Value};
@@ -84,23 +86,23 @@ impl BatchRecord {
         }
     }
 
-    /// True when this record's batch operation contains a write. Only write
-    /// records can ever be [`in_doubt`](Self::in_doubt); useful to
-    /// distinguish verify (read) from roll (write) records on
-    /// [`ErrorKind::Commit`](crate::ErrorKind::Commit).
+    /// Whether the batch operation of this row contains a write. Only a
+    /// write row can be [`in_doubt`](Self::in_doubt). On
+    /// [`ErrorKind::Commit`](crate::ErrorKind::Commit), this tells a verify
+    /// (read) row from a roll (write) row.
     #[must_use]
     pub const fn has_write(&self) -> bool {
         self.has_write
     }
 
-    /// The row's result code: `Some(Ok)` on success, the failure's code
-    /// otherwise, `None` while the row has no outcome (never sent, or the call
-    /// died before the server answered it).
+    /// The result code of the row: `Some(Ok)` on success, the code of the
+    /// failure otherwise. `None` while the row has no outcome (the client
+    /// never sent it, or the call ended before the server answered it).
     ///
-    /// A client-side timeout reads as [`ResultCode::Timeout`]; any other
-    /// client-side failure has no server code and reads as `None` here —
-    /// [`error`](Self::error) still has it. A row that a node left out of
-    /// its answer is one of those: its error has
+    /// A client-side timeout gives [`ResultCode::Timeout`]. Any other
+    /// client-side failure has no server code and gives `None` here, but
+    /// [`error`](Self::error) still has it. One example is a row that a
+    /// node left out of its answer: its error has
     /// [`ClientResultCode::NoResponse`](crate::ClientResultCode::NoResponse).
     #[must_use]
     pub fn result_code(&self) -> Option<ResultCode> {
@@ -113,15 +115,15 @@ impl BatchRecord {
         }
     }
 
-    /// Whether a write may have been applied even though the row failed — a
-    /// client error (like a timeout) after the command reached the server.
-    /// Never true for a read row, whatever its error says.
+    /// Whether the server may have applied the write although the row
+    /// failed. This occurs after a client error, such as a timeout, on a
+    /// command that the client sent. Never true for a read row.
     #[must_use]
     pub fn in_doubt(&self) -> bool {
         self.has_write && self.error().is_some_and(Error::in_doubt)
     }
 
-    /// The failure behind this row, with everything an [`Error`] carries:
+    /// The failure of this row, with everything that an [`Error`] carries:
     /// [`matches`](Error::matches), [`node`](Error::node),
     /// [`server_error_detail`](Error::server_error_detail), the cause chain.
     /// `None` for a pending or successful row.
@@ -130,44 +132,44 @@ impl BatchRecord {
         self.error.as_ref()
     }
 
-    /// The node behind a failed row — the one that answered it, or the one
-    /// whose failure stamped it — in the `"<name>: <host:port>"` form of
-    /// [`Error::node`]. `None` for a pending or successful row.
+    /// The node of a failed row: the node that answered the row, or the
+    /// node whose failure ended it. The form is `"<name>: <host:port>"`, as
+    /// in [`Error::node`]. `None` for a pending or successful row.
     #[must_use]
     pub fn node(&self) -> Option<&str> {
         self.error().and_then(Error::node)
     }
 
-    /// Extended server-supplied error detail for this row — subcode, message,
-    /// and expression trace — or `None` when the row succeeded or the server
-    /// attached nothing.
+    /// The extended error detail from the server for this row: subcode,
+    /// message and expression trace. `None` when the row succeeded or the
+    /// server sent no detail.
     ///
-    /// Populated on the same terms as the single-key commands: the request must
-    /// ask for it via
-    /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)
+    /// The rules are the same as for the single-key commands: the request
+    /// must ask for the detail with
+    /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity),
     /// and the server must be 8.2.0+. [`sub_code`](Self::sub_code) and
-    /// [`server_message`](Self::server_message) read the two fields callers
-    /// usually want.
+    /// [`server_message`](Self::server_message) read the two fields that
+    /// callers use most.
     #[must_use]
     pub fn error_detail(&self) -> Option<&crate::ServerErrorDetail> {
         self.error().and_then(Error::server_error_detail)
     }
 
-    /// The server-supplied error subcode for this row, or
+    /// The error subcode from the server for this row, or
     /// [`sub_code::NONE`](crate::server_error::sub_code::NONE) when there is
     /// none.
     ///
-    /// A subcode is only meaningful together with
-    /// [`result_code`](Self::result_code): subcode values are scoped to their
-    /// parent result code and are not globally unique, so dispatch on the pair.
+    /// A subcode has a meaning only together with
+    /// [`result_code`](Self::result_code). Subcode values belong to their
+    /// result code and are not unique across codes, so match on the pair.
     #[must_use]
     pub fn sub_code(&self) -> u32 {
         self.error()
             .map_or(crate::server_error::sub_code::NONE, Error::sub_code)
     }
 
-    /// The server's human-readable explanation for this row's failure, if it
-    /// sent one.
+    /// The text that the server sent to explain the failure of this row,
+    /// if any.
     #[must_use]
     pub fn server_message(&self) -> Option<&str> {
         self.error().and_then(Error::server_message)

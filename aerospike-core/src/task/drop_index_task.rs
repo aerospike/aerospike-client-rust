@@ -19,7 +19,7 @@ use crate::task::{Status, Task};
 use crate::AdminPolicy;
 use std::sync::Arc;
 
-/// Struct for querying index creation status
+/// Task that reports whether the server has dropped an index.
 #[derive(Debug, Clone)]
 pub struct DropIndexTask {
     cluster: Arc<Cluster>,
@@ -62,7 +62,7 @@ impl super::task::sealed::Sealed for DropIndexTask {}
 
 #[async_trait::async_trait]
 impl Task for DropIndexTask {
-    /// Query the status of execution across all nodes
+    /// Asks every node whether it has dropped the index.
     async fn query_status(&self) -> Result<Status> {
         let nodes = self.cluster.nodes();
 

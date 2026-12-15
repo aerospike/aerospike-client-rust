@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CDT Path Expression operations.
-//! Requires Aerospike Server version >= 8.1.1.
+//! CDT path expression operations.
+//! They need Aerospike server 8.1.1 or later.
 
 use crate::expressions::Expression;
 use crate::operations::cdt_context::{CdtContext, DEFAULT_CTX};
@@ -22,37 +22,37 @@ use crate::operations::{Operation, OperationBin, OperationData, OperationType};
 crate::flags::bit_flags! {
     /// Flags for [`select_by_path`]. Combine with `|`.
     pub struct SelectFlag(i64);
-    /// Return a tree from root to the bottom, with only non-filtered nodes.
+    /// Return a tree from the root to the bottom that holds only the nodes that match.
     const MATCHING_TREE = 0;
-    /// Return values of the finally-selected nodes.
+    /// Return the values of the selected nodes.
     const VALUE = 1;
-    /// Synonym for `VALUE` — clarifies list element expectations.
+    /// Same as `VALUE`. Use it to show that the result holds list elements.
     const LIST_VALUE = 1;
-    /// Synonym for `VALUE` — clarifies map value expectations.
+    /// Same as `VALUE`. Use it to show that the result holds map values.
     const MAP_VALUE = 1;
-    /// Return only map keys of the finally-selected nodes.
+    /// Return only the map keys of the selected nodes.
     const MAP_KEY = 2;
-    /// Return map key-value pairs of the finally-selected nodes.
+    /// Return the map key-value pairs of the selected nodes.
     const MAP_KEY_VALUE = 3;
-    /// Ignore invalid type mismatches instead of failing.
+    /// Ignore a type mismatch. Without this flag, a type mismatch fails the operation.
     const NO_FAIL = 0x10;
 }
 
 crate::flags::bit_flags! {
     /// Flags for [`modify_by_path`]. Combine with `|`.
     pub struct ModifyFlag(i64);
-    /// Default behavior. Fails on type mismatches.
+    /// Default. A type mismatch fails the operation.
     const DEFAULT = 0;
-    /// Ignore type errors instead of failing.
+    /// Ignore a type mismatch.
     const NO_FAIL = 0x10;
 }
 
-/// Creates a CDT operate read operation using a CDT path expression context.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Creates a CDT read operation that selects by a CDT path expression context.
+/// Needs Aerospike server 8.1.1 or later.
 ///
-/// Accepts any value convertible to `&[CdtContext]` — pass a
-/// `&Vec<CdtContext>`, a slice, or a [`Path`](crate::operations::cdt_context::Path)
-/// directly:
+/// `ctx` takes any value that converts to `&[CdtContext]`: a
+/// `&Vec<CdtContext>`, a slice, or a
+/// [`Path`](crate::operations::cdt_context::Path):
 ///
 /// ```rust
 /// use aerospike::operations::cdt_context::Path;
@@ -71,15 +71,16 @@ pub fn select_by_path(bin: impl Into<String>, flag: SelectFlag, ctx: &[CdtContex
     }
 }
 
-/// Creates a CDT operate write operation using a CDT path expression context.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Creates a CDT write operation that modifies by a CDT path expression context.
+/// Needs Aerospike server 8.1.1 or later.
 ///
-/// Like [`select_by_path`] this accepts anything convertible to
+/// Like [`select_by_path`], `ctx` takes any value that converts to
 /// `&[CdtContext]`.
 ///
-/// While `exp` typically updates values, passing [`exp_remove_result`](crate::expressions::exp_remove_result) as `exp`
-/// **removes** every leaf node matching the path instead of overwriting it.
-/// You can also use the [`remove`] wrapper, which encapsulates this exact behavior:
+/// `exp` usually computes the new value of each leaf that the path selects.
+/// With [`exp_remove_result`](crate::expressions::exp_remove_result) as `exp`,
+/// the operation removes each of those leaves instead. The [`remove`] wrapper
+/// does the same:
 /// ```rust
 /// use aerospike::expressions::exp_remove_result;
 /// use aerospike::operations::cdt_context::Path;
@@ -115,64 +116,59 @@ pub fn modify_by_path(
 // server-version requirement as their underlying operation
 // (Aerospike Server >= 8.1.1).
 
-/// Convenience wrapper: select the *values* at every path-resolved
-/// location (`SelectFlag::VALUE`). Equivalent to
-/// `select_by_path(bin, SelectFlag::VALUE, ctx)`.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Selects the values of the nodes that the path selects (`SelectFlag::VALUE`).
+/// Same as `select_by_path(bin, SelectFlag::VALUE, ctx)`.
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn select_values(bin: impl Into<String>, ctx: &[CdtContext]) -> Operation {
     select_by_path(bin, SelectFlag::VALUE, ctx)
 }
 
-/// Convenience wrapper: select the matching *map keys* (`SelectFlag::MAP_KEY`).
-/// Requires Aerospike Server version >= 8.1.1.
+/// Selects the map keys of the nodes that the path selects (`SelectFlag::MAP_KEY`).
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn select_map_keys(bin: impl Into<String>, ctx: &[CdtContext]) -> Operation {
     select_by_path(bin, SelectFlag::MAP_KEY, ctx)
 }
 
-/// Convenience wrapper: select map *key/value pairs*
+/// Selects the map key-value pairs of the nodes that the path selects
 /// (`SelectFlag::MAP_KEY_VALUE`).
-/// Requires Aerospike Server version >= 8.1.1.
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn select_map_entries(bin: impl Into<String>, ctx: &[CdtContext]) -> Operation {
     select_by_path(bin, SelectFlag::MAP_KEY_VALUE, ctx)
 }
 
-/// Convenience wrapper: select the *original tree shape* preserving only
-/// matching nodes (`SelectFlag::MATCHING_TREE`).
-/// Requires Aerospike Server version >= 8.1.1.
+/// Selects a tree of the original shape that holds only the nodes that match
+/// (`SelectFlag::MATCHING_TREE`).
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn select_matching_tree(bin: impl Into<String>, ctx: &[CdtContext]) -> Operation {
     select_by_path(bin, SelectFlag::MATCHING_TREE, ctx)
 }
 
-/// Convenience wrapper: modify with default flags, failing on type
-/// mismatches (`ModifyFlag::DEFAULT`).
+/// Modifies with the default flags (`ModifyFlag::DEFAULT`): a type mismatch
+/// fails the operation.
 ///
-/// Equivalent to
-/// `modify_by_path(bin, ModifyFlag::DEFAULT, exp, ctx)`.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Same as `modify_by_path(bin, ModifyFlag::DEFAULT, exp, ctx)`.
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn modify(bin: impl Into<String>, exp: Expression, ctx: &[CdtContext]) -> Operation {
     modify_by_path(bin, ModifyFlag::DEFAULT, exp, ctx)
 }
 
-/// Convenience wrapper: modify with `NO_FAIL` so type-mismatched leaves
-/// are silently skipped instead of aborting the whole operation.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Modifies with `ModifyFlag::NO_FAIL`: the server skips a leaf with a type
+/// mismatch and does not fail the operation.
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn modify_no_fail(bin: impl Into<String>, exp: Expression, ctx: &[CdtContext]) -> Operation {
     modify_by_path(bin, ModifyFlag::NO_FAIL, exp, ctx)
 }
 
-/// Convenience wrapper: remove the leaves resolved by a path.
+/// Removes the leaves that the path selects.
 ///
-/// Equivalent
-/// to `modify_by_path(bin, ModifyFlag::DEFAULT, exp_remove_result(), ctx)`.
-/// Mirrors a common pattern (delete-by-filter / delete-by-key-set) that
-/// would otherwise require importing `expressions::exp_remove_result`.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Same as `modify_by_path(bin, ModifyFlag::DEFAULT, exp_remove_result(), ctx)`.
+/// Needs Aerospike server 8.1.1 or later.
 #[must_use]
 pub fn remove(bin: impl Into<String>, ctx: &[CdtContext]) -> Operation {
     modify_by_path(

@@ -13,8 +13,8 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Expression Operations.
-//! This functions allow users to run `FilterExpressions` as Operate commands.
+//! Expression operations.
+//! These functions run an [`Expression`] as an operation of the client's `operate()` method.
 
 use std::fmt;
 use std::sync::Arc;
@@ -28,22 +28,20 @@ use crate::Result;
 crate::flags::bit_flags! {
     /// Flags for [`write_exp`]. Combine with `|`.
     pub struct ExpWriteFlags(i64);
-    /// Default. Allow create or update.
+    /// Default. Create the bin or update it.
     const DEFAULT = 0;
-    /// If bin does not exist, a new bin will be created.
-    /// If bin exists, the operation will be denied.
-    /// If bin exists, fail with Bin Exists
+    /// Create the bin only when it does not exist.
+    /// When the bin exists, the server denies the operation with "bin exists".
     const CREATE_ONLY = 1 << 0;
-    /// If bin exists, the bin will be overwritten.
-    /// If bin does not exist, the operation will be denied.
-    /// If bin does not exist, fail with Bin Not Found
+    /// Overwrite the bin only when it exists.
+    /// When the bin does not exist, the server denies the operation with "bin not found".
     const UPDATE_ONLY = 1 << 1;
-    /// If expression results in nil value, then delete the bin.
-    /// Otherwise, return OP Not Applicable when `POLICY_NO_FAIL` is not set
+    /// Delete the bin when the expression gives nil. Without this flag, a nil
+    /// result fails with "op not applicable", unless `POLICY_NO_FAIL` is set.
     const ALLOW_DELETE = 1 << 2;
-    /// Do not raise error if operation is denied.
+    /// Do not raise an error when the server denies the operation.
     const POLICY_NO_FAIL = 1 << 3;
-    /// Ignore failures caused by the expression resolving to unknown or a non-bin type.
+    /// Ignore a failure caused by an expression that resolves to unknown or to a non-bin type.
     const EVAL_NO_FAIL = 1 << 4;
 }
 
@@ -103,11 +101,11 @@ crate::flags::bit_flags! {
     pub struct ExpReadFlags(i64);
     /// Default.
     const DEFAULT = 0;
-    /// Ignore failures caused by the expression resolving to unknown or a non-bin type.
+    /// Ignore a failure caused by an expression that resolves to unknown or to a non-bin type.
     const EVAL_NO_FAIL = 1 << 4;
 }
 
-/// Creates operation that performs a expression that writes to record bin.
+/// Creates an operation that evaluates an expression and writes the result to a bin.
 #[must_use]
 pub fn write_exp(bin: impl Into<String>, exp: Expression, flags: ExpWriteFlags) -> Operation {
     let op = ExpOperation {
@@ -123,7 +121,7 @@ pub fn write_exp(bin: impl Into<String>, exp: Expression, flags: ExpWriteFlags) 
     }
 }
 
-/// Creates operation that performs a read expression.
+/// Creates an operation that evaluates an expression and returns the result under `name`.
 ///
 /// For a pre-serialized expression, wrap the packed bytes with
 /// [`expressions::from_packed_bytes`](crate::expressions::from_packed_bytes)

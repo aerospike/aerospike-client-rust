@@ -67,22 +67,19 @@ use futures::AsyncReadExt;
 
 const MAX_PERMITS: usize = 256;
 
-/// Instantiate a Client instance to access an Aerospike database cluster and perform database
-/// operations.
+/// A client for an Aerospike database cluster.
 ///
-/// The client is thread-safe, and cloning it is cheap: every clone shares
-/// the same cluster, connection pools and background tasks, so hand a clone
-/// to each task or thread rather than opening a second client to the same
-/// cluster. [`close`](Self::close) shuts that shared cluster down for every
-/// clone.
+/// The client is thread-safe, and a clone is cheap. Every clone shares the
+/// same cluster, connection pools and background tasks. Give a clone to each
+/// task or thread, and do not open a second client to the same cluster.
+/// [`close`](Self::close) shuts that shared cluster down for every clone. A
+/// client that is dropped without `close` shuts down within one tend
+/// interval after the last clone, and the last query that reads from it,
+/// goes away.
 ///
-/// Your application uses this class' API to perform database operations such as writing and
-/// reading records, and selecting sets of records. Write operations include specialized
-/// functionality such as append/prepend and arithmetic addition.
-///
-/// Each record may have multiple bins, unless the Aerospike server nodes are configured as
-/// "single-bin". In "multi-bin" mode, partial records may be written or read by specifying the
-/// relevant subset of bins.
+/// The methods of the client write, read and delete records, run queries and
+/// scans, and manage indexes, UDFs, users and roles. A record can have
+/// several bins, and a command can write or read a subset of them.
 ///
 /// # See also
 ///
@@ -195,78 +192,73 @@ impl NodeFailure {
 }
 
 impl Client {
-    /// Initializes Aerospike client with suitable hosts to seed the cluster map. The client policy
-    /// is used to set defaults and size internal data structures. For each host connection that
-    /// succeeds, the client will:
+    /// Creates a client and connects it to the cluster that the seed hosts
+    /// belong to.
     ///
-    /// - Add host to the cluster map
-    /// - Request host's list of other nodes in cluster
-    /// - Add these nodes to the cluster map
+    /// For each seed host that answers, the client adds the node to the
+    /// cluster map, asks the node for its peers, and adds those nodes too. One
+    /// seed is usually enough. The client keeps the other hosts as seeds for
+    /// the case that it loses every node.
     ///
-    /// In most cases, only one host is necessary to seed the cluster. The remaining hosts are
-    /// added as future seeds in case of a complete network failure.
-    ///
-    /// If one connection succeeds, the client is ready to process database requests. If all
-    /// connections fail and the policy's `fail_`
-    ///
-    /// The seed hosts to connect to (one or more) can be specified as a comma-separated list of
-    /// hostnames or IP addresses with optional port numbers, e.g.
+    /// The seed hosts are a comma-separated list of host names or IP
+    /// addresses, each with an optional port:
     ///
     /// ```text
     /// 10.0.0.1:3000,10.0.0.2:3000,10.0.0.3:3000
     /// ```
     ///
-    /// Port 3000 is used by default if the port number is omitted for any of the hosts.
+    /// A host without a port uses port 3000.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Client policy (timeouts, connection limits, authentication). An inconsistent
-    ///   policy (a minimum pool larger than the maximum, a tend interval under 250 ms, TLS
-    ///   for the login only without authentication) is rejected here with an error before
-    ///   any connection is made.
-    /// * `hosts` — Seed hosts; any type implementing [`ToHosts`] (e.g. string like `"host1:3000,host2:3000"`).
+    /// * `policy`: the client policy (timeouts, connection limits,
+    ///   authentication). The client refuses an inconsistent policy with an
+    ///   error before it makes a connection. Examples are a minimum pool
+    ///   larger than the maximum, a tend interval under 250 ms, and TLS for
+    ///   the login only without authentication.
+    /// * `hosts`: the seed hosts. Any type that implements [`ToHosts`], such
+    ///   as the string `"host1:3000,host2:3000"`.
     ///
     /// # Returns
     ///
-    /// `Ok(Client)` once the cluster is **routable**: a seed has connected,
-    /// peer discovery has settled, and every known node has contributed to
-    /// the partition table. The returned client can route its very first
-    /// command — there is no window in which a command fails with "partition
-    /// map empty".
+    /// `Ok(Client)` when the cluster is routable: a seed has connected, peer
+    /// discovery has settled, and at least one node has given its partition
+    /// map. A node that joined moments before can give its map on a later
+    /// tend.
     ///
-    /// A healthy cluster reaches that state in a single tend cycle. Each tend
-    /// costs real network round-trips, plus a `LOGIN` handshake per node on a
-    /// security-enabled cluster, so construction takes as long as the cluster
-    /// takes to converge — a degraded one may need several tends. It is not
-    /// bounded by
-    /// [`timeout`](field@ClientPolicy::timeout), which bounds individual info
-    /// commands; see
+    /// A healthy cluster reaches that state in one tend. Each tend makes
+    /// network round trips, and a login for each node on a cluster with
+    /// security on. Construction therefore takes as long as the cluster takes
+    /// to converge, and a degraded cluster can need several tends.
+    /// [`timeout`](field@ClientPolicy::timeout) bounds each info command, not
+    /// the construction. See
     /// [`fail_if_not_connected`](field@ClientPolicy::fail_if_not_connected)
-    /// to control failure instead.
+    /// to control the failure.
     ///
     /// # Errors
     ///
-    /// * Policy validation fails.
-    /// * No seed host can be reached — the error names each seed and why it
-    ///   failed.
-    /// * Nodes are reachable but never produce a partition table, leaving the
-    ///   cluster connected yet unroutable.
+    /// * The policy is not valid.
+    /// * The client cannot reach a seed host. The error names each seed and
+    ///   why it failed.
+    /// * The client reaches nodes, but none gives a partition map.
+    /// * The seeds left exactly one node, and the client could not reach a
+    ///   host that it tried (`Peers not reachable`).
     ///
-    /// The last two are suppressed by setting
+    /// With
     /// [`fail_if_not_connected`](field@ClientPolicy::fail_if_not_connected)
-    /// to `false`, which returns a client whose commands fail until the tend
-    /// loop converges.
+    /// set to `false`, only the first of these fails construction. The
+    /// commands of the returned client fail until the tend connects the
+    /// cluster.
     ///
     /// # Dynamic configuration
     ///
-    /// When the `dynamic-config` feature is enabled and the
-    /// `AEROSPIKE_CLIENT_CONFIG_URL` environment variable is set, `new`
-    /// automatically loads that config file and refreshes it in the background.
-    /// The value is a `scheme://path` DSN — e.g.
-    /// `file:///etc/aerospike/config.yaml`; a bare path with no scheme is treated
-    /// as `file://`. If the variable is unset or empty, dynamic configuration is
-    /// off. Use [`new_with_config`](Self::new_with_config) to inject a provider
-    /// explicitly instead of relying on the environment variable.
+    /// With the `dynamic-config` feature and the environment variable
+    /// `AEROSPIKE_CLIENT_CONFIG_URL` set, `new` loads that configuration file
+    /// and refreshes it in the background. The value is a `scheme://path`
+    /// DSN, for example `file:///etc/aerospike/config.yaml`. A path with no
+    /// scheme is read as `file://`. When the variable is unset or empty,
+    /// dynamic configuration is off. Use
+    /// [`new_with_config`](Self::new_with_config) to give a provider in code.
     ///
     /// # See also
     ///
@@ -299,10 +291,15 @@ impl Client {
         Self::connect(policy, hosts).await
     }
 
-    /// Like [`new`](Self::new) but with dynamic configuration enabled from an
-    /// explicit [`ConfigProvider`](crate::config::ConfigProvider). Policy
-    /// overrides from the provider are loaded immediately and then refreshed in
-    /// the background; they layer on top of the policy passed to each operation.
+    /// Like [`new`](Self::new), with dynamic configuration from the given
+    /// [`ConfigProvider`](crate::config::ConfigProvider). The client loads the
+    /// policy overrides of the provider at once and refreshes them in the
+    /// background. The overrides apply on top of the policy passed to each
+    /// command.
+    ///
+    /// The client reads the file before it seeds the cluster. A seed candidate
+    /// provider or an address translator that the file selects therefore
+    /// controls the first connection.
     ///
     /// Use [`config::YamlFileProvider`](crate::config::YamlFileProvider) for a
     /// local YAML file, or implement `ConfigProvider` for another source.
@@ -326,12 +323,12 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Same as [`new`](Self::new): policy validation, connectivity, or cluster
-    /// discovery failures. A provider that fails its initial load does not fail
-    /// construction — it is logged and retried on the next watch tick. A file
-    /// whose `static.client.discovery` or `static.client.translation` block is
-    /// invalid is logged and ignored as a whole, and the client starts on the
-    /// policy set in code.
+    /// The same as [`new`](Self::new). A provider that fails its first load
+    /// does not fail construction: the client logs the failure and loads again
+    /// on the next watch tick. When a setting of the
+    /// `static.client.discovery` or `static.client.translation` block of a
+    /// file is invalid, the client logs a warning and ignores the whole file.
+    /// It then starts on the policy set in code.
     #[cfg(feature = "dynamic-config")]
     pub async fn new_with_config(
         policy: &ClientPolicy,
@@ -401,8 +398,9 @@ impl Client {
         Ok(Client { cluster })
     }
 
-    /// Closes the connection to the Aerospike cluster, for this client and
-    /// every clone of it.
+    /// Closes the connections to the cluster, for this client and every
+    /// clone of it. It returns when the tend task has ended, also when
+    /// another `close` is already at work.
     ///
     /// # Examples
     ///
@@ -423,7 +421,7 @@ impl Client {
         Ok(())
     }
 
-    /// Returns `true` if the client is connected to any cluster nodes.
+    /// Returns `true` if the client has one node or more and is not closed.
     ///
     /// # Examples
     ///
@@ -442,13 +440,13 @@ impl Client {
         self.cluster.is_connected()
     }
 
-    /// Returns this client library's version string (e.g. `"3.1.0"`).
+    /// Returns the version of this client library, for example `"3.1.0"`.
     #[must_use]
     pub const fn client_version() -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
 
-    /// Returns a list of the names of the active server nodes in the cluster.
+    /// Returns the names of the nodes of the cluster.
     ///
     /// # Examples
     ///
@@ -470,7 +468,7 @@ impl Client {
             .collect()
     }
 
-    /// Return node given its name.
+    /// Returns the node with the given name.
     ///
     /// # Examples
     ///
@@ -490,9 +488,8 @@ impl Client {
         self.cluster.get_node_by_name(name)
     }
 
-    /// Send info commands to a randomly selected cluster node and return
-    /// the parsed key/value response. The map preserves the server's
-    /// response order — one entry per command, in request order.
+    /// Sends info commands to a random node and returns the parsed answer.
+    /// The map has one entry for each command, in the order of the request.
     ///
     /// # Examples
     ///
@@ -519,7 +516,7 @@ impl Client {
         node.info(policy, commands).await
     }
 
-    /// Returns a list of active server nodes in the cluster.
+    /// Returns the nodes of the cluster.
     ///
     /// # Examples
     ///
@@ -537,7 +534,7 @@ impl Client {
         self.cluster.nodes()
     }
 
-    /// The cluster name this client validates nodes against
+    /// The cluster name that this client validates nodes against
     /// ([`ClientPolicy::cluster_name`]), or `None` when validation is off.
     pub fn cluster_name(&self) -> Option<String> {
         self.cluster.cluster_name()
@@ -548,10 +545,10 @@ impl Client {
         self.cluster.get_random_node()
     }
 
-    /// The seed list the client re-seeds from when no node is active: the
-    /// static seeds merged with the ones the seed candidate provider returned
-    /// (see [`ClientPolicy::discovery_merge_policy`]), plus the nodes found
-    /// after construction until a refresh replaces the whole list.
+    /// The seed list that the client uses when no node is active. It holds
+    /// the static seeds merged with the seeds of the seed candidate provider
+    /// (see [`ClientPolicy::discovery_merge_policy`]). It also holds the
+    /// nodes found after construction, until a refresh replaces the list.
     pub fn seeds(&self) -> Vec<crate::Host> {
         self.cluster.seeds()
     }
@@ -563,14 +560,15 @@ impl Client {
 
     /// Whether `namespace` runs in strong-consistency mode on this cluster.
     ///
-    /// Read from the cached partition map, so this is a synchronous lookup
-    /// with no network I/O; it is cheap enough to call on every command, and
-    /// language bindings do exactly that to pick an AP or SC policy per
-    /// namespace. The answer follows the map, which the tend loop refreshes.
+    /// The client reads the answer from its partition map and does no
+    /// network I/O. The call is cheap enough to make before every command, as
+    /// the language bindings do to select an AP or SC policy. The tend
+    /// refreshes the map, and the answer follows it.
     ///
-    /// Returns `Some(true)` for a strong-consistency namespace, `Some(false)`
-    /// for an available-partition one, and `None` when the namespace is not in
-    /// the partition map: an unknown namespace, or a map not yet populated.
+    /// Returns `Some(true)` for a strong-consistency namespace and
+    /// `Some(false)` for an AP namespace. Returns `None` when the namespace
+    /// is not in the partition map: the namespace is unknown, or the map is
+    /// not filled yet.
     ///
     /// # Example
     ///
@@ -668,48 +666,48 @@ impl Client {
         .get_node(&self.cluster)
     }
 
-    /// The cluster name the connected servers report (`cluster-name` info),
-    /// discovered during tend regardless of whether
-    /// `ClientPolicy::cluster_name` is set. `None` when the servers have no
-    /// cluster name configured (or no node has been tended yet).
+    /// The cluster name that the servers report (`cluster-name` info). The
+    /// tend reads it whether or not `ClientPolicy::cluster_name` is set.
+    /// `None` when the servers have no cluster name, or when no tend has
+    /// read a node yet.
     ///
-    /// Setting `ClientPolicy::cluster_name` still only *validates* nodes
-    /// against a name; this accessor is how a caller learns the name without
-    /// opting into that validation, for example to pick a per-cluster
-    /// configuration block and fall back to a default when it is `None`.
+    /// `ClientPolicy::cluster_name` only validates nodes against a name. Use
+    /// this method to learn the name without that validation, for example to
+    /// select the configuration of a cluster.
     pub fn server_cluster_name(&self) -> Option<String> {
         self.cluster.server_cluster_name()
     }
 
-    /// Enables periodic client metrics collection, (re)shaping per-node
-    /// histograms to `policy`. While enabled the client records the Tier 0
-    /// instruments (pool gauges, connection opened/closed, tend and node
-    /// counts) and, if [`MetricsPolicy::operational`](crate::metrics::MetricsPolicy::operational)
-    /// is set, the per-command latency, bytes, result-code, retry/error and
-    /// connection-failure statistics. Read them with [`Client::metrics`].
-    /// Collection is off by default.
+    /// Turns on the collection of client metrics, and shapes the histograms
+    /// of each node to `policy`. The client then records the Tier 0
+    /// instruments: pool gauges, connections opened and closed, tend and node
+    /// counts. With
+    /// [`MetricsPolicy::operational`](crate::metrics::MetricsPolicy::operational)
+    /// set, it also records latency, bytes, result codes, retries, errors and
+    /// connection failures for each command. Read them with
+    /// [`Client::metrics`]. Collection is off by default.
     pub fn enable_metrics(&self, policy: crate::metrics::MetricsPolicy) {
         self.cluster.enable_metrics(policy);
     }
 
-    /// Disables periodic client metrics collection.
+    /// Turns off the collection of client metrics.
     pub fn disable_metrics(&self) {
         self.cluster.disable_metrics();
     }
 
-    /// Returns `true` if metrics collection is currently enabled.
+    /// Returns `true` if the collection of metrics is on.
     pub fn metrics_enabled(&self) -> bool {
         self.cluster.metrics_enabled()
     }
 
-    /// Returns a snapshot of the cluster's collected statistics: per-node
-    /// metrics keyed by host, a cluster-aggregated view (carrying the node
-    /// labels), the total node count and the connection-pool gauges
-    /// (open / in-use / in-pool / recovering) summed across nodes.
+    /// Returns a snapshot of the metrics of the cluster. It holds the metrics
+    /// of each node by host, the sum over the cluster (with the node labels),
+    /// the node count, and the pool gauges summed over the nodes: open, in
+    /// use, in the pool, and recovering.
     ///
-    /// Callable while collection is disabled: the pool gauges are read live
-    /// from the pools on every call, while counters and histograms are
-    /// whatever was accumulated when collection was last on (zero if never).
+    /// The call also works while collection is off. The client reads the pool
+    /// gauges from the pools on every call. The counters and histograms hold
+    /// what collection gathered when it was last on, or zero.
     pub fn metrics(&self) -> crate::metrics::ClusterMetrics {
         let nodes = self.cluster.metrics_copy();
         let policy = self.cluster.metrics_policy();
@@ -735,38 +733,42 @@ impl Client {
         }
     }
 
-    /// Read the record for the specified key. Depending on the bins value provided, all record bins,
-    /// only selected record bins, or only the record headers will be returned. The policy can be
-    /// used to specify timeouts.
+    /// Reads the record with the given key. `bins` selects all bins, some
+    /// bins, or the record header only.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Read policy (timeouts, replica selection).
-    /// * `key` — Record key (namespace, set, and key or digest).
-    /// * `bins` — Which bins to return: [`Bins::All`], [`Bins::None`] (headers only), or a collection of bin names.
+    /// * `policy`: the read policy (timeouts, replica selection).
+    /// * `key`: the record key (namespace, set, and key or digest).
+    /// * `bins`: the bins to return: [`Bins::All`], [`Bins::None`] (the
+    ///   header only), or a collection of bin names.
     ///
     /// # Returns
     ///
-    /// `Ok(Record)` containing the requested bins (or headers only when using [`Bins::None`]). The record's key may be `None`; use the key you passed in for writes.
+    /// `Ok(Record)` with the requested bins, or with the header only for
+    /// [`Bins::None`]. The key of the record can be `None`: use the key
+    /// passed to this call.
     ///
     /// # Errors
     ///
-    /// * A server error with [`ResultCode::KeyNotFoundError`] (see
-    ///   [`Error::server_result_code`](crate::Error::server_result_code)) if the record does not exist.
-    /// * Other errors for network, timeout, or server failures.
+    /// * A server error with [`ResultCode::KeyNotFoundError`] when the record
+    ///   does not exist (see
+    ///   [`Error::server_result_code`](crate::Error::server_result_code)).
+    /// * Other errors for a network, timeout or server failure.
     ///
     /// # Panics
-    /// Panics if the return is invalid
+    ///
+    /// Panics if the command ends without an error and without a record.
     ///
     /// # See also
     ///
     /// * [`put`](Self::put), [`operate`](Self::operate), [`exists`](Self::exists),
-    ///   [`batch`](Self::batch) (fetching many keys at once, prefer this over a loop of
-    ///   individual [`get`](Self::get) calls)
+    ///   [`batch`](Self::batch) (reads many keys in one call: prefer it to a
+    ///   loop of [`get`](Self::get) calls)
     ///
     /// # Examples
     ///
-    /// Fetch specified bins for a record with the given key.
+    /// Read two bins of a record.
     ///
     /// ```rust,edition2021
     /// # use aerospike::*;
@@ -787,7 +789,7 @@ impl Client {
     /// # }
     /// ```
     ///
-    /// Determine the remaining time-to-live of a record.
+    /// Read the time that a record has left to live.
     ///
     /// ```rust,edition2021
     /// # use aerospike::*;
@@ -829,37 +831,37 @@ impl Client {
         Ok(command.record.unwrap())
     }
 
-    /// Execute a batch of operations (read, write, delete, UDF — one per
-    /// [`Key`]) in one call, writing each operation's result **into the
-    /// operation itself**. Read results back through
-    /// [`BatchOperation::record`]/[`take_record`](BatchOperation::take_record)/
-    /// [`result_code`](BatchOperation::result_code)/[`in_doubt`](BatchOperation::in_doubt),
-    /// or borrow the whole row via [`BatchOperation::batch_record`].
+    /// Runs a batch of operations (read, write, delete or UDF, one for each
+    /// [`Key`]) in one call, and writes the result of each operation into the
+    /// operation itself. Read the results with [`BatchOperation::record`],
+    /// [`take_record`](BatchOperation::take_record),
+    /// [`result_code`](BatchOperation::result_code) and
+    /// [`in_doubt`](BatchOperation::in_doubt), or borrow the whole row with
+    /// [`BatchOperation::batch_record`].
     ///
-    /// No result vector is allocated, the operations are not cloned into the
-    /// engine, and parsed records are never deep-copied — they are parsed
-    /// straight into the caller's rows. The slice is reusable across calls; prior results are cleared
-    /// on entry. Ordering is untouched, so result-to-operation correlation is
-    /// positional.
+    /// The client parses each record into the row of the caller and makes no
+    /// copy of the operations or of the records. The slice can be used again
+    /// for another call: the call clears the earlier results first. The order
+    /// does not change, so the result at a position belongs to the operation
+    /// at that position.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Batch policy (timeouts, max concurrent nodes).
-    /// * `ops` — Slice of [`BatchOperation`] items keyed by [`Key`]; results
-    ///   land on these.
+    /// * `policy`: the batch policy (timeouts, concurrency). It is the parent
+    ///   policy of the whole batch. Use [`BatchPolicy::default`] for a batch
+    ///   of reads. Use [`BatchPolicy::write_default`], which does not retry,
+    ///   for a batch with writes, deletes or UDF calls.
+    /// * `ops`: the [`BatchOperation`] rows. The results go into these.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the batch request fails (e.g. timeout, cluster error).
-    ///   Individual key-not-found is indicated by `record: None` in the corresponding [`BatchRecord`].
-    ///
-    /// Per-key outcomes (key not found, filtered out, a key the cluster
-    /// cannot route) are **not** errors — they live on each row's result
-    /// code, with `record()` returning `None`. An `Err` is returned for the
-    /// first whole-node failure; every row still carries its own outcome,
-    /// and rows a timeout left unanswered have `result_code() == None`. Rows
-    /// answered before a timeout struck keep their results — the per-command
-    /// policy deadlines bound the wait.
+    /// The outcome of one key is not an error of the call. A key that is not
+    /// found, a filtered out record, and a key that the cluster cannot route
+    /// are on the row: its result code and its error, with `record()` at
+    /// `None`. The call returns the first failure of a whole node as `Err`.
+    /// Every row still has its own outcome. A row that a timeout left without
+    /// an answer has a `result_code()` of `None`, and a row answered before
+    /// the timeout keeps its result.
     ///
     /// A node that refuses a whole batch (`BATCH_DISABLED`,
     /// `BATCH_QUEUES_FULL`, a request it cannot read) fails the call with
@@ -873,28 +875,24 @@ impl Client {
     /// When a batch is tried again, only the rows that have no answer yet
     /// are sent again.
     ///
-    /// The rows travel through the client while the call runs. Dropping the
-    /// returned future before it completes leaves `ops` without them: build
-    /// the operations again before another call.
-    /// The requests on their way are given up, also the ones that
+    /// The call moves the rows out of `ops` while it runs. If the caller
+    /// drops the returned future before it completes, `ops` stays without
+    /// them: build the operations again before another call. The client
+    /// then stops the requests that are on their way, also the requests that
     /// [`Concurrency::Parallel`](crate::policy::Concurrency::Parallel) sends
-    /// from tasks of their own, and the writes of a transaction that were
-    /// sent are left to its commit or its abort, as writes in doubt.
+    /// from tasks of their own. The writes of a transaction that the client
+    /// sent stay in doubt, for its commit or its abort.
     ///
     /// # Performance
     ///
-    /// If key routing assigns only a single key to a specific cluster node, the client automatically
-    /// sends that request using the single-record protocol rather than the batch protocol.
-    /// This optimization happens per node behind the scenes, so you don't need to manually check
-    /// key counts or fall back to single-record calls like [`get`](Self::get) or [`put`](Self::put).
+    /// When only one key of the batch goes to a node, the client sends that
+    /// key to the node as a single-record command, not as a batch. The caller
+    /// does not need to count keys or call [`get`](Self::get) or
+    /// [`put`](Self::put) for a small batch.
     ///
     /// # See also
     ///
     /// * [`BatchOperation`], [`BatchRecord`], [`get`](Self::get)
-    ///
-    /// `policy` is the batch-wide parent policy. A batch of reads takes
-    /// [`BatchPolicy::default`]; a batch with writes, deletes or UDF calls
-    /// should take [`BatchPolicy::write_default`], which does not retry.
     ///
     /// # Examples
     ///
@@ -947,29 +945,31 @@ impl Client {
         executor.execute(policy, ops).await
     }
 
-    /// Execute a batch of operations, reporting each row to `on_row` as its
-    /// result arrives — the reactive sibling of [`batch`](Self::batch).
+    /// Runs a batch of operations like [`batch`](Self::batch), and gives each
+    /// row to `on_row` when its result arrives.
     ///
-    /// The batch owns `ops`. Every row's outcome reaches the hook **exactly
-    /// once**: answered rows as they are parsed, on the node task, before
-    /// the rest of the response is read; rows the server never answers
-    /// (unroutable keys, a failed node, rows an abort left behind) once at
-    /// the end, carrying the result code they were stamped with — or `None`
-    /// if they were never sent. `on_row(index, row)` receives the row's
-    /// position in `ops` and the row itself; return `false` to abort the
-    /// remaining work.
+    /// The hook gets the outcome of every row exactly once. It gets an
+    /// answered row when the client parses it, on the task of the node,
+    /// before the client reads the rest of the answer. It gets a row that the
+    /// server never answers once at the end: a key that the cluster cannot
+    /// route, a row of a failed node, a row that a stop left behind. Such a
+    /// row has the result code that the client gave it, or `None` if the
+    /// client never sent it. `on_row(index, row)` gets the position of the
+    /// row in `ops` and the row itself. Return `false` to stop the rest of
+    /// the batch.
     ///
-    /// The hook is async and awaited inline, so it may do I/O — but while
-    /// it runs, that node's response is not being read; keep per-row awaits
-    /// short. Invocations run concurrently across nodes and serially within
-    /// one. The hook must not panic. Dropping the returned future stops the
-    /// batch: nothing fires afterwards, and running groups tear down.
+    /// The hook is async, and the client awaits it before it reads on. The
+    /// hook can do I/O, but the client does not read the answer of that node
+    /// while the hook runs, so keep each call short. Calls run at the same
+    /// time for different nodes and one after another for one node. A panic
+    /// in the hook reaches the caller. If the caller drops the returned
+    /// future, the batch stops and the client does not call the hook again.
     ///
     /// # Errors
     ///
-    /// Per-key outcomes are not errors; they reach the hook on each row. An
-    /// `Err` is the first whole-node failure. An abort from the hook is the
-    /// caller's decision and returns `Ok(())`.
+    /// The outcome of one key is not an error: it reaches the hook with its
+    /// row. An `Err` is the first failure of a whole node. A stop from the
+    /// hook returns `Ok(())`.
     pub async fn batch_foreach<F, Fut>(
         &self,
         policy: &BatchPolicy,
@@ -1014,32 +1014,30 @@ impl Client {
         executor.execute_foreach(policy, ops, hook).await
     }
 
-    /// Write record bin(s). The policy specifies the transaction timeout, record expiration, and
-    /// how the transaction is handled when the record already exists.
+    /// Writes bins to a record.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, expiration, generation, record-exists action).
-    /// * `key` — Record key (namespace, set, key, or digest).
-    /// * `bins` — Bins to write; bins not listed are left unchanged for an existing record.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success.
+    /// * `policy`: the write policy (timeout, expiration, generation, and what
+    ///   to do when the record exists).
+    /// * `key`: the record key (namespace, set, and key or digest).
+    /// * `bins`: the bins to write. With the default policy, the other bins of
+    ///   an existing record do not change.
     ///
     /// # Errors
     ///
-    /// * Returns an error on write failure (e.g. generation conflict, cluster/network error).
+    /// * A server error, for example a generation that does not match.
+    /// * An error for a network or timeout failure.
     ///
     /// # See also
     ///
-    /// * [`get`](Self::get), [`operate`](Self::operate), [`add`](Self::add), [`delete`](Self::delete),
-    ///   [`batch`](Self::batch) (writing many keys at once, prefer this over a loop of
-    ///   individual [`put`](Self::put) calls)
+    /// * [`get`](Self::get), [`operate`](Self::operate), [`add`](Self::add),
+    ///   [`delete`](Self::delete), [`batch`](Self::batch) (writes many keys
+    ///   in one call: prefer it to a loop of [`put`](Self::put) calls)
     ///
     /// # Examples
     ///
-    /// Write a record with a single integer bin.
+    /// Write a record with one integer bin.
     ///
     /// ```rust,edition2021
     /// # use aerospike::*;
@@ -1096,23 +1094,19 @@ impl Client {
         command.execute().await
     }
 
-    /// Add integer bin values to existing record bin values. The policy specifies the transaction
-    /// timeout, record expiration, and how the transaction is handled when the record already
-    /// exists. This call only works for integer values.
+    /// Adds integer values to the values of the bins of a record. The call
+    /// works for integer values only.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, expiration, generation).
-    /// * `key` — Record key.
-    /// * `bins` — Bins with integer values to add to the current bin values.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success.
+    /// * `policy`: the write policy (timeout, expiration, generation).
+    /// * `key`: the record key.
+    /// * `bins`: the bins with the integer values to add.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the record does not exist, bins are not integers, or on cluster/network failure.
+    /// * A server error when a bin holds a value that is not an integer.
+    /// * An error for a network or timeout failure.
     ///
     /// # See also
     ///
@@ -1154,23 +1148,19 @@ impl Client {
         command.execute().await
     }
 
-    /// Append bin string values to existing record bin values. The policy specifies the
-    /// transaction timeout, record expiration, and how the transaction is handled when the record
-    /// already exists. This call only works for string values.
+    /// Appends string values to the values of the bins of a record. The call
+    /// works for string values only.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, expiration, generation).
-    /// * `key` — Record key.
-    /// * `bins` — Bins with string values to append to the current bin values.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success.
+    /// * `policy`: the write policy (timeout, expiration, generation).
+    /// * `key`: the record key.
+    /// * `bins`: the bins with the string values to append.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the record does not exist, bins are not strings, or on cluster/network failure.
+    /// * A server error when a bin holds a value that is not a string.
+    /// * An error for a network or timeout failure.
     ///
     /// # See also
     ///
@@ -1212,19 +1202,19 @@ impl Client {
         command.execute().await
     }
 
-    /// Prepend bin string values to existing record bin values. The policy specifies the
-    /// transaction timeout, record expiration, and how the transaction is handled when the record
-    /// already exists. This call only works for string values.
+    /// Prepends string values to the values of the bins of a record. The call
+    /// works for string values only.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, expiration, generation).
-    /// * `key` — Record key.
-    /// * `bins` — Bins with string values to prepend to the current bin values
+    /// * `policy`: the write policy (timeout, expiration, generation).
+    /// * `key`: the record key.
+    /// * `bins`: the bins with the string values to prepend.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the record does not exist, bins are not strings, or on cluster/network failure.
+    /// * A server error when a bin holds a value that is not a string.
+    /// * An error for a network or timeout failure.
     ///
     /// # See also
     ///
@@ -1266,27 +1256,28 @@ impl Client {
         command.execute().await
     }
 
-    /// Delete record for a specified key. The policy specifies the transaction timeout.
-    /// The call returns `true` if the record existed on the server before deletion.
+    /// Deletes the record with the given key.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, generation if applicable).
-    /// * `key` — Record key to delete.
+    /// * `policy`: the write policy (timeout, generation, durable delete).
+    /// * `key`: the key of the record to delete.
     ///
     /// # Returns
     ///
-    /// `Ok(true)` if the record existed and was deleted; `Ok(false)` if it did not exist.
+    /// `Ok(true)` if the record existed and the server deleted it. `Ok(false)`
+    /// if the record did not exist.
     ///
     /// # Errors
     ///
-    /// * Returns an error on cluster/network failure or timeout.
+    /// * A server error, for example a generation that does not match.
+    /// * An error for a network or timeout failure.
     ///
     /// # See also
     ///
     /// * [`put`](Self::put), [`get`](Self::get), [`touch`](Self::touch),
-    ///   [`batch`](Self::batch) (deleting many keys at once, prefer this over a loop of
-    ///   individual [`delete`](Self::delete) calls)
+    ///   [`batch`](Self::batch) (deletes many keys in one call: prefer it to a
+    ///   loop of [`delete`](Self::delete) calls)
     ///
     /// # Examples
     ///
@@ -1322,17 +1313,18 @@ impl Client {
         Ok(command.existed)
     }
 
-    /// Reset record's time to expiration using the policy's expiration. Fail if the record does
-    /// not exist.
+    /// Sets the time to expiration of a record to the expiration of the
+    /// policy.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, expiration value to set).
-    /// * `key` — Record key.
+    /// * `policy`: the write policy (timeout, the expiration to set).
+    /// * `key`: the record key.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the record does not exist or on cluster/network failure.
+    /// * A server error when the record does not exist.
+    /// * An error for a network or timeout failure.
     ///
     /// # See also
     ///
@@ -1340,7 +1332,7 @@ impl Client {
     ///
     /// # Examples
     ///
-    /// Reset a record's time to expiration to the default ttl for the namespace.
+    /// Set the time to expiration of a record to the default of the namespace.
     ///
     /// ```rust,edition2021
     /// # use aerospike::*;
@@ -1372,20 +1364,20 @@ impl Client {
         command.execute().await
     }
 
-    /// Determine if a record key exists. The policy can be used to specify timeouts.
+    /// Checks whether a record with the given key exists.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Read policy (timeouts, replica).
-    /// * `key` — Record key to check.
+    /// * `policy`: the read policy (timeouts, replica selection).
+    /// * `key`: the record key.
     ///
     /// # Returns
     ///
-    /// `Ok(true)` if the record exists; `Ok(false)` otherwise.
+    /// `Ok(true)` if the record exists, `Ok(false)` if it does not.
     ///
     /// # Errors
     ///
-    /// * Returns an error on cluster/network failure or timeout.
+    /// * An error for a network, timeout or server failure.
     ///
     /// # See also
     ///
@@ -1419,39 +1411,48 @@ impl Client {
         Ok(command.exists)
     }
 
-    /// Perform multiple read/write operations on a single key in one batch call.
+    /// Runs several read and write operations on one record in one call.
     ///
-    /// Operations on scalar values, lists, and maps can be performed in the same call.
+    /// One call can mix operations on scalar values, lists and maps. The
+    /// server runs the operations in the given order.
     ///
-    /// Operations execute in the order specified by the client application.
+    /// A call whose operations are all reads routes like a read. In a
+    /// transaction, only a call with a write registers its key as a write.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout, expiration, generation).
-    /// * `key` — Record key.
-    /// * `ops` — Ordered list of operations (e.g., read, add, put, delete) from [`operations`](crate::operations).
+    /// * `policy`: the write policy (timeout, expiration, generation).
+    /// * `key`: the record key.
+    /// * `ops`: the operations, in order, from
+    ///   [`operations`](crate::operations).
     ///
     /// # Returns
     ///
-    /// `Ok(Record)` containing the result of the read operations in the list (e.g. bins after apply). The record may be empty if no read ops were included.
+    /// `Ok(Record)` with the results of the operations. The record is empty
+    /// when no operation returns a value.
     ///
     /// # Errors
     ///
-    /// * Returns an error if any operation fails (e.g., key not found, generation conflict, cluster/network error).
+    /// * A server error with `ParameterError` when `ops` is empty. The client
+    ///   sends nothing.
+    /// * A server error when an operation fails, for example a key that is
+    ///   not found or a generation that does not match.
+    /// * An error for a network or timeout failure.
     ///
     /// # Panics
-    ///  Panics if the return is invalid
+    ///
+    /// Panics if the command ends without an error and without a record.
     ///
     /// # See also
     ///
-    /// * [`get`](Self::get), [`put`](Self::put), [`operations`](crate::operations),
-    ///   [`batch`](Self::batch) (running per-key operations across many keys at once, prefer
-    ///   this over a loop of individual [`operate`](Self::operate) calls)
+    /// * [`get`](Self::get), [`put`](Self::put),
+    ///   [`operations`](crate::operations), [`batch`](Self::batch) (runs
+    ///   operations on many keys in one call: prefer it to a loop of
+    ///   [`operate`](Self::operate) calls)
     ///
     /// # Examples
     ///
-    /// Add an integer value to an existing record and then read the result, all in one database
-    /// call.
+    /// Add an integer value to a bin and read the result in one call.
     ///
     /// ```rust,edition2021
     /// # use aerospike::*;
@@ -1503,31 +1504,35 @@ impl Client {
         Ok(command.read_command.record.unwrap())
     }
 
-    /// Register a package containing user-defined functions (UDF) with the cluster. This
-    /// asynchronous server call will return before the command is complete. The client registers
-    /// the UDF package with a single, random cluster node; from there a copy will get distributed
-    /// to all other cluster nodes automatically.
+    /// Registers a package of user-defined functions (UDF) with the cluster.
+    /// The call returns before the registration is complete. The client
+    /// registers the package with one random node, and the cluster copies it
+    /// to the other nodes.
     ///
-    /// Lua is the only supported scripting language for UDFs at the moment.
+    /// Lua is the only UDF language.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `udf_body` — Raw UDF source bytes (e.g. Lua code).
-    /// * `server_path` — Path name on the server (e.g. `"example.lua"`).
-    /// * `language` — [`UdfLang`] (e.g. [`UdfLang::Lua`]).
+    /// * `policy`: the admin policy (timeout).
+    /// * `udf_body`: the source bytes of the package, for example Lua code.
+    /// * `server_path`: the name of the package on the server, for example
+    ///   `"example.lua"`.
+    /// * `language`: the [`UdfLang`], for example [`UdfLang::Lua`].
     ///
     /// # Returns
     ///
-    /// `Ok(RegisterTask)` to poll or wait for registration to complete across the cluster.
+    /// `Ok(RegisterTask)`, to poll or wait until every node has the package.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the info command fails (e.g. invalid UDF, cluster error).
+    /// * An error when the info command fails, for example for a package
+    ///   that the server refuses.
     ///
     /// # See also
     ///
-    /// * [`register_udf_from_file`](Self::register_udf_from_file), [`remove_udf`](Self::remove_udf), [`execute_udf`](Self::execute_udf), [`RegisterTask`]
+    /// * [`register_udf_from_file`](Self::register_udf_from_file),
+    ///   [`remove_udf`](Self::remove_udf), [`execute_udf`](Self::execute_udf),
+    ///   [`RegisterTask`]
     ///
     /// # Examples
     ///
@@ -1596,27 +1601,25 @@ impl Client {
         ))
     }
 
-    /// Register a package containing user-defined functions (UDF) with the cluster. This
-    /// asynchronous server call will return before the command is complete. The client registers
-    /// the UDF package with a single, random cluster node; from there a copy will get distributed
-    /// to all other cluster nodes automatically.
-    ///
-    /// Lua is the only supported scripting language for UDFs at the moment.
+    /// Registers a UDF package from a local file. The client reads the file
+    /// and calls [`register_udf`](Self::register_udf).
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `client_path` — Local file path to the UDF source file.
-    /// * `server_path` — Path name on the server (e.g. `"example.lua"`).
-    /// * `language` — [`UdfLang`] (e.g. [`UdfLang::Lua`]).
+    /// * `policy`: the admin policy (timeout).
+    /// * `client_path`: the path of the local source file.
+    /// * `server_path`: the name of the package on the server, for example
+    ///   `"example.lua"`.
+    /// * `language`: the [`UdfLang`], for example [`UdfLang::Lua`].
     ///
     /// # Returns
     ///
-    /// `Ok(RegisterTask)` to poll or wait for registration to complete.
+    /// `Ok(RegisterTask)`, to poll or wait until every node has the package.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the file cannot be read or [`register_udf`](Self::register_udf) fails.
+    /// * An error when the client cannot read the file, or when
+    ///   [`register_udf`](Self::register_udf) fails.
     ///
     /// # See also
     ///
@@ -1657,20 +1660,21 @@ impl Client {
             .await
     }
 
-    /// Remove a user-defined function (UDF) module from the server.
+    /// Removes a UDF package from the cluster.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `server_path` — Server path of the UDF module (e.g. `"example.lua"`).
+    /// * `policy`: the admin policy (timeout).
+    /// * `server_path`: the name of the package on the server, for example
+    ///   `"example.lua"`.
     ///
     /// # Returns
     ///
-    /// `Ok(UdfRemoveTask)` to poll or wait for removal to complete across the cluster.
+    /// `Ok(UdfRemoveTask)`, to poll or wait until no node has the package.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the info command fails (e.g., path not found, cluster error).
+    /// * An error when the info command fails.
     ///
     /// # See also
     ///
@@ -1707,27 +1711,35 @@ impl Client {
         ))
     }
 
-    /// Execute a user-defined function on the server and return the results. The function operates
-    /// on a single record. The UDF package name is required to locate the UDF.
+    /// Runs a user-defined function on one record and returns its result.
+    ///
+    /// A UDF call is a write. With a transaction in the policy, the call
+    /// runs in the transaction.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Write policy (timeout).
-    /// * `key` — Record key the UDF operates on.
-    /// * `server_path` — Server path of the UDF module (e.g. `"example.lua"`).
-    /// * `function_name` — Name of the function to invoke.
-    /// * `args` — Optional arguments to pass to the UDF (as [`Value`]s).
+    /// * `policy`: the write policy (timeout).
+    /// * `key`: the key of the record that the UDF works on.
+    /// * `package_name`: the name of the UDF package, for example
+    ///   `"my_module"`.
+    /// * `function_name`: the name of the function to call.
+    /// * `args`: the arguments of the function, as [`Value`]s. An empty slice
+    ///   means none.
     ///
     /// # Returns
     ///
-    /// `Ok(Some(Value))` with the UDF return value, or `Ok(None)` if the UDF returned nothing.
+    /// `Ok(Some(Value))` with the value that the UDF returned, or `Ok(None)`
+    /// if the UDF returned nothing.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the UDF fails, the record/key is invalid, or on cluster/network failure. [`ErrorKind::UdfBadResponse`](crate::ErrorKind::UdfBadResponse) if the UDF returns a failure or invalid response.
+    /// * [`ErrorKind::UdfBadResponse`](crate::ErrorKind::UdfBadResponse) when
+    ///   the UDF fails or its answer is not valid.
+    /// * An error for a network, timeout or server failure.
     ///
     /// # Panics
-    /// Panics if the return is invalid
+    ///
+    /// Panics if the command ends without an error and without a record.
     ///
     /// # See also
     ///
@@ -1803,43 +1815,46 @@ impl Client {
         Err(Error::udf_bad_response("Invalid UDF return value"))
     }
 
-    /// Execute a query on all server nodes and return a record iterator. The query executor puts
-    /// records on a queue in separate threads. The calling thread concurrently pops records off
-    /// the queue through the record iterator.
+    /// Runs a query or a scan on the nodes of the cluster and returns a
+    /// [`Recordset`]. A statement without a filter is a scan. Background
+    /// tasks read the nodes and put the records on a bounded queue, and the
+    /// caller takes them from the queue through the record set.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Query policy (timeouts, max records, record queue size, etc.).
-    /// * `partition_filter` — Which partitions to query (e.g. [`PartitionFilter::all`], or by id/range/key for pagination).
-    /// * `statement` — Namespace, set, bins, and filters ([`Statement`]).
+    /// * `policy`: query policy (timeouts, max records, record queue size).
+    /// * `partition_filter`: the partitions to query: [`PartitionFilter::all`],
+    ///   or one made by id, by range or by key, or the cursor of an earlier
+    ///   query.
+    /// * `statement`: namespace, set, bins and filter ([`Statement`]).
     ///
     /// # Returns
     ///
-    /// `Ok(Arc<Recordset>)` — a shared record set. Consume with [`Recordset::into_stream`] and iterate the stream for records. The recordset is closed when the stream is dropped or exhausted.
+    /// `Ok(Arc<Recordset>)`, a shared record set. Read it with
+    /// [`Recordset::into_stream`]. The record set closes when the stream is
+    /// dropped or ends.
     ///
     /// # Delivery guarantee
     ///
-    /// **At-least-once, loss-free.** Records flow through a bounded buffer
-    /// between the node streams and the consumer, and the resume cursor
-    /// advances only for records the consumer has actually taken out — so
-    /// closing the recordset early and resuming from
-    /// [`Recordset::partition_filter`] re-fetches anything undelivered,
-    /// never skips it. Duplicates are possible in two narrow cases: a retry
-    /// round re-fetching a range that still had buffered copies in flight,
-    /// and a resume re-fetching records that one of several concurrent
-    /// consumers delivered ahead of a sibling's gap; both are bounded by
-    /// the in-flight window. For exactly-once delivery use
-    /// [`query_foreach`](Self::query_foreach), which trades the buffer (and
-    /// its slow-consumer isolation) for callback delivery with an atomic
-    /// cursor commit.
+    /// **At least once, and no record is lost.** The resume cursor moves only
+    /// for a record that the consumer took from the queue. A query from
+    /// [`Recordset::partition_filter`], after a record set that closed early,
+    /// gets every record that was not delivered. A record can arrive twice
+    /// in two cases. In the first, a retry round reads a range again while
+    /// copies of its records are still in the queue. In the second, the
+    /// record set has several consumers, and a resumed query reads a record
+    /// again that one consumer delivered ahead of the gap of another. The
+    /// size of the queue bounds both cases. For exactly-once delivery, use
+    /// [`query_foreach`](Self::query_foreach). It has no queue: it calls a
+    /// callback, and moves the cursor when the callback returns.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the statement is invalid (an aggregation with an empty package or
-    ///   function name, bins and operations both set) or initial partition assignment fails.
-    ///
-    /// # Panics
-    /// Panics if the async block fails
+    /// Fails with `InvalidArgument`, before it asks a node, when the
+    /// statement is invalid (an aggregation with an empty package or
+    /// function name, or Top-K options that do not fit the statement, the
+    /// policy or the cluster). It also fails when the partition filter is
+    /// invalid. An error of a node arrives through the record set.
     ///
     /// # See also
     ///
@@ -1919,42 +1934,48 @@ impl Client {
         Ok(recordset)
     }
 
-    /// Execute a scan or query, delivering records through `callback` instead
-    /// of a [`Recordset`] stream.
+    /// Runs a query or a scan and gives each record to `callback`, not to a
+    /// [`Recordset`] stream.
     ///
-    /// The callback is `async`, invoked **inline on the node streams,
-    /// concurrently from up to one task per node**, with each record (or
-    /// stream error) as a `Result<Record>`; its future resolving to `false`
-    /// aborts the query. There is no channel and no buffering: the resume
-    /// cursor is committed the moment an invocation's future resolves, so
-    /// delivery is **exactly-once** — a cancelled query resumed from
-    /// [`QueryHandle::partition_filter`] neither loses nor repeats a record.
-    /// (The stream API, [`query`](Self::query), is at-least-once: loss-free,
-    /// with bounded duplicates possible on retries and multi-consumer
-    /// resumes.) The callback may await freely — a write, a channel send —
-    /// but it runs on the node task: while its future is pending that node's
-    /// stream does not read, so a slow callback backpressures the server
-    /// directly. Never block the thread inside it. Invocations run
-    /// concurrently — one at a time per node, in parallel across nodes.
+    /// The callback is `async`. The client calls it **on the task that reads
+    /// a node, from up to one task per node at the same time**, with each
+    /// record or stream error as a `Result<Record>`. A callback whose future
+    /// gives `false` stops the query. There is no queue: the client moves
+    /// the resume cursor when the future of a call completes. Delivery is
+    /// therefore **exactly once**: a query that was stopped and then resumed
+    /// from [`QueryHandle::partition_filter`] loses no record and repeats
+    /// none. (The stream API, [`query`](Self::query), delivers at least
+    /// once.)
     ///
-    /// Once an invocation has resolved to `false` the callback is not called
-    /// again, with a record or with an error, and a node that has not been
-    /// asked yet is not asked. Because invocations run in parallel across
-    /// nodes, the ones already running for other nodes at that moment still
-    /// run to their end, and one that starts in the same instant, before the
-    /// stop is seen, can still be made: a callback that must not run after
-    /// its own stop keeps a flag and checks it first. A record of such a
-    /// node that was not delivered is not lost: a query from the cursor
-    /// gives it.
+    /// The callback can await, for example a write or a channel send. While
+    /// its future is pending, the client does not read from that node, so a
+    /// slow callback slows the server stream of that node. Do not block the
+    /// thread in the callback. Calls for one node run one at a time, and
+    /// calls for different nodes run in parallel.
     ///
-    /// A callback that panics has stopped its query the same way. It is not
-    /// called again, not with the error either: on Tokio
-    /// [`wait`](QueryHandle::wait) returns it, and on async-std the panic
-    /// itself is passed on to the task that waits.
+    /// After a call gives `false`, the client does not call the callback
+    /// again, with a record or with an error, and it does not ask a node that
+    /// it has not asked yet. A call that already runs for another node at
+    /// that moment runs to its end. A call that starts in the same instant,
+    /// before the client sees the stop, can still occur. A callback that
+    /// must not run after its own stop keeps a flag and checks it first. No
+    /// record is lost: a query from the cursor gives each record that was
+    /// not delivered.
     ///
-    /// The returned [`QueryHandle`] can [`wait`](QueryHandle::wait) for
-    /// completion or [`cancel`](QueryHandle::cancel); dropping it detaches,
-    /// leaving the query running.
+    /// A callback that panics stops its query in the same way. The client
+    /// does not call it again, also not with the error. On Tokio,
+    /// [`wait`](QueryHandle::wait) returns the error. On async-std, the
+    /// panic continues in the task that waits.
+    ///
+    /// The returned [`QueryHandle`] can [`wait`](QueryHandle::wait) for the
+    /// end of the query or [`cancel`](QueryHandle::cancel) it. A handle that
+    /// is dropped leaves the query running.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument`, before it asks a node, when the
+    /// statement is invalid or sets Top-K, which only [`query`](Self::query)
+    /// supports. It also fails when the partition filter is invalid.
     // Spawns the per-partition workers on the caller's runtime and may grow a
     // server round trip; the call shape must not change when it does.
     #[allow(clippy::unused_async)]
@@ -2117,32 +2138,39 @@ impl Client {
         Ok(recordset)
     }
 
-    /// Execute a stream UDF aggregation query and return a [`ResultSet`]
-    /// with the aggregated values (requires the `lua` feature).
+    /// Runs a stream UDF aggregation query and returns a [`ResultSet`] with
+    /// the aggregated values. Requires the `lua` feature.
     ///
-    /// The named UDF must be registered on the server (see
-    /// [`Client::register_udf`]) **and** its source must be available to
-    /// the client: aggregations split the UDF's stream operations between
-    /// server and client — each node runs the server-side portion
-    /// (`map`/`filter`/`aggregate`) and streams one partial result per
-    /// node back, and the client runs the remaining operations (from the
-    /// first `reduce` onward) in an embedded Lua 5.4 interpreter to
-    /// combine the partials into the final result.
+    /// The UDF must be registered on the server (see
+    /// [`Client::register_udf`]), **and** the client must have its source.
+    /// An aggregation runs in two parts. Each node runs the first stream
+    /// operations (`map`, `filter`, `aggregate`) and sends its partial
+    /// results. The client runs the other operations, from the first
+    /// `reduce`, in an embedded Lua 5.4 interpreter and makes the final
+    /// result.
     ///
-    /// The client looks for `<package_name>.lua` in the directory set via
-    /// [`crate::lua::set_lua_path`] (default `"udf"`), unless the source
-    /// was registered in memory with [`crate::lua::register_package`].
+    /// The client reads `<package_name>.lua` from the directory that
+    /// [`crate::lua::set_lua_path`] sets (default `"udf"`), unless
+    /// [`crate::lua::register_package`] registered the source in memory.
     ///
-    /// Retries are disabled for aggregation queries: a retried partition
-    /// could feed duplicate partial results into the aggregation.
+    /// An aggregation query has no retries: the client ignores
+    /// `max_retries`. A partition that the client reads again could give
+    /// the same partial result twice.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Query policy ([`QueryPolicy::record_queue_size`] also sizes the result queue).
-    /// * `statement` — Namespace, set, bins, and filters ([`Statement`]).
-    /// * `package_name` — UDF package (module) name.
-    /// * `function_name` — Stream UDF function to invoke.
-    /// * `function_args` — Optional arguments passed to the UDF function.
+    /// * `policy`: query policy. [`QueryPolicy::record_queue_size`] is also
+    ///   the size of the result queue.
+    /// * `statement`: namespace, set, bins and filter ([`Statement`]).
+    /// * `package_name`: UDF package (module) name.
+    /// * `function_name`: stream UDF function to call.
+    /// * `function_args`: arguments for the UDF function. Can be empty.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `InvalidArgument` when the package name or the function
+    /// name is empty, or when the statement has an order key or Top-K. An
+    /// error of a node or of the Lua code arrives through the result set.
     ///
     /// # Examples
     ///
@@ -2297,16 +2325,26 @@ impl Client {
         )))
     }
 
-    /// Apply the statement's operations to every matching record on the
-    /// server. This method sends the command to all nodes and returns an
-    /// `ExecuteTask` that can be used to monitor the progress of the
-    /// background job.
+    /// Applies the operations of the statement to every matching record, as
+    /// a background job on the server. The client sends the command to every
+    /// node and returns an [`ExecuteTask`] that reports the progress of the
+    /// job.
     ///
-    /// The statement's filter determines which records are affected. If no
-    /// filter is specified, all records in the namespace/set are processed
-    /// (scan mode). The operations come from
-    /// [`Statement::set_operations`]; only write operations are allowed, and a
-    /// statement without operations is rejected with `ParameterError`.
+    /// The filter of the statement selects the records. Without a filter,
+    /// the job applies to every record in the namespace and set (a scan).
+    /// The operations come from [`Statement::set_operations`]. Use write
+    /// operations only.
+    ///
+    /// # Errors
+    ///
+    /// A statement without operations fails with `ParameterError`, and one
+    /// with an order key or Top-K fails with `InvalidArgument`. In both
+    /// cases the client sends nothing.
+    ///
+    /// An error is in doubt ([`Error::in_doubt`](crate::Error::in_doubt))
+    /// when the job may run on a node: a node got the request and did not
+    /// answer, or another node took the job. An error that is not in doubt
+    /// means that no node runs the job.
     ///
     /// # Examples
     ///
@@ -2367,21 +2405,33 @@ impl Client {
         Ok(ExecuteTask::new(self.cluster.clone(), task_id, scan))
     }
 
-    /// Apply a user-defined function to records matching the statement filter.
-    /// Records are not returned to the client. This asynchronous server call
-    /// returns before the command completes. Use the returned [`ExecuteTask`]
-    /// to poll for completion.
+    /// Applies a user-defined function to every record that matches the
+    /// statement, as a background job on the server. The server returns no
+    /// records. The call returns before the job ends: use the returned
+    /// [`ExecuteTask`] to wait for the end.
     ///
-    /// If no filter is specified on the statement, the UDF is applied to all
-    /// records in the namespace/set (scan mode).
+    /// Without a filter on the statement, the job applies the UDF to every
+    /// record in the namespace and set (a scan).
     ///
     /// # Arguments
     ///
-    /// * `write_policy` — Policy for the background write operation.
-    /// * `statement` — Namespace, set, and optional filters.
-    /// * `package_name` — Server-side UDF package name (registered via [`Client::register_udf`]).
-    /// * `function_name` — UDF function to invoke.
-    /// * `args` — Optional arguments passed to the UDF function.
+    /// * `write_policy`: policy for the background writes.
+    /// * `statement`: namespace, set and optional filter.
+    /// * `package_name`: UDF package name on the server (registered with
+    ///   [`Client::register_udf`]).
+    /// * `function_name`: UDF function to call.
+    /// * `args`: arguments for the UDF function. Can be empty.
+    ///
+    /// # Errors
+    ///
+    /// An empty package name or function name, or a statement with an order
+    /// key or Top-K, fails with `InvalidArgument`. The client then sends
+    /// nothing.
+    ///
+    /// An error is in doubt ([`Error::in_doubt`](crate::Error::in_doubt))
+    /// when the job may run on a node: a node got the request and did not
+    /// answer, or another node took the job. An error that is not in doubt
+    /// means that no node runs the job.
     ///
     /// # Examples
     ///
@@ -2885,20 +2935,23 @@ impl Client {
         }
     }
 
-    /// Sets XDR filter for a given datacenter name and namespace. The expression filter indicates
-    /// which records XDR should ship to the datacenter.
-    /// Pass nil as a filter to remove the current filter on the server.
+    /// Sets the XDR filter of a datacenter and namespace. The filter
+    /// expression selects the records that XDR ships to the datacenter.
+    /// `None` removes the current filter from the server.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `datacenter` — XDR datacenter name.
-    /// * `namespace` — Namespace to apply the filter to.
-    /// * `filter_expression` — Expression to filter which records are shipped; `None` to remove the current filter.
+    /// * `policy`: admin policy (timeout).
+    /// * `datacenter`: XDR datacenter name.
+    /// * `namespace`: namespace that the filter applies to.
+    /// * `filter_expression`: expression that selects the records to ship.
+    ///   `None` removes the current filter.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the info command fails (e.g., invalid expression, cluster error).
+    /// Fails when the client has no active node, when the node refuses the
+    /// command (an invalid expression, for example), or when the node does
+    /// not answer it.
     ///
     /// # See also
     ///
@@ -2949,29 +3002,32 @@ impl Client {
             .await
     }
 
-    /// Removes all records in the specified namespace/set efficiently.
+    /// Removes every record of a set, or of a whole namespace.
     ///
-    /// This method is many orders of magnitude faster than deleting records one at a time. It
-    /// requires Aerospike Server version 3.12 or later. See
-    /// <https://www.aerospike.com/docs/reference/info#truncate> for further info.
+    /// This is much faster than deleting the records one at a time. It needs
+    /// Aerospike Server 3.12 or later. See
+    /// <https://www.aerospike.com/docs/reference/info#truncate>.
     ///
-    /// The `set_name` is optional; set to `""` to delete all sets in `namespace`.
+    /// An empty `set_name` (`""`) truncates every set in `namespace`.
     ///
-    /// `before_nanos` optionally specifies a last update timestamp (lut); if it is greater than
-    /// zero, only records with a lut less than `before_nanos` are deleted. Units are in
-    /// nanoseconds since unix epoch (1970-01-01). Pass in zero to delete all records in the
-    /// namespace/set regardless of last update time.
+    /// `before_nanos` is a last-update time in nanoseconds since the Unix
+    /// epoch (1970-01-01). When it is greater than zero, the server deletes
+    /// only the records that were last updated before that time. Zero
+    /// deletes every record.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `namespace` — Namespace to truncate.
-    /// * `set_name` — Set name, or `""` to truncate all sets in the namespace.
-    /// * `before_nanos` — If greater than zero, only records with lut less than this (nanoseconds since epoch) are deleted; use `0` for all.
+    /// * `policy`: admin policy (timeout).
+    /// * `namespace`: namespace to truncate.
+    /// * `set_name`: set name, or `""` for every set in the namespace.
+    /// * `before_nanos`: when greater than zero, delete only records last
+    ///   updated before this time (nanoseconds since the epoch). `0` deletes
+    ///   all.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the truncate info command fails (e.g. cluster error, server version &lt; 3.12).
+    /// Fails when the client has no active node, when the node refuses the
+    /// command, or when the node does not answer it.
     ///
     /// # See also
     ///
@@ -3022,36 +3078,42 @@ impl Client {
             .await
     }
 
-    /// Creates a secondary index on a bin. This asynchronous server call
-    /// returns before the command is complete.
+    /// Creates a secondary index on a bin. The call returns before the
+    /// server has built the index: wait on the returned task.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `namespace` — Namespace for the index.
-    /// * `set_name` — Set name (can be empty for namespace-wide).
-    /// * `bin_name` — Bin to index.
-    /// * `index_name` — Unique name for the index.
-    /// * `index_type` — [`IndexType`] (e.g. Numeric, String).
-    /// * `collection_index_type` — [`CollectionIndexType`] for list/map indexing.
-    /// * `ctx` — Optional [`CdtContext`](crate::operations::CdtContext) for nested collection indexing.
+    /// * `policy`: admin policy (timeout).
+    /// * `namespace`: namespace of the index.
+    /// * `set_name`: set name. Empty for an index on the whole namespace.
+    /// * `bin_name`: bin to index.
+    /// * `index_name`: unique name of the index.
+    /// * `index_type`: [`IndexType`] (for example `Numeric` or `String`).
+    /// * `collection_index_type`: [`CollectionIndexType`], for an index on
+    ///   list or map elements.
+    /// * `ctx`: optional [`CdtContext`](crate::operations::CdtContext) path
+    ///   to a nested list or map.
     ///
     /// # Returns
     ///
-    /// `Ok(IndexTask)` to poll or wait for index creation to complete (e.g. [`Task::wait_till_complete`](crate::Task::wait_till_complete)).
+    /// `Ok(IndexTask)`. Use it to wait until the index is built (see
+    /// [`Task::wait_till_complete`](crate::Task::wait_till_complete)).
     ///
     /// # Errors
     ///
-    /// * Returns an error if the index create command fails (e.g. index already exists, invalid params, cluster error).
+    /// Fails when the client has no active node, when the node refuses the
+    /// command (the index exists already, or a parameter is invalid), or
+    /// when the node does not answer it.
     ///
     /// # See also
     ///
-    /// * [`create_index_using_expression`](Self::create_index_using_expression), [`drop_index`](Self::drop_index), [`IndexTask`](crate::task::IndexTask)
+    /// * [`create_index_using_expression`](Self::create_index_using_expression),
+    ///   [`drop_index`](Self::drop_index), [`IndexTask`](crate::task::IndexTask)
     ///
     /// # Examples
     ///
-    /// The following example creates an index `idx_foo_bar_baz`. The index is in namespace `foo`
-    /// within set `bar` and bin `baz`:
+    /// This example creates the index `idx_foo_bar_baz` in namespace `foo`,
+    /// on set `bar` and bin `baz`:
     ///
     /// ```rust,edition2021
     /// # extern crate aerospike;
@@ -3098,35 +3160,39 @@ impl Client {
         .await
     }
 
-    /// Creates a secondary index using an expression. This asynchronous server call
-    /// returns before the command is complete.
+    /// Creates a secondary index on an expression. The call returns before
+    /// the server has built the index: wait on the returned task.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `namespace` — Namespace for the index.
-    /// * `set_name` — Set name (can be empty for namespace-wide).
-    /// * `index_name` — Unique name for the index.
-    /// * `index_type` — [`IndexType`] (e.g. Numeric, String).
-    /// * `collection_index_type` — [`CollectionIndexType`].
-    /// * `expression` — [`Expression`](crate::expressions::Expression) defining the index (e.g. equality on a bin).
+    /// * `policy`: admin policy (timeout).
+    /// * `namespace`: namespace of the index.
+    /// * `set_name`: set name. Empty for an index on the whole namespace.
+    /// * `index_name`: unique name of the index.
+    /// * `index_type`: [`IndexType`] (for example `Numeric` or `String`).
+    /// * `collection_index_type`: [`CollectionIndexType`].
+    /// * `expression`: the [`Expression`](crate::expressions::Expression)
+    ///   that the server indexes.
     ///
     /// # Returns
     ///
-    /// `Ok(IndexTask)` to poll or wait for index creation to complete.
+    /// `Ok(IndexTask)`. Use it to wait until the index is built.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the index create command fails (e.g. index already exists, invalid expression, cluster error).
+    /// Fails when the client has no active node, when the node refuses the
+    /// command (the index exists already, or the expression is invalid), or
+    /// when the node does not answer it.
     ///
     /// # See also
     ///
-    /// * [`create_index_on_bin`](Self::create_index_on_bin), [`drop_index`](Self::drop_index), [`crate::expressions`]
+    /// * [`create_index_on_bin`](Self::create_index_on_bin),
+    ///   [`drop_index`](Self::drop_index), [`crate::expressions`]
     ///
     /// # Examples
     ///
-    /// The following example creates an index `idx_foo_bar_baz`. The index is in namespace `foo`
-    /// within set `bar` with the expression `int_bin("a") == 500`:
+    /// This example creates the index `idx_foo_bar_baz` in namespace `foo`,
+    /// on set `bar`, with the expression `int_bin("a") == 500`:
     ///
     /// ```rust,edition2021
     /// # extern crate aerospike;
@@ -3171,20 +3237,22 @@ impl Client {
         .await
     }
 
-    /// Creates a set index: a secondary index on record presence per set, with
-    /// no bin, type, context or expression. This asynchronous server call
-    /// returns before the index is built; wait on the returned task.
+    /// Creates a set index: a secondary index on the records of one set,
+    /// with no bin, type, context or expression. The call returns before the
+    /// server has built the index: wait on the returned task.
     ///
-    /// Requires server 8.1.2+ ([`Version::supports_set_index`](crate::Version::supports_set_index)). The server
-    /// builds it through the sindex framework, so the `sindex-admin` role is
-    /// enough — the older `set-config … enable-index=true` route needs
-    /// `set-config`. Dropped with [`drop_index`](Self::drop_index) like any
-    /// other index.
+    /// Requires server 8.1.2 or later
+    /// ([`Version::supports_set_index`](crate::Version::supports_set_index)).
+    /// The `sindex-admin` role is enough. The older way, the info command
+    /// `set-config` with `enable-index=true`, needs the `set-config` role.
+    /// [`drop_index`](Self::drop_index) drops a set index like any other
+    /// index.
     ///
     /// # Errors
     ///
-    /// `set_name` is required: a set index with no set is rejected here, before
-    /// anything is sent. Server failures come back as the server reports them.
+    /// An empty `set_name` fails with `InvalidArgument` before the client
+    /// sends anything. A failure on the server comes back as the server
+    /// reports it.
     ///
     /// ```rust,edition2021
     /// # extern crate aerospike;
@@ -3327,26 +3395,30 @@ impl Client {
         ))
     }
 
-    /// Delete secondary index.
+    /// Drops a secondary index.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `namespace` — Namespace of the index.
-    /// * `set_name` — Set name (can be empty for namespace-wide index).
-    /// * `index_name` — Name of the index to drop.
+    /// * `policy`: admin policy (timeout).
+    /// * `namespace`: namespace of the index.
+    /// * `set_name`: set name. Empty for an index on the whole namespace.
+    /// * `index_name`: name of the index to drop.
     ///
     /// # Returns
     ///
-    /// `Ok(DropIndexTask)` to poll or wait for index drop to complete across the cluster.
+    /// `Ok(DropIndexTask)`. Use it to wait until every node has dropped the
+    /// index.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the drop command fails (e.g., index not found, cluster error).
+    /// Fails when the client has no active node, when the node refuses the
+    /// command, or when the node does not answer it.
     ///
     /// # See also
     ///
-    /// * [`create_index_on_bin`](Self::create_index_on_bin), [`create_index_using_expression`](Self::create_index_using_expression), [`DropIndexTask`](crate::task::DropIndexTask)
+    /// * [`create_index_on_bin`](Self::create_index_on_bin),
+    ///   [`create_index_using_expression`](Self::create_index_using_expression),
+    ///   [`DropIndexTask`](crate::task::DropIndexTask)
     ///
     /// # Examples
     ///
@@ -3422,23 +3494,27 @@ impl Client {
         Ok(())
     }
 
-    /// Creates a new user with password and roles. Clear-text password will be hashed using bcrypt
-    /// before sending to server.
+    /// Creates a user with a password and roles. The client hashes the
+    /// clear-text password with bcrypt before it sends it.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Username.
-    /// * `password` — Clear-text password (hashed with bcrypt before send).
-    /// * `roles` — List of role names to assign.
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: user name.
+    /// * `password`: clear-text password. The client sends only its hash.
+    /// * `roles`: names of the roles to give the user.
     ///
     /// # Errors
     ///
-    /// * Returns an error if user creation fails (e.g. user exists, invalid roles, cluster error). Requires cluster security to be enabled.
+    /// Fails when the server refuses the command (the user exists, for
+    /// example) or does not answer. The cluster must have security on. The
+    /// server does not check that a role exists: it stores an unknown role
+    /// name with the user.
     ///
     /// # See also
     ///
-    /// * [`drop_user`](Self::drop_user), [`grant_roles`](Self::grant_roles), [`query_users`](Self::query_users)
+    /// * [`drop_user`](Self::drop_user), [`grant_roles`](Self::grant_roles),
+    ///   [`query_users`](Self::query_users)
     ///
     /// # Examples
     ///
@@ -3470,18 +3546,20 @@ impl Client {
         AdminCommand::create_user(policy, &cluster, user, password, roles).await
     }
 
-    /// Creates a new user PKI user with roles. PKI users are authenticated via TLS and a certificate instead of a password.
-    /// Supported by Aerospike Server v8.1+ Enterprise.
+    /// Creates a PKI user with roles. A PKI user logs in with TLS and a
+    /// certificate, not with a password. Requires Aerospike Server
+    /// Enterprise 8.1 or later.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Username (typically matches certificate CN or SAN).
-    /// * `roles` — List of role names to assign.
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: user name. It usually matches the CN or a SAN of the
+    ///   certificate.
+    /// * `roles`: names of the roles to give the user.
     ///
     /// # Errors
     ///
-    /// * Returns an error if PKI user creation fails. Requires Enterprise server 8.1+ and PKI auth.
+    /// Fails when the server refuses the command or does not answer.
     ///
     /// # See also
     ///
@@ -3519,12 +3597,13 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Username to remove.
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: name of the user to remove.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the user does not exist or drop fails (cluster/security error).
+    /// Fails when the server refuses the command (the user does not exist,
+    /// for example) or does not answer.
     ///
     /// # See also
     ///
@@ -3549,17 +3628,27 @@ impl Client {
         AdminCommand::drop_user(policy, &cluster, user).await
     }
 
-    /// Changes a user's password. Clear-text password will be hashed using bcrypt before sending to server.
+    /// Changes the password of a user. The client hashes the clear-text
+    /// password with bcrypt before it sends it.
+    ///
+    /// When `user` is the user that this client logs in as, the client
+    /// changes its own password: it sends the old password that it holds,
+    /// and uses the new one for its later logins. For any other user, the
+    /// client sets the password as an administrator.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Username whose password to change.
-    /// * `password` — New clear-text password (hashed with bcrypt before send).
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: name of the user whose password changes.
+    /// * `password`: new clear-text password. The client sends only its
+    ///   hash.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the user is not found, auth mode does not allow password change (e.g., PKI), or cluster error.
+    /// A client that logs in with [`AuthMode::Pki`](crate::AuthMode::Pki)
+    /// fails with a client error and sends nothing. The call also fails
+    /// when the server refuses the command (the user does not exist, for
+    /// example) or does not answer.
     ///
     /// # See also
     ///
@@ -3604,21 +3693,24 @@ impl Client {
         }
     }
 
-    /// Adds roles to user's list of roles.
+    /// Adds roles to the roles of a user.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Username.
-    /// * `roles` — Role names to add.
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: user name.
+    /// * `roles`: names of the roles to add.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the user or any role is invalid, or cluster/security error.
+    /// Fails when the server refuses the command (the user does not exist,
+    /// for example) or does not answer. The server does not check that a
+    /// role exists: it stores an unknown role name with the user.
     ///
     /// # See also
     ///
-    /// * [`revoke_roles`](Self::revoke_roles), [`query_users`](Self::query_users), [`create_role`](Self::create_role)
+    /// * [`revoke_roles`](Self::revoke_roles), [`query_users`](Self::query_users),
+    ///   [`create_role`](Self::create_role)
     ///
     /// # Examples
     ///
@@ -3648,17 +3740,18 @@ impl Client {
         AdminCommand::grant_roles(policy, &cluster, user, roles).await
     }
 
-    /// Removes roles from user's list of roles.
+    /// Removes roles from the roles of a user.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Username.
-    /// * `roles` — Role names to remove.
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: user name.
+    /// * `roles`: names of the roles to remove.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the user is not found or revoke fails (cluster/security error).
+    /// Fails when the server refuses the command (the user does not exist,
+    /// for example) or does not answer.
     ///
     /// # See also
     ///
@@ -3692,21 +3785,21 @@ impl Client {
         AdminCommand::revoke_roles(policy, &cluster, user, roles).await
     }
 
-    /// Retrieves users and their roles.
-    /// If None is passed for the user argument, all users will be returned.
+    /// Returns users with their roles. `None` for `user` returns every
+    /// user.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `user` — Specific username to query, or `None` to return all users.
+    /// * `policy`: admin policy (timeout).
+    /// * `user`: name of one user, or `None` for all users.
     ///
     /// # Returns
     ///
-    /// `Ok(Vec<User>)` — list of users with their roles.
+    /// `Ok(Vec<User>)`, the users with their roles.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the query fails (cluster/security error).
+    /// Fails when the server refuses the command or does not answer.
     ///
     /// # See also
     ///
@@ -3731,21 +3824,21 @@ impl Client {
         AdminCommand::query_users(policy, &cluster, user).await
     }
 
-    /// Retrieves roles and their privileges.
-    /// If None is passed for the role argument, all roles will be returned.
+    /// Returns roles with their privileges. `None` for `role` returns every
+    /// role.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role` — Specific role name to query, or `None` to return all roles.
+    /// * `policy`: admin policy (timeout).
+    /// * `role`: name of one role, or `None` for all roles.
     ///
     /// # Returns
     ///
-    /// `Ok(Vec<Role>)` — list of roles with their privileges.
+    /// `Ok(Vec<Role>)`, the roles with their privileges.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the query fails (cluster/security error).
+    /// Fails when the server refuses the command or does not answer.
     ///
     /// # See also
     ///
@@ -3770,26 +3863,31 @@ impl Client {
         AdminCommand::query_roles(policy, &cluster, role).await
     }
 
-    /// Creates a user-defined role.
-    /// Quotas require server security configuration "enable-quotas" to be set to true.
-    /// Pass 0 for quota values for no limit.
+    /// Creates a user-defined role. A quota needs `enable-quotas` set to
+    /// true in the security configuration of the server. A quota of 0 means
+    /// no limit.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role_name` — Name of the role.
-    /// * `privileges` — List of [`Privilege`] to grant.
-    /// * `allowlist` — IP allowlist for the role (empty to allow all).
-    /// * `read_quota` — Max reads per second (0 = no limit); requires enable-quotas.
-    /// * `write_quota` — Max writes per second (0 = no limit); requires enable-quotas.
+    /// * `policy`: admin policy (timeout).
+    /// * `role_name`: name of the role.
+    /// * `privileges`: the [`Privilege`]s of the role.
+    /// * `allowlist`: IP addresses that can use the role. Empty allows
+    ///   every address.
+    /// * `read_quota`: maximum reads per second. 0 means no limit.
+    /// * `write_quota`: maximum writes per second. 0 means no limit.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the role already exists, privileges are invalid, or cluster/security error.
+    /// Fails when the server refuses the command (the role exists, or a
+    /// privilege is invalid, for example) or does not answer.
+    /// The client refuses a global-scope privilege that names a namespace or
+    /// a set, with a client error, and sends nothing.
     ///
     /// # See also
     ///
-    /// * [`drop_role`](Self::drop_role), [`grant_privileges`](Self::grant_privileges), [`query_roles`](Self::query_roles)
+    /// * [`drop_role`](Self::drop_role), [`grant_privileges`](Self::grant_privileges),
+    ///   [`query_roles`](Self::query_roles)
     ///
     /// # Examples
     ///
@@ -3839,12 +3937,13 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role_name` — Name of the role to remove.
+    /// * `policy`: admin policy (timeout).
+    /// * `role_name`: name of the role to remove.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the role does not exist or drop fails (cluster/security error).
+    /// Fails when the server refuses the command (the role does not exist,
+    /// for example) or does not answer.
     ///
     /// # See also
     ///
@@ -3873,17 +3972,21 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role_name` — Role to modify.
-    /// * `privileges` — [`Privilege`] list to add.
+    /// * `policy`: admin policy (timeout).
+    /// * `role_name`: role to modify.
+    /// * `privileges`: the [`Privilege`]s to add.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the role is not found, privileges are invalid, or cluster/security error.
+    /// Fails when the server refuses the command (the role does not exist,
+    /// or a privilege is invalid, for example) or does not answer.
+    /// The client refuses a global-scope privilege that names a namespace or
+    /// a set, with a client error, and sends nothing.
     ///
     /// # See also
     ///
-    /// * [`revoke_privileges`](Self::revoke_privileges), [`create_role`](Self::create_role), [`Privilege`]
+    /// * [`revoke_privileges`](Self::revoke_privileges), [`create_role`](Self::create_role),
+    ///   [`Privilege`]
     ///
     /// # Examples
     ///
@@ -3918,13 +4021,14 @@ impl Client {
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role_name` — Role to modify.
-    /// * `privileges` — [`Privilege`] list to revoke.
+    /// * `policy`: admin policy (timeout).
+    /// * `role_name`: role to modify.
+    /// * `privileges`: the [`Privilege`]s to remove.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the role is not found or revoke fails (cluster/security error).
+    /// Fails when the server refuses the command (the role does not exist,
+    /// for example) or does not answer.
     ///
     /// # See also
     ///
@@ -3959,18 +4063,20 @@ impl Client {
         AdminCommand::revoke_privileges(policy, &cluster, role_name, privileges).await
     }
 
-    /// Sets IP address allowlist for a role.
-    /// If allowlist is nil or empty, it removes existing allowlist from role.
+    /// Sets the IP address allowlist of a role. An empty `allowlist` removes
+    /// the allowlist that the role has.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role_name` — Role to modify.
-    /// * `allowlist` — IP addresses/CIDRs allowed for this role; empty to remove allowlist.
+    /// * `policy`: admin policy (timeout).
+    /// * `role_name`: role to change.
+    /// * `allowlist`: IP addresses or CIDR ranges that can use the role.
+    ///   Empty removes the allowlist.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the role is not found or the command fails (cluster/security error).
+    /// Fails when the server refuses the command (the role does not exist,
+    /// for example) or does not answer.
     ///
     /// # See also
     ///
@@ -4004,21 +4110,21 @@ impl Client {
         AdminCommand::set_allowlist(policy, &cluster, role_name, allowlist).await
     }
 
-    /// Sets maximum reads/writes per second limits for a role.
-    /// If a quota is zero, the limit is removed.
-    /// Quotas require server security configuration "enable-quotas" to be set to true.
-    /// Pass 0 for quota values for no limit.
+    /// Sets the limits of reads and writes per second of a role. A quota of
+    /// 0 removes that limit. A quota needs `enable-quotas` set to true in
+    /// the security configuration of the server.
     ///
     /// # Arguments
     ///
-    /// * `policy` — Admin policy (timeout).
-    /// * `role_name` — Role to modify.
-    /// * `read_quota` — Max reads per second; 0 to remove limit.
-    /// * `write_quota` — Max writes per second; 0 to remove limit.
+    /// * `policy`: admin policy (timeout).
+    /// * `role_name`: role to change.
+    /// * `read_quota`: maximum reads per second. 0 removes the limit.
+    /// * `write_quota`: maximum writes per second. 0 removes the limit.
     ///
     /// # Errors
     ///
-    /// * Returns an error if the role is not found, quotas are not enabled on the server, or cluster/security error.
+    /// Fails when the server refuses the command (the role does not exist,
+    /// or the server has quotas off, for example) or does not answer.
     ///
     /// # See also
     ///
@@ -4054,41 +4160,53 @@ impl Client {
         AdminCommand::set_quotas(policy, &cluster, role_name, read_quota, write_quota).await
     }
 
-    /// Commit a multi-record transaction (MRT). This will verify record versions,
-    /// mark the transaction as roll-forward, commit all written records, and close
-    /// the transaction monitor.
+    /// Commits a multi-record transaction (MRT). The client verifies the
+    /// record versions, marks the transaction as roll-forward, rolls every
+    /// written record forward and closes the transaction monitor.
     ///
-    /// Uses default policies for verify and roll. Use
-    /// [`commit_with_policies`](Self::commit_with_policies) to control timeouts
+    /// This call uses default policies for the verify and the roll. Use
+    /// [`commit_with_policies`](Self::commit_with_policies) to set timeouts
     /// and retries.
     ///
     /// # Arguments
-    /// * `txn` - The transaction to commit (wrapped in `Arc`).
+    /// * `txn`: the transaction to commit (in an `Arc`).
     ///
     /// # Returns
-    /// `CommitStatus` indicating the outcome of the commit operation on success
-    /// (`Ok`, `AlreadyCommitted`, `CloseAbandoned`), or `ErrorKind::Commit` with
-    /// per-key records and an `in_doubt` flag on failure — including an
-    /// abandoned roll-forward, whose writes are not yet visible.
+    /// On success, a `CommitStatus`: `Ok`, `AlreadyCommitted` or
+    /// `CloseAbandoned`.
+    ///
+    /// # Errors
+    ///
+    /// A commit that fails gives `ErrorKind::Commit`, with the records of
+    /// each key and an `in_doubt` flag. This includes a roll forward that
+    /// the client abandoned: its writes are not visible yet.
     ///
     /// A failure with `in_doubt() == true` leaves the transaction in
-    /// [`TxnState::CommitFailed`]: the server may still be rolling it
-    /// forward, so [`abort`](Self::abort) is refused and the only recovery is
-    /// to call `commit` again. If the retry finds the server already marked
-    /// the transaction roll-forward, it completes the roll and returns
-    /// `AlreadyCommitted`.
+    /// [`TxnState::CommitFailed`]. The server can still roll the transaction
+    /// forward, so the client refuses [`abort`](Self::abort). The only
+    /// recovery is to call `commit` again. When that call finds that the
+    /// server already marked the transaction roll-forward, it completes the
+    /// roll and returns `AlreadyCommitted`.
     ///
-    /// Dropping the future of `commit` while its mark may have reached the
-    /// server leaves the transaction in that same state, to be committed
-    /// again. Dropped later, while the writes are rolled forward, the
-    /// transaction is committed and its roll is not finished.
+    /// The call fails with `ClientResultCode::TxnFailed`, and sends nothing,
+    /// while a command of the transaction or another commit or abort runs.
     ///
-    /// A commit whose roll was dropped, or failed with
-    /// `CommitErrorType::RollForwardAbandoned`, is finished by calling
-    /// `commit` again: the call rolls the writes forward, closes the monitor
-    /// and returns `AlreadyCommitted`. Until then the writes the roll did
-    /// not reach stay locked; left alone, the server finishes the roll when
-    /// the transaction expires.
+    /// A commit of a transaction that was aborted fails with
+    /// `ResultCode::MrtAborted`.
+    ///
+    /// # Dropped futures
+    ///
+    /// A `commit` future that is dropped while its mark can have reached
+    /// the server leaves the transaction in that same state: commit it
+    /// again. A future that is dropped later, during the roll forward,
+    /// leaves the transaction committed with a roll that is not complete.
+    ///
+    /// To complete a roll that was dropped, or that failed with
+    /// `CommitErrorType::RollForwardAbandoned`, call `commit` again. The
+    /// call rolls the writes forward, closes the monitor and returns
+    /// `AlreadyCommitted`. Until then, the writes that the roll did not
+    /// reach stay locked. Without that call, the server completes the roll
+    /// when the transaction expires.
     ///
     /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn commit(&self, txn: &Arc<Txn>) -> Result<CommitStatus> {
@@ -4096,7 +4214,8 @@ impl Client {
             .await
     }
 
-    /// Commit a multi-record transaction with explicit verify and roll policies.
+    /// Commits a multi-record transaction with the given verify and roll
+    /// policies. See [`commit`](Self::commit).
     pub async fn commit_with_policies(
         &self,
         verify_policy: &TxnVerifyPolicy,
@@ -4136,34 +4255,42 @@ impl Client {
         }
     }
 
-    /// Abort a multi-record transaction (MRT). This will roll back all written
-    /// records and close the transaction monitor.
+    /// Aborts a multi-record transaction (MRT). The client rolls every
+    /// written record back and closes the transaction monitor.
     ///
-    /// Uses a default policy for the roll. Use
-    /// [`abort_with_policy`](Self::abort_with_policy) to control timeouts and
+    /// This call uses a default policy for the roll. Use
+    /// [`abort_with_policy`](Self::abort_with_policy) to set timeouts and
     /// retries.
     ///
-    /// Abort is **refused** with `ClientResultCode::TxnFailed` after a commit
-    /// failed with an in-doubt outcome ([`TxnState::CommitFailed`]): the
-    /// server may still be rolling the transaction forward, and a rollback
-    /// could discard writes it is committing. Retry [`commit`](Self::commit)
-    /// instead.
-    ///
-    /// An abort whose future was dropped, or that returned
-    /// `AbortStatus::RollBackAbandoned` or `CloseAbandoned`, is finished by
-    /// calling `abort` again: the call rolls the writes back, closes the
-    /// monitor and returns `AlreadyAborted`. Left alone, the server rolls
-    /// the writes back when the transaction expires.
+    /// To complete an abort whose future was dropped, or that returned
+    /// `AbortStatus::RollBackAbandoned` or `CloseAbandoned`, call `abort`
+    /// again. The call rolls the writes back, closes the monitor and returns
+    /// `AlreadyAborted`. Without that call, the server rolls the writes back
+    /// when the transaction expires.
     ///
     /// # Arguments
-    /// * `txn` - The transaction to abort (wrapped in `Arc`).
+    /// * `txn`: the transaction to abort (in an `Arc`).
+    ///
+    /// # Errors
+    ///
+    /// The client **refuses** an abort with `ClientResultCode::TxnFailed`
+    /// after a commit failed in doubt ([`TxnState::CommitFailed`]). The
+    /// server can still roll the transaction forward, and a roll back could
+    /// discard writes that the server commits. Call
+    /// [`commit`](Self::commit) again.
+    ///
+    /// An abort of a committed transaction fails with the result code
+    /// `MrtCommitted`. The call also fails with
+    /// `ClientResultCode::TxnFailed`, and sends nothing, while a command of
+    /// the transaction or another commit or abort runs.
     ///
     /// [`TxnState::CommitFailed`]: crate::txn::TxnState::CommitFailed
     pub async fn abort(&self, txn: &Arc<Txn>) -> Result<AbortStatus> {
         self.abort_with_policy(&TxnRollPolicy::default(), txn).await
     }
 
-    /// Abort a multi-record transaction with an explicit roll policy.
+    /// Aborts a multi-record transaction with the given roll policy. See
+    /// [`abort`](Self::abort).
     pub async fn abort_with_policy(
         &self,
         roll_policy: &TxnRollPolicy,

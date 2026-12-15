@@ -14,21 +14,21 @@
 
 use crate::Privilege;
 
-/// Role allows granular access to database entities for users.
+/// A role: a named set of privileges, with an allowlist and quotas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Role {
     /// Role name.
     pub name: String,
 
-    /// List of assigned privileges.
+    /// The privileges of the role.
     pub privileges: Vec<Privilege>,
 
-    /// The list of allowable IP addresses.
+    /// The IP addresses that can use the role.
     pub allowlist: Vec<String>,
 
-    /// Maximum reads per second limit for the role.
+    /// The maximum number of reads per second for the role.
     pub read_quota: u32,
 
-    /// Maximum writes per second limit for the role.
+    /// The maximum number of writes per second for the role.
     pub write_quota: u32,
 }

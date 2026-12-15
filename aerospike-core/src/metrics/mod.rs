@@ -14,53 +14,54 @@
 
 //! Client-side periodic metrics.
 //!
-//! This subsystem collects per-node and cluster-wide operational statistics —
-//! connection lifecycle counts, tend counts, node add/remove counts,
-//! transaction retry/error counts, per-command-type latency histograms, and
-//! detailed per-namespace/per-command-type histograms and result-code counts.
+//! This subsystem collects operational statistics for each node and for the
+//! cluster: connection counts, tend counts, node add and remove counts,
+//! command retry and error counts, latency histograms for each command type,
+//! and histograms and result-code counts for each namespace and command type.
 //!
-//! Metrics are **polled**: enable collection with
+//! The caller polls the metrics. Enable collection with
 //! [`crate::Client::enable_metrics`] and read a snapshot with
-//! [`crate::Client::metrics`]. Collection is off by default and the recording
-//! hot-path is gated by a cheap atomic flag, so there is no overhead when
-//! disabled.
+//! [`crate::Client::metrics`]. Collection is off by default. One atomic flag
+//! guards the recording path, so disabled metrics cost almost nothing.
 //!
-//! Metrics are controlled only through the explicit [`crate::Client`] methods.
+//! Only the explicit [`crate::Client`] methods control the metrics.
 //!
 //! # Tiers
 //!
-//! Enabling metrics turns on **Tier 0**: connection-pool gauges read at
+//! Enabled metrics turn on **Tier 0**: connection-pool gauges read at
 //! snapshot time (`open_connections`, `connections_in_use`,
-//! `connections_in_pool`, `connections_recovering`), connection opened/closed
-//! counts, and tend / node add-remove counts. None of it touches the command
-//! hot path. The per-command instruments — latency histograms, bytes, result
-//! codes, retry/error counters — and the connection failure / close-reason
-//! counters are **Tier 1 operational**, opt-in through
-//! [`MetricsPolicy::operational`] and subject to [`MetricsPolicy::sampler`].
-//! The sampler is consulted **once per user call**, before the first attempt,
-//! so a retried call is recorded whole or not at all.
+//! `connections_in_pool`, `connections_recovering`), connection opened and
+//! closed counts, and tend and node add and remove counts. None of these is
+//! on the command path.
 //!
-//! [`crate::Client::metrics`] can be called while collection is disabled; the
-//! pool gauges are still walked live, the counters simply stop moving.
+//! The per-command instruments (latency histograms, bytes, result codes,
+//! retry and error counters) and the connection failure and close-reason
+//! counters are **Tier 1 operational**. [`MetricsPolicy::operational`] turns
+//! them on, and [`MetricsPolicy::sampler`] applies to them. The client asks
+//! the sampler **once for each user call**, before the first attempt, so it
+//! records a retried call whole or not at all.
+//!
+//! [`crate::Client::metrics`] also works while collection is disabled. The
+//! client still reads the pool gauges live, and the counters do not move.
 //!
 //! # Time resolution
 //!
-//! Every elapsed time — command latency, connection-acquire time, parse time —
-//! is bucketed in the [`MetricsPolicy::latency_unit`] resolution. The default is
-//! [`LatencyUnit::Milliseconds`] with 7 columns ([`MetricsPolicy::millis`]);
-//! [`MetricsPolicy::micros`] selects microseconds with
-//! 24 columns. Unit and column count belong together — 7
-//! columns of microseconds top out at `>32µs`. Bucket boundaries are
-//! `<=1, >1, >2, >4, ...` (upper-closed, spaced by `2^latency_shift`); see
-//! [`histogram`].
+//! The client puts every elapsed time (command latency, connection-acquire
+//! time, parse time) in buckets of the [`MetricsPolicy::latency_unit`]
+//! resolution. The default is [`LatencyUnit::Milliseconds`] with 7 columns
+//! ([`MetricsPolicy::millis`]). [`MetricsPolicy::micros`] selects
+//! microseconds with 24 columns. Choose the unit and the column count
+//! together: 7 columns of microseconds end at `>32µs`. The bucket boundaries
+//! are `<=1, >1, >2, >4, ...` (upper-closed, spaced by `2^latency_shift`).
+//! See [`histogram`].
 //!
-//! The unit is reported by every snapshot ([`NodeMetricsSnapshot::latency_unit`],
-//! serialized as `latency_unit`), because bucket counts cannot be read without
-//! it. Changing it while collecting discards the samples already recorded, which
-//! were measured in the other unit — exactly as a `latency_columns` change does.
-//! With the `dynamic-config` feature the histogram keys live under
-//! `dynamic.metrics.extended.operational` (`enabled`, `latency_unit`,
-//! `latency_columns`, `latency_shift`).
+//! Every snapshot reports the unit ([`NodeMetricsSnapshot::latency_unit`],
+//! serialized as `latency_unit`), because a reader cannot use the bucket
+//! counts without it. A change of unit during collection discards the
+//! recorded samples, which the client measured in the other unit. A change
+//! of `latency_columns` does the same. With the `dynamic-config` feature,
+//! the histogram keys are under `dynamic.metrics.extended.operational`
+//! (`enabled`, `latency_unit`, `latency_columns`, `latency_shift`).
 
 pub mod cluster;
 pub mod histogram;

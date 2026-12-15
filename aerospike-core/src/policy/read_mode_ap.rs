@@ -13,17 +13,17 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-/// `ReadModeAp` is the read policy for AP (availability) namespaces.
+/// `ReadModeAp` is the read mode for AP (availability) namespaces.
 ///
-/// It indicates how duplicates should be consulted in a read operation.
-/// Only makes a difference during migrations and only applicable in AP mode.
+/// It says how a read consults duplicates. It has an effect only during
+/// migrations, and only in an AP namespace.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 pub enum ReadModeAp {
-    /// A single node should be involved in the read operation.
+    /// The read uses one node.
     #[default]
     One = 0,
 
-    /// All duplicates should be consulted in the read operation.
+    /// The read consults all the duplicates.
     All = 1,
 }
 

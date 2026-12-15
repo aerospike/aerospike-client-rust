@@ -44,7 +44,7 @@ pub(crate) enum BitExpOp {
     B64Encode = 55,
 }
 
-/// Creates expression that resizes byte[] to byteSize according to resizeFlags
+/// Creates expression that resizes byte[] to `byte_size` as `resize_flags` sets
 /// and returns byte[].
 ///
 /// ```
@@ -78,8 +78,7 @@ pub fn resize(
     add_write(bin, args)
 }
 
-/// Creates expression that inserts value bytes into byte[] bin at byteOffset and returns byte[].
-///
+/// Creates expression that inserts value bytes into byte[] bin at `byte_offset` and returns byte[].
 ///
 /// ```
 /// // Insert bytes into bin "a" and compare bit count
@@ -113,7 +112,8 @@ pub fn insert(
     add_write(bin, args)
 }
 
-/// Creates expression that removes bytes from byte[] bin at byteOffset for byteSize and returns byte[].
+/// Creates expression that removes bytes from byte[] bin at `byte_offset` for `byte_size` and
+/// returns byte[].
 ///
 /// ```
 /// // Remove bytes from bin "a" and compare bit count
@@ -146,7 +146,8 @@ pub fn remove(
     add_write(bin, args)
 }
 
-/// Creates expression that sets value on byte[] bin at bitOffset for bitSize and returns byte[].
+/// Creates expression that sets value on byte[] bin at `bit_offset` for `bit_size` and returns
+/// byte[].
 ///
 /// ```
 /// // Set bytes in bin "a" and compare bit count
@@ -183,7 +184,8 @@ pub fn set(
     add_write(bin, args)
 }
 
-/// Creates expression that performs bitwise "or" on value and byte[] bin at bitOffset for bitSize
+/// Creates expression that performs bitwise "or" on value and byte[] bin at `bit_offset` for
+/// `bit_size`
 /// and returns byte[].
 ///
 /// ```text
@@ -212,7 +214,8 @@ pub fn or(
     add_write(bin, args)
 }
 
-/// Creates expression that performs bitwise "xor" on value and byte[] bin at bitOffset for bitSize
+/// Creates expression that performs bitwise "xor" on value and byte[] bin at `bit_offset` for
+/// `bit_size`
 /// and returns byte[].
 ///
 /// ```text
@@ -241,7 +244,8 @@ pub fn xor(
     add_write(bin, args)
 }
 
-/// Creates expression that performs bitwise "and" on value and byte[] bin at bitOffset for bitSize
+/// Creates expression that performs bitwise "and" on value and byte[] bin at `bit_offset` for
+/// `bit_size`
 /// and returns byte[].
 ///
 /// ```text
@@ -270,7 +274,8 @@ pub fn and(
     add_write(bin, args)
 }
 
-/// Creates expression that negates byte[] bin starting at bitOffset for bitSize and returns byte[].
+/// Creates expression that negates byte[] bin starting at `bit_offset` for `bit_size` and returns
+/// byte[].
 ///
 /// ```text
 /// bin = [0b00000001, 0b01000010, 0b00000011, 0b00000100, 0b00000101]
@@ -295,7 +300,8 @@ pub fn not(
     add_write(bin, args)
 }
 
-/// Creates expression that shifts left byte[] bin starting at bitOffset for bitSize and returns byte[].
+/// Creates expression that shifts left byte[] bin starting at `bit_offset` for `bit_size` and
+/// returns byte[].
 ///
 /// ```text
 /// bin = [0b00000001, 0b01000010, 0b00000011, 0b00000100, 0b00000101]
@@ -323,7 +329,8 @@ pub fn lshift(
     add_write(bin, args)
 }
 
-/// Creates expression that shifts right byte[] bin starting at bitOffset for bitSize and returns byte[].
+/// Creates expression that shifts right byte[] bin starting at `bit_offset` for `bit_size` and
+/// returns byte[].
 ///
 /// ```text
 /// bin = [0b00000001, 0b01000010, 0b00000011, 0b00000100, 0b00000101]
@@ -351,10 +358,11 @@ pub fn rshift(
     add_write(bin, args)
 }
 
-/// Creates expression that adds value to byte[] bin starting at bitOffset for bitSize and returns byte[].
+/// Creates expression that adds value to byte[] bin starting at `bit_offset` for `bit_size` and
+/// returns byte[].
 ///
-/// `BitSize` must be <= 64. Signed indicates if bits should be treated as a signed number.
-/// If add overflows/underflows, `BitwiseOverflowActions` is used.
+/// `bit_size` must be <= 64. `signed` says whether the bits are a signed number.
+/// On overflow or underflow, the server applies `action`.
 ///
 /// ```text
 /// bin = [0b00000001, 0b01000010, 0b00000011, 0b00000100, 0b00000101]
@@ -390,10 +398,11 @@ pub fn add(
     add_write(bin, args)
 }
 
-/// Creates expression that subtracts value from byte[] bin starting at bitOffset for bitSize and returns byte[].
+/// Creates expression that subtracts value from byte[] bin starting at `bit_offset` for `bit_size`
+/// and returns byte[].
 ///
-/// `BitSize` must be <= 64. Signed indicates if bits should be treated as a signed number.
-/// If add overflows/underflows, `BitwiseOverflowActions` is used.
+/// `bit_size` must be <= 64. `signed` says whether the bits are a signed number.
+/// On overflow or underflow, the server applies `action`.
 ///
 /// ```text
 /// bin = [0b00000001, 0b01000010, 0b00000011, 0b00000100, 0b00000101]
@@ -401,7 +410,7 @@ pub fn add(
 /// bitSize = 16
 /// value = 128
 /// signed = false
-/// bin result = [0b00000001, 0b01000010, 0b00000011, 0b0000011, 0b10000101]
+/// bin result = [0b00000001, 0b01000010, 0b00000011, 0b00000011, 0b10000101]
 /// ```
 #[allow(clippy::trivially_copy_pass_by_ref)]
 #[must_use]
@@ -429,15 +438,16 @@ pub fn subtract(
     add_write(bin, args)
 }
 
-/// Creates expression that sets value to byte[] bin starting at bitOffset for bitSize and returns byte[].
-/// `BitSize` must be <= 64.
+/// Creates expression that sets value to byte[] bin starting at `bit_offset` for `bit_size` and
+/// returns byte[].
+/// `bit_size` must be <= 64.
 ///
 /// ```text
 /// bin = [0b00000001, 0b01000010, 0b00000011, 0b00000100, 0b00000101]
 /// bitOffset = 1
 /// bitSize = 8
 /// value = 127
-/// bin result = [0b00111111, 0b11000010, 0b00000011, 0b0000100, 0b00000101]
+/// bin result = [0b00111111, 0b11000010, 0b00000011, 0b00000100, 0b00000101]
 /// ```
 #[allow(clippy::trivially_copy_pass_by_ref)]
 #[must_use]
@@ -458,7 +468,7 @@ pub fn set_int(
     add_write(bin, args)
 }
 
-/// Creates expression that returns bits from byte[] bin starting at bitOffset for bitSize.
+/// Creates expression that returns bits from byte[] bin starting at `bit_offset` for `bit_size`.
 ///
 /// ```
 /// // Bin "a" bits = [0b10000000]
@@ -484,7 +494,7 @@ pub fn get(bit_offset: Expression, bit_size: Expression, bin: Expression) -> Exp
 }
 
 /// Creates expression that returns integer count of set bits from byte[] bin starting at
-/// bitOffset for bitSize.
+/// `bit_offset` for `bit_size`.
 ///
 /// ```
 /// // Bin "a" bit count <= 2
@@ -507,8 +517,9 @@ pub fn count(bit_offset: Expression, bit_size: Expression, bin: Expression) -> E
     add_read(bin, ExpType::Int, args)
 }
 
-/// Creates expression that returns integer bit offset of the first specified value bit in byte[] bin
-/// starting at bitOffset for bitSize.
+/// Creates expression that returns integer bit offset of the first specified value bit in byte[]
+/// bin
+/// starting at `bit_offset` for `bit_size`.
 ///
 /// ```
 /// // lscan(a) == 5
@@ -539,8 +550,7 @@ pub fn lscan(
 }
 
 /// Creates expression that returns integer bit offset of the last specified value bit in byte[] bin
-/// starting at bitOffset for bitSize.
-/// Example:
+/// starting at `bit_offset` for `bit_size`.
 ///
 /// ```
 /// // rscan(a) == 7
@@ -571,8 +581,8 @@ pub fn rscan(
     add_read(bin, ExpType::Int, args)
 }
 
-/// Creates expression that returns integer from byte[] bin starting at bitOffset for bitSize.
-/// Signed indicates if bits should be treated as a signed number.
+/// Creates expression that returns integer from byte[] bin starting at `bit_offset` for `bit_size`.
+/// `signed` says whether the bits are a signed number.
 ///
 /// ```
 /// // getInt(a) == 16899

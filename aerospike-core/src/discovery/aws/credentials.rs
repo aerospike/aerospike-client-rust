@@ -35,14 +35,14 @@ use super::http::{self, HttpError, Response, Url};
 use super::{sigv4, xml};
 use crate::errors::{Error, Result};
 
-/// Credentials are reloaded this long before they expire.
+/// The provider loads credentials again this long before they expire.
 pub const REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
 
 const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
 const IMDS_TOKEN_TTL: &str = "21600";
 const IMDS_CREDENTIALS: &str = "/latest/meta-data/iam/security-credentials/";
 
-/// AWS credentials used to sign requests. `Debug` shows neither the secret
+/// The AWS credentials that sign requests. `Debug` shows neither the secret
 /// nor the access key id, so that no log line carries either.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credentials {
@@ -54,7 +54,7 @@ pub struct Credentials {
 
 impl Credentials {
     /// Credentials without expiry. The session token is that of temporary
-    /// credentials and may be empty.
+    /// credentials and can be empty.
     ///
     /// # Errors
     ///
@@ -132,11 +132,11 @@ impl fmt::Debug for Credentials {
 
 /// A source of credentials that replaces the built-in chain.
 ///
-/// Called on the task that refreshes the provider, the tend task included,
-/// so it must return quickly, well within the provider's timeout; an
-/// implementation that does I/O should cache. Credentials returned with an
-/// expiry are cached until five minutes before it; without one they are used
-/// for the life of the provider.
+/// The provider calls it on the task that refreshes the provider, so it
+/// must return well within the timeout of the provider. An implementation
+/// that does I/O must cache. The provider caches credentials that have an
+/// expiry until five minutes before it. It uses credentials without an
+/// expiry for the life of the provider.
 pub type CredentialsHook = Arc<dyn Fn() -> Result<Credentials> + Send + Sync>;
 
 /// Where the chain found its credentials.

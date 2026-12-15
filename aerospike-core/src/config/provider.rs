@@ -19,21 +19,21 @@ use crate::errors::Result;
 
 /// A source of dynamic configuration.
 ///
-/// The built-in [`YamlFileProvider`](super::YamlFileProvider) reads a local file,
-/// but the trait is the extension point for other sources (HTTP endpoints, a
-/// control-plane service, etc.) — implement it and register a factory with
-/// [`register_provider`](super::register_provider) to make it reachable by URL
-/// scheme.
+/// The built-in [`YamlFileProvider`](super::YamlFileProvider) reads a local
+/// file. To use a different source (an HTTP endpoint or a control-plane
+/// service, for example), implement this trait. Register a factory with
+/// [`register_provider`](super::register_provider) to select the source by
+/// its URL scheme.
 ///
-/// A provider owns its source (path/URL/connection) and tracks whatever state it
-/// needs to detect change between loads.
+/// A provider owns its source (path, URL or connection) and keeps the state
+/// that it needs to detect a change between loads.
 #[async_trait]
 pub trait ConfigProvider: Send + Sync + std::fmt::Debug {
     /// Loads the latest configuration.
     ///
-    /// Returns `Ok(None)` when the source is unchanged since the previous load (no
-    /// work for the caller), `Ok(Some(doc))` with a fresh document otherwise.
-    /// Transient/parse problems should be surfaced as `Err` so the watcher can log
-    /// and retry on the next tick.
+    /// Returns `Ok(None)` when the source has not changed since the previous
+    /// load, and `Ok(Some(doc))` with a new document otherwise. Return `Err`
+    /// for a temporary problem or a parse problem, so that the watcher can
+    /// log it and try again at the next interval.
     async fn load(&self) -> Result<Option<ConfigDocument>>;
 }

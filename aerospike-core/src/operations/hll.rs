@@ -13,8 +13,10 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! `HyperLogLog` operations on HLL items nested in lists/maps are not currently
-//! supported by the server.
+//! `HyperLogLog` (HLL) operations for the client's `operate()` method.
+//!
+//! The server does not support HLL operations on HLL items nested in lists or
+//! maps.
 
 use std::sync::Arc;
 
@@ -27,23 +29,23 @@ use crate::Value;
 crate::flags::bit_flags! {
     /// Write flags for HLL operations, carried by [`HllPolicy`]. Combine with `|`.
     pub struct HllWriteFlags(u8);
-    /// Default. Allow create or update.
+    /// Default. Create the bin or update it.
     const DEFAULT = 0;
-    /// If the bin already exists, the operation will be denied.
-    /// If the bin does not exist, a new bin will be created.
+    /// Create the bin only when it does not exist.
+    /// When the bin exists, the server denies the operation.
     const CREATE_ONLY = 1;
-    /// If the bin already exists, the bin will be overwritten.
-    /// If the bin does not exist, the operation will be denied.
+    /// Overwrite the bin only when it exists.
+    /// When the bin does not exist, the server denies the operation.
     const UPDATE_ONLY = 2;
-    /// Do not raise error if operation is denied.
+    /// Do not raise an error when the server denies the operation.
     const NO_FAIL = 4;
-    /// Allow the resulting set to be the minimum of provided index bits.
-    /// Also, allow the usage of less precise HLL algorithms when minHash bits
-    /// of all participating sets do not match.
+    /// Allow the result to use the smallest index bit count of the given sets.
+    /// Also allow a less precise HLL algorithm when the min hash bits of the
+    /// sets do not match.
     const ALLOW_FOLD = 8;
 }
 
-/// `HllPolicy` operation policy.
+/// Policy for HLL write operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HllPolicy {
     /// The write flags.
@@ -51,7 +53,7 @@ pub struct HllPolicy {
 }
 
 impl HllPolicy {
-    /// Use the given [`HllWriteFlags`] (combine them with `|`) when performing HLL operations.
+    /// Creates a policy with the given [`HllWriteFlags`]. Combine flags with `|`.
     pub const fn new(write_flags: HllWriteFlags) -> Self {
         HllPolicy { flags: write_flags }
     }
@@ -79,17 +81,17 @@ pub(crate) enum HLLOpType {
     Describe = 55,
 }
 
-/// Creates HLL init operation.
-/// Server creates a new HLL or resets an existing HLL.
-/// Server does not return a value.
+/// Creates an HLL init operation.
+/// The server creates a new HLL or resets an existing HLL.
+/// The server does not return a value.
 #[must_use]
 pub fn init(policy: &HllPolicy, bin: impl Into<String>, index_bit_count: i64) -> Operation {
     init_with_min_hash(policy, bin, index_bit_count, -1)
 }
 
-/// Creates HLL init operation with minhash bits.
-/// Server creates a new HLL or resets an existing HLL.
-/// Server does not return a value.
+/// Creates an HLL init operation with min hash bits.
+/// The server creates a new HLL or resets an existing HLL.
+/// The server does not return a value.
 #[must_use]
 pub fn init_with_min_hash(
     policy: &HllPolicy,
@@ -114,17 +116,19 @@ pub fn init_with_min_hash(
     }
 }
 
-/// Creates HLL add operation. This operation assumes HLL bin already exists.
-/// Server adds values to the HLL set.
-/// Server returns number of entries that caused HLL to update a register.
+/// Creates an HLL add operation. The HLL bin must already exist.
+/// The server adds the values to the HLL set.
+/// The server returns the number of entries that caused the HLL to update a register.
 #[must_use]
 pub fn add(policy: &HllPolicy, bin: impl Into<String>, list: Vec<Value>) -> Operation {
     add_with_index_and_min_hash(policy, bin, list, -1, -1)
 }
 
-/// Creates HLL add operation.
-/// Server adds values to HLL set. If HLL bin does not exist, use `indexBitCount` to create HLL bin.
-/// Server returns number of entries that caused HLL to update a register.
+/// Creates an HLL add operation.
+///
+/// The server adds the values to the HLL set. If the HLL bin does not exist, the server
+/// creates it with `index_bit_count`. The server returns the number of entries that
+/// caused the HLL to update a register.
 #[must_use]
 pub fn add_with_index(
     policy: &HllPolicy,
@@ -135,10 +139,11 @@ pub fn add_with_index(
     add_with_index_and_min_hash(policy, bin, list, index_bit_count, -1)
 }
 
-/// Creates HLL add operation with minhash bits.
+/// Creates an HLL add operation with min hash bits.
 ///
-/// Server adds values to HLL set. If HLL bin does not exist, use `indexBitCount` and `minHashBitCount`
-/// to create HLL bin. Server returns number of entries that caused HLL to update a register.
+/// The server adds the values to the HLL set. If the HLL bin does not exist, the server
+/// creates it with `index_bit_count` and `min_hash_bit_count`.
+/// The server returns the number of entries that caused the HLL to update a register.
 #[must_use]
 pub fn add_with_index_and_min_hash(
     policy: &HllPolicy,
@@ -165,9 +170,9 @@ pub fn add_with_index_and_min_hash(
     }
 }
 
-/// Creates HLL set union operation.
-/// Server sets union of specified HLL objects with HLL bin.
-/// Server does not return a value.
+/// Creates an HLL set union operation.
+/// The server sets the HLL bin to the union of the given HLL objects and the bin.
+/// The server does not return a value.
 #[must_use]
 pub fn set_union(policy: &HllPolicy, bin: impl Into<String>, list: Vec<Value>) -> Operation {
     let cdt_op = CdtOperation {
@@ -186,8 +191,8 @@ pub fn set_union(policy: &HllPolicy, bin: impl Into<String>, list: Vec<Value>) -
     }
 }
 
-/// Creates HLL refresh operation.
-/// Server updates the cached count (if stale) and returns the count.
+/// Creates an HLL refresh operation.
+/// The server updates the cached count, if it is stale, and returns the count.
 #[must_use]
 pub fn refresh_count(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -203,10 +208,11 @@ pub fn refresh_count(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates HLL fold operation.
-/// Servers folds `indexBitCount` to the specified value.
-/// This can only be applied when `minHashBitCount` on the HLL bin is 0.
-/// Server does not return a value.
+/// Creates an HLL fold operation.
+///
+/// The server folds the index bit count of the HLL bin to `index_bit_count`.
+/// This is possible only when the min hash bit count of the HLL bin is 0.
+/// The server does not return a value.
 #[must_use]
 pub fn fold(bin: impl Into<String>, index_bit_count: i64) -> Operation {
     let cdt_op = CdtOperation {
@@ -222,8 +228,8 @@ pub fn fold(bin: impl Into<String>, index_bit_count: i64) -> Operation {
     }
 }
 
-/// Creates HLL getCount operation.
-/// Server returns estimated number of elements in the HLL bin.
+/// Creates an HLL count operation.
+/// The server returns the estimated number of elements in the HLL bin.
 #[must_use]
 pub fn get_count(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -239,9 +245,9 @@ pub fn get_count(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates HLL getUnion operation.
-/// Server returns an HLL object that is the union of all specified HLL objects in the list
-/// with the HLL bin.
+/// Creates an HLL union operation.
+/// The server returns an HLL object that is the union of the HLL objects in `list`
+/// and the HLL bin.
 #[must_use]
 pub fn get_union(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     let cdt_op = CdtOperation {
@@ -257,9 +263,9 @@ pub fn get_union(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     }
 }
 
-/// Creates HLL `get_union_count` operation.
-/// Server returns estimated number of elements that would be contained by the union of these
-/// HLL objects.
+/// Creates an HLL union count operation.
+/// The server returns the estimated number of elements in the union of the HLL objects in
+/// `list` and the HLL bin.
 #[must_use]
 pub fn get_union_count(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     let cdt_op = CdtOperation {
@@ -275,9 +281,9 @@ pub fn get_union_count(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     }
 }
 
-/// Creates HLL `get_intersect_count` operation.
-/// Server returns estimated number of elements that would be contained by the intersection of
-/// these HLL objects.
+/// Creates an HLL intersect count operation.
+/// The server returns the estimated number of elements in the intersection of the HLL objects
+/// in `list` and the HLL bin.
 #[must_use]
 pub fn get_intersect_count(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     let cdt_op = CdtOperation {
@@ -293,8 +299,9 @@ pub fn get_intersect_count(bin: impl Into<String>, list: Vec<Value>) -> Operatio
     }
 }
 
-/// Creates HLL getSimilarity operation.
-/// Server returns estimated similarity of these HLL objects. Return type is a double.
+/// Creates an HLL similarity operation.
+/// The server returns the estimated similarity of the HLL objects in `list` and the HLL bin,
+/// as a float.
 #[must_use]
 pub fn get_similarity(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     let cdt_op = CdtOperation {
@@ -310,9 +317,9 @@ pub fn get_similarity(bin: impl Into<String>, list: Vec<Value>) -> Operation {
     }
 }
 
-/// Creates HLL describe operation.
-/// Server returns `indexBitCount` and `minHashBitCount` used to create HLL bin in a list of longs.
-/// The list size is 2.
+/// Creates an HLL describe operation.
+/// The server returns a list of two integers: the index bit count and the min hash bit count
+/// of the HLL bin.
 #[must_use]
 pub fn describe(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {

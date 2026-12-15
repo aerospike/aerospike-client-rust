@@ -15,17 +15,17 @@
 
 use std::fmt;
 
-/// Underlying data type of secondary index.
+/// The data type of a secondary index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexType {
     /// Numeric index.
     ///
-    /// Use for servers older than 8.2.0. From 8.2.0 on, prefer
-    /// [`Integer`](Self::Integer); `Numeric` is still accepted there.
+    /// Use it for servers older than 8.2.0. From 8.2.0 on, use
+    /// [`Integer`](Self::Integer). Server 8.2.0 still accepts `Numeric`.
     Numeric,
 
     /// Integer index. Requires server 8.2.0+, which a node reports through
-    /// `Version::supports_integer_index`; older servers reject it. Use
+    /// `Version::supports_integer_index`. An older server refuses it. Use
     /// [`Numeric`](Self::Numeric) for servers older than 8.2.0.
     Integer,
 
@@ -38,10 +38,9 @@ pub enum IndexType {
     /// Blob (byte-array) index. Requires server 7.0+, which a node reports
     /// through `Version::supports_blob_index`.
     ///
-    /// Indexes bins holding [`Value::Blob`](crate::Value::Blob), which
-    /// [`Filter::equal`](crate::query::Filter::equal) already accepts as
-    /// `Vec<u8>` or `&[u8]`; without this variant such a filter had no index
-    /// that could serve it.
+    /// It indexes bins that hold [`Value::Blob`](crate::Value::Blob).
+    /// [`Filter::equal`](crate::query::Filter::equal) accepts such a value
+    /// as `Vec<u8>` or `&[u8]`.
     Blob,
 }
 
@@ -60,11 +59,11 @@ pub enum CollectionIndexType {
     /// Index map values.
     MapValues,
 
-    /// A set index: record presence per set, with no bin, type, context or
+    /// A set index: the records of a set, with no bin, type, context or
     /// expression. Requires server 8.1.2+, which a node reports through
-    /// `Version::supports_set_index`. Created with
-    /// [`Client::create_set_index`](crate::Client::create_set_index); the
-    /// bin- and expression-based constructors reject it.
+    /// `Version::supports_set_index`. Create it with
+    /// [`Client::create_set_index`](crate::Client::create_set_index). The
+    /// index calls that take a bin or an expression refuse it.
     Set,
 }
 

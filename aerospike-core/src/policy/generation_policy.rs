@@ -14,18 +14,19 @@
 // the License.
 //
 
-/// `GenerationPolicy` determines how to handle record writes based on record generation.
+/// `GenerationPolicy` says how a write uses the generation of the record.
 #[derive(Debug, PartialEq, Eq, Clone, Default, Copy)]
 pub enum GenerationPolicy {
-    /// None means: Do not use record generation to restrict writes.
+    /// The generation does not restrict the write.
     #[default]
     None = 0,
 
-    /// `ExpectGenEqual` means: Update/delete record if expected generation is equal to server
-    /// generation. Otherwise, fail.
+    /// Update or delete the record if the expected generation is equal to
+    /// the generation on the server. Otherwise the write fails.
     ExpectGenEqual = 1,
 
-    /// `ExpectGenGreater` means: Update/delete record if expected generation greater than the server
-    /// generation. Otherwise, fail. This is useful for restore after backup.
+    /// Update or delete the record if the expected generation is greater
+    /// than the generation on the server. Otherwise the write fails. Use it
+    /// to restore records after a backup.
     ExpectGenGreater = 2,
 }

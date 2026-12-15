@@ -55,24 +55,27 @@ pub struct BatchRecordIndex {
 /// Policy for a single batch read operation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchReadPolicy {
-    /// `read_touch_ttl` determines how record TTL (time to live) is affected on reads. When enabled, the server can
-    /// efficiently operate as a read-based LRU cache where the least recently used records are expired.
-    /// The value is expressed as a percentage of the TTL sent on the most recent write such that a read
-    /// within this interval of the record’s end of life will generate a touch.
+    /// Whether a read resets the TTL (time to live) of the record. With
+    /// this set, the server can work as a read-based LRU cache, where the
+    /// records read least recently expire first. The value is a percentage
+    /// of the TTL of the most recent write. A read in that last part of
+    /// the life of the record makes the server touch the record.
     ///
-    /// For example, if the most recent write had a TTL of 10 hours and `read_touch_ttl` is set to
-    /// 80, the next read within 8 hours of the record's end of life (equivalent to 2 hours after the most
-    /// recent write) will result in a touch, resetting the TTL to another 10 hours.
+    /// For example, the most recent write had a TTL of 10 hours and
+    /// `read_touch_ttl` is 80. A read in the last 8 hours of the life of the
+    /// record (2 hours or more after the write) resets the TTL to 10 hours.
     ///
     /// Supported in server v8+.
     ///
     /// Default: `ReadTouchTtl::ServerDefault`
     pub read_touch_ttl: ReadTouchTtl,
 
-    /// Filter Expression is the optional expression filter. If filter Expression exists and evaluates to false, the specific batch key
-    /// request is not performed and BatchRecord.ResultCode is set to `ResultCode::FILTERED_OUT`.
+    /// Optional filter expression for this row. When the expression is
+    /// false for the record, the server does not run the row, and the row
+    /// fails with `ResultCode::FilteredOut`. When `None`, the row uses the
+    /// filter expression of the batch policy.
     ///
-    /// Default: None
+    /// Default: `None`
     pub filter_expression: Option<Expression>,
 }
 
@@ -108,42 +111,50 @@ impl BatchReadPolicy {
 /// Policy for a single batch write operation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchWritePolicy {
-    /// `RecordExistsAction` qualifies how to handle writes where the record already exists.
+    /// What the write does when the record already exists.
     pub record_exists_action: RecordExistsAction,
 
-    /// `GenerationPolicy` qualifies how to handle record writes based on record generation.
-    /// The default (NONE) indicates that the generation is not used to restrict writes.
+    /// How the server uses the record generation to accept or refuse the
+    /// write. The default, `GenerationPolicy::None`, does not use the
+    /// generation.
     pub generation_policy: GenerationPolicy,
 
-    /// Desired consistency guarantee when committing a transaction on the server. The default
-    /// (`COMMIT_ALL`) indicates that the server should wait for master and all replica commits to
-    /// be successful before returning success to the client.
+    /// The consistency guarantee for the commit of the write on the server.
+    /// With the default, `CommitLevel::CommitAll`, the server waits for the
+    /// master and all replicas to commit before it answers.
     pub commit_level: CommitLevel,
 
-    /// Generation determines expected generation.
-    /// Generation is the number of times a record has been
-    /// modified (including creation) on the server.
-    /// If a write operation is creating a record, the expected generation would be 0.
+    /// The expected generation of the record. The generation is the number
+    /// of times the server has modified the record, creation included. For
+    /// a write that creates a record, the expected generation is 0.
+    /// A batch row carries the generation in 16 bits: the client refuses a
+    /// value above 65535 with `InvalidArgument`.
     pub generation: u32,
 
-    /// Expiration determines record expiration in seconds. Also known as TTL (Time-To-Live).
-    /// Seconds record will live before being removed by the server.
+    /// The expiration of the record, also known as TTL (time to live): the
+    /// seconds the record lives before the server removes it.
     pub expiration: Expiration,
 
-    /// Send user defined key in addition to hash digest on a record put.
-    /// The default is to not send the user defined key.
+    /// Whether the client sends the user key in addition to the digest, so
+    /// that the server stores it with the record. Default: `false`.
     pub send_key: bool,
 
-    /// If the transaction results in a record deletion, leave a tombstone for the record. This
-    /// prevents deleted records from reappearing after node failures. Valid for Aerospike Server
-    /// Enterprise Edition 3.10+ only.
+    /// Whether a delete leaves a tombstone for the record. A tombstone
+    /// prevents a deleted record from coming back after a node failure.
+    /// Aerospike Server Enterprise Edition 3.10+ only.
     pub durable_delete: bool,
 
-    /// If true, the MRT monitor record will only be written if the record is locked.
+    /// Applies the write only when the transaction has not locked the record
+    /// yet. When the transaction already holds the lock, the server refuses the
+    /// write with [`ResultCode::MrtAlreadyLocked`](crate::ResultCode::MrtAlreadyLocked).
+    /// Use it to try a write that is not idempotent again without an abort of
+    /// the transaction.
+    ///
     /// Default: false
     pub on_locking_only: bool,
 
-    /// Optional Filter Expression
+    /// Optional filter expression for this row. When `None`, the row uses
+    /// the filter expression of the batch policy.
     pub filter_expression: Option<Expression>,
 }
 
@@ -194,34 +205,37 @@ impl BatchWritePolicy {
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 /// Policy for a single batch delete operation.
 pub struct BatchDeletePolicy {
-    /// `GenerationPolicy` qualifies how to handle record writes based on record generation.
-    /// The default (NONE) indicates that the generation is not used to restrict writes.
+    /// How the server uses the record generation to accept or refuse the
+    /// write. The default, `GenerationPolicy::None`, does not use the
+    /// generation.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub generation_policy: GenerationPolicy,
 
-    /// Desired consistency guarantee when committing a transaction on the server. The default
-    /// (`COMMIT_ALL`) indicates that the server should wait for master and all replica commits to
-    /// be successful before returning success to the client.
+    /// The consistency guarantee for the commit of the write on the server.
+    /// With the default, `CommitLevel::CommitAll`, the server waits for the
+    /// master and all replicas to commit before it answers.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub commit_level: CommitLevel,
 
-    /// Generation determines expected generation.
-    /// Generation is the number of times a record has been
-    /// modified (including creation) on the server.
-    /// If a write operation is creating a record, the expected generation would be 0.
+    /// The expected generation of the record. The generation is the number
+    /// of times the server has modified the record, creation included. For
+    /// a write that creates a record, the expected generation is 0.
+    /// A batch row carries the generation in 16 bits: the client refuses a
+    /// value above 65535 with `InvalidArgument`.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub generation: u32,
 
-    /// Send user defined key in addition to hash digest on a record put.
-    /// The default is to not send the user defined key.
+    /// Whether the client sends the user key in addition to the digest, so
+    /// that the server stores it with the record. Default: `false`.
     pub send_key: bool,
 
-    /// If the transaction results in a record deletion, leave a tombstone for the record. This
-    /// prevents deleted records from reappearing after node failures. Valid for Aerospike Server
-    /// Enterprise Edition 3.10+ only.
+    /// Whether a delete leaves a tombstone for the record. A tombstone
+    /// prevents a deleted record from coming back after a node failure.
+    /// Aerospike Server Enterprise Edition 3.10+ only.
     pub durable_delete: bool,
 
-    /// Optional Filter Expression
+    /// Optional filter expression for this row. When `None`, the row uses
+    /// the filter expression of the batch policy.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub filter_expression: Option<Expression>,
 }
@@ -260,36 +274,42 @@ impl BatchDeletePolicy {
     }
 }
 
-/// Policy for a single batch udf operation.
+/// Policy for a single batch UDF operation.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct BatchUdfPolicy {
-    /// Desired consistency guarantee when committing a transaction on the server. The default
-    /// (`CommitAll`) indicates that the server should wait for master and all replica commits to
-    /// be successful before returning success to the client.
+    /// The consistency guarantee for the commit of the write on the server.
+    /// With the default, `CommitLevel::CommitAll`, the server waits for the
+    /// master and all replicas to commit before it answers.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub commit_level: CommitLevel,
 
-    /// Expiration determines record expiration in seconds. Also known as TTL (Time-To-Live).
-    /// Seconds record will live before being removed by the server.
+    /// The expiration of the record, also known as TTL (time to live): the
+    /// seconds the record lives before the server removes it.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub expiration: Expiration,
 
-    /// Send user defined key in addition to hash digest on a record put.
-    /// The default is to not send the user defined key.
+    /// Whether the client sends the user key in addition to the digest, so
+    /// that the server stores it with the record. Default: `false`.
     pub send_key: bool,
 
-    /// If the transaction results in a record deletion, leave a tombstone for the record. This
-    /// prevents deleted records from reappearing after node failures. Valid for Aerospike Server
-    /// Enterprise Edition 3.10+ only.
+    /// Whether a delete leaves a tombstone for the record. A tombstone
+    /// prevents a deleted record from coming back after a node failure.
+    /// Aerospike Server Enterprise Edition 3.10+ only.
     pub durable_delete: bool,
 
-    /// If true, the MRT monitor record will only be written if the record is locked.
+    /// Applies the write only when the transaction has not locked the record
+    /// yet. When the transaction already holds the lock, the server refuses the
+    /// write with [`ResultCode::MrtAlreadyLocked`](crate::ResultCode::MrtAlreadyLocked).
+    /// Use it to try a write that is not idempotent again without an abort of
+    /// the transaction.
+    ///
     /// Default: false
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub on_locking_only: bool,
 
-    /// Optional Filter Expression
+    /// Optional filter expression for this row. When `None`, the row uses
+    /// the filter expression of the batch policy.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub filter_expression: Option<Expression>,
 }
@@ -338,8 +358,9 @@ impl BatchUdfPolicy {
 /// outcome through [`record`](Self::record), [`take_record`](Self::take_record),
 /// [`result_code`](Self::result_code), [`in_doubt`](Self::in_doubt) or the
 /// whole [`batch_record`](Self::batch_record) (by value:
-/// [`into_batch_record`](Self::into_batch_record)). What the row does, and the
-/// policy it does it with, are fixed at construction and not inspectable.
+/// [`into_batch_record`](Self::into_batch_record)). The operation of a row
+/// and its policy are fixed at construction, and the caller cannot read them
+/// back.
 #[derive(Clone, Debug)]
 pub struct BatchOperation {
     pub(crate) br: BatchRecord,
@@ -397,11 +418,12 @@ impl BatchOperation {
 
     /// Creates a batch read with multiple operations.
     ///
-    /// The list is shared, not copied: build one `Arc<[Operation]>` and pass a
-    /// clone of it for every key that runs the same operations. The rows then
-    /// hold one list between them, and the wire encoder tells they repeat by
-    /// comparing pointers instead of contents. A `Vec`, an array or a slice is
-    /// accepted too, at the cost of one copy per row.
+    /// The rows share the list and do not copy it. Build one
+    /// `Arc<[Operation]>` and pass a clone of it for every key that runs the
+    /// same operations. The rows then hold one list, and the wire encoder
+    /// compares pointers, not contents, to find the rows that repeat. A
+    /// `Vec`, an array or a slice also works, at the cost of one copy per
+    /// row.
     pub fn read_ops(
         policy: &BatchReadPolicy,
         key: Key,
@@ -419,7 +441,7 @@ impl BatchOperation {
 
     /// Creates a batch write with multiple operations.
     ///
-    /// The list is shared, not copied; see [`Self::read_ops`].
+    /// The rows share the list and do not copy it. See [`Self::read_ops`].
     pub fn write(
         policy: &BatchWritePolicy,
         key: Key,
@@ -727,34 +749,35 @@ fn same_ops(a: &Arc<[Operation]>, b: &Arc<[Operation]>) -> bool {
 }
 
 impl BatchOperation {
-    /// The parsed record for this operation, if the call found one.
+    /// The record that the call returned for this operation, if any.
     pub const fn record(&self) -> Option<&Record> {
         self.batch_record().record.as_ref()
     }
 
-    /// Moves the parsed record out of this operation, leaving `None`.
+    /// Moves the record out of this operation and leaves `None`.
     pub const fn take_record(&mut self) -> Option<Record> {
         self.record_mut().record.take()
     }
 
-    /// The per-key result code, `None` if the operation was never executed.
-    /// See [`BatchRecord::result_code`].
+    /// The result code of this row. `None` when the client has not run the
+    /// operation. See [`BatchRecord::result_code`].
     pub fn result_code(&self) -> Option<ResultCode> {
         self.batch_record().result_code()
     }
 
-    /// Whether a write may have been applied despite an error.
+    /// Whether the server may have applied the write although the row
+    /// failed.
     pub fn in_doubt(&self) -> bool {
         self.batch_record().in_doubt()
     }
 
-    /// The failure behind this row, see [`BatchRecord::error`].
+    /// The failure of this row. See [`BatchRecord::error`].
     #[must_use]
     pub const fn error(&self) -> Option<&Error> {
         self.batch_record().error()
     }
 
-    /// The node behind this row's outcome, see [`BatchRecord::node`].
+    /// The node that gave this row its outcome. See [`BatchRecord::node`].
     #[must_use]
     pub fn node(&self) -> Option<&str> {
         self.batch_record().node()
@@ -785,16 +808,15 @@ impl BatchOperation {
         }
     }
 
-    /// The operation's batch record: its key, and after execution its
-    /// result. Borrowed — the record lives inside the operation.
+    /// The batch record of the operation: its key and, after the call, its
+    /// result. The operation owns the record, and this borrows it.
     pub const fn batch_record(&self) -> &BatchRecord {
         &self.br
     }
 
     /// Consumes the operation and returns its batch record: the key and,
-    /// after execution, the result. Moving the row out this way costs no
-    /// allocation, where cloning [`batch_record`](Self::batch_record) copies
-    /// the key and any record.
+    /// after the call, the result. This move allocates nothing. A clone of
+    /// [`batch_record`](Self::batch_record) copies the key and the record.
     #[must_use]
     pub fn into_batch_record(self) -> BatchRecord {
         self.br

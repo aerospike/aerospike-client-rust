@@ -15,18 +15,18 @@
 
 //! The Aerospike client for Rust.
 //!
-//! This crate is a thin facade: it re-exports one of two client
-//! implementations, chosen by feature, so application code names a single
-//! dependency and one set of types.
+//! This crate is a thin facade. It re-exports one of two client
+//! implementations, which a feature selects. Application code therefore
+//! names one dependency and one set of types.
 //!
 //! | feature | client | methods |
 //! |---|---|---|
 //! | `async` (default) | `aerospike-core` | `async fn`, awaited on your runtime |
 //! | `sync` | `aerospike-sync` | blocking, on a runtime the client owns |
 //!
-//! The two are mutually exclusive — enabling both, or neither, is a compile
-//! error rather than a surprise at run time. A runtime feature is also
-//! required: `rt-tokio` (which `tls` needs) or `rt-async-std`.
+//! The two features are mutually exclusive. A build with both, or with
+//! neither, is a compile error. A runtime feature is also required:
+//! `rt-tokio` (which `tls` needs) or `rt-async-std`.
 //!
 //! ```no_run
 //! use aerospike::{as_bin, as_key, Bins, Client, ClientPolicy, ReadPolicy, WritePolicy};
@@ -42,9 +42,9 @@
 //! # }
 //! ```
 //!
-//! Start at [`Client`] for the command surface, [`ClientPolicy`] for cluster
-//! and connection settings, and the `operations` and `expressions` modules for
-//! server-side work on records.
+//! Start at [`Client`] for the commands and at [`ClientPolicy`] for the
+//! cluster and connection settings. The `operations` and `expressions`
+//! modules build the work that the server does on a record.
 #![warn(missing_docs)]
 
 #[cfg(all(not(feature = "async"), not(feature = "sync")))]

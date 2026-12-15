@@ -23,18 +23,21 @@ use std::sync::{Arc, LazyLock, Mutex};
 use super::provider::ConfigProvider;
 use super::yaml::YamlFileProvider;
 
-/// Environment variable that enables dynamic configuration for
+/// The environment variable that enables dynamic configuration for
 /// [`Client::new`](crate::Client::new).
 ///
-/// Holds a `scheme://path` DSN, e.g. `file:///etc/aerospike/config.yaml`. When
-/// unset/empty, dynamic config is off unless a provider is injected via
+/// It holds a `scheme://path` DSN, for example
+/// `file:///etc/aerospike/config.yaml`. A value without a scheme is a file
+/// path. When the variable is not set or is empty, dynamic configuration is
+/// off, unless you give a provider to
 /// [`Client::new_with_config`](crate::Client::new_with_config).
 pub const CONFIG_URL_ENV: &str = "AEROSPIKE_CLIENT_CONFIG_URL";
 
 /// Scheme assumed when a DSN has no `scheme://` prefix (a bare file path).
 const DEFAULT_SCHEME: &str = "file://";
 
-/// Builds a [`ConfigProvider`] for a given DSN path. Registered per URL scheme.
+/// Builds a [`ConfigProvider`] from the path of a DSN. Register one for each
+/// URL scheme.
 pub type ProviderFactory = Box<dyn Fn(&str) -> Arc<dyn ConfigProvider> + Send + Sync>;
 
 static REGISTRY: LazyLock<Mutex<HashMap<String, ProviderFactory>>> = LazyLock::new(|| {
@@ -49,9 +52,9 @@ static REGISTRY: LazyLock<Mutex<HashMap<String, ProviderFactory>>> = LazyLock::n
 
 /// Registers a provider factory for a URL `scheme`.
 ///
-/// The scheme includes the trailing `://`, e.g. `"http://"`. Replaces any
-/// existing factory for that scheme. This is how additional config sources are
-/// wired into the env-var path.
+/// The scheme includes the `://` at its end, for example `"http://"`. The
+/// factory replaces a factory already registered for that scheme. The
+/// [`CONFIG_URL_ENV`] variable can then select the new source.
 pub fn register_provider(scheme: &str, factory: ProviderFactory) {
     lock(&REGISTRY).insert(scheme.to_string(), factory);
 }

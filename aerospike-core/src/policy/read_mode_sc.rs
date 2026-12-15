@@ -13,25 +13,29 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-/// `ReadModeSc` is the read policy for SC (strong consistency) namespaces.
-/// Determines SC read consistency options.
+/// `ReadModeSc` is the read consistency for SC (strong consistency)
+/// namespaces.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
 pub enum ReadModeSc {
-    /// Ensures this client will only see an increasing sequence of record versions.
-    /// Client only reads from master. This is the default.
+    /// This client sees only an increasing sequence of record versions. The
+    /// client reads only from the master, whatever the `replica` of the
+    /// policy. This is the default.
     #[default]
     Session = 0,
 
-    /// Ensures all clients will only see an increasing sequence of record versions.
-    /// Client only reads from master.
+    /// All clients see only an increasing sequence of record versions. The
+    /// client selects the node by the `replica` of the policy, and uses
+    /// `Replica::Sequence` in place of `Replica::PreferRack`.
     Linearize = 1,
 
-    /// The client may read from master or any full (non-migrating) replica.
-    /// Increasing sequence of record versions is not guaranteed.
+    /// The client can read from the master or from any full replica (one
+    /// that does not migrate). An increasing sequence of record versions is
+    /// not guaranteed.
     AllowReplica = 2,
 
-    /// The client may read from master or any full (non-migrating) replica or from unavailable
-    /// partitions. Increasing sequence of record versions is not guaranteed.
+    /// The client can read from the master, from any full replica (one that
+    /// does not migrate) or from unavailable partitions. An increasing
+    /// sequence of record versions is not guaranteed.
     AllowUnavailable = 3,
 }
 

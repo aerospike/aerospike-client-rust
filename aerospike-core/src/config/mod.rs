@@ -14,20 +14,22 @@
 
 //! Dynamic configuration.
 //!
-//! Loads policy overrides from a pluggable [`ConfigProvider`] (a YAML file out of
-//! the box) and applies them to client policies at runtime. The config document
-//! has a `static` section (applied once, at client construction) and a `dynamic`
-//! section (re-applied every refresh).
+//! The client loads policy overrides from a [`ConfigProvider`] and applies
+//! them to the client policies at runtime. The built-in provider reads a YAML
+//! file. The configuration document has a `static` section, which the client
+//! applies once when it is built, and a `dynamic` section, which the client
+//! applies again at each refresh.
 //!
-//! Enable the `dynamic-config` cargo feature, then either inject a provider with
-//! [`Client::new_with_config`](crate::Client::new_with_config) or set the
-//! [`AEROSPIKE_CLIENT_CONFIG_URL`](registry::CONFIG_URL_ENV) environment variable
-//! (e.g. `file:///etc/aerospike/config.yaml`) and use
+//! Enable the `dynamic-config` cargo feature. Then give a provider to
+//! [`Client::new_with_config`](crate::Client::new_with_config), or set the
+//! [`AEROSPIKE_CLIENT_CONFIG_URL`](CONFIG_URL_ENV) environment variable
+//! (for example `file:///etc/aerospike/config.yaml`) and use
 //! [`Client::new`](crate::Client::new).
 //!
-//! Config keys and value units match the cross-client Aerospike config spec, so a
-//! single file can be shared across Aerospike clients. Sections or keys that
-//! this client does not (yet) support are ignored, not errors.
+//! The keys and the units of the values agree with the configuration
+//! specification that all Aerospike clients share, so the clients can use
+//! one file. The client ignores the sections and keys that it does not
+//! support. They are not errors.
 
 mod discovery;
 mod dyn_config;
@@ -65,35 +67,39 @@ pub(crate) const fn secs_to_ms(secs: u32) -> u32 {
     secs.saturating_mul(1000)
 }
 
-/// Top-level dynamic-configuration document, as deserialized from a source.
+/// The top level of a dynamic-configuration document, as read from a source.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct ConfigDocument {
-    /// Schema version string. Providers require it to be present before applying.
+    /// The schema version. The built-in provider refuses a document without
+    /// it.
     pub version: Option<String>,
 
-    /// Settings honored once, at client construction (cannot take effect at runtime).
+    /// The settings that the client applies once, when it is built. They
+    /// cannot change at runtime.
     #[serde(rename = "static")]
     pub static_config: Option<StaticConfig>,
 
-    /// Settings re-applied to client policies on every refresh.
+    /// The settings that the client applies to its policies at each refresh.
     pub dynamic: Option<DynamicConfig>,
 }
 
 /// The `static` section. Only client-level fields can be static.
 #[derive(Debug, Default, Clone)]
 pub struct StaticConfig {
-    /// Static client-policy overrides (connection pool sizing, config interval).
+    /// The static overrides of the client policy (connection pool sizes,
+    /// configuration interval).
     pub client: Option<ClientPolicyConfig>,
     /// The seed discovery and address translation keys of `static.client`
     /// (`ip_map`, `use_services_alternate`, `discovery`, `translation`).
-    /// Honored at client construction only: a reloaded file is validated but
-    /// the running cluster keeps the provider and translator it was built
-    /// with.
+    /// The client applies them only when it is built. It validates a
+    /// reloaded file, but the running cluster keeps the provider and the
+    /// translator that it was built with.
     pub client_discovery: Option<ClientDiscoveryConfig>,
 }
 
-/// `static.client` is one YAML map holding both the policy fields and the
-/// discovery keys; it is read once and split into the two structs.
+/// `static.client` is one YAML map that holds the policy fields and the
+/// discovery keys. The reader reads it once and divides it into the two
+/// structs.
 impl<'de> Deserialize<'de> for StaticConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -118,65 +124,71 @@ impl<'de> Deserialize<'de> for StaticConfig {
     }
 }
 
-/// The `dynamic` section: per-policy override groups, each re-applied on refresh.
+/// The `dynamic` section: one group of overrides for each policy. The client
+/// applies each group again at each refresh.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct DynamicConfig {
-    /// Dynamic client-policy overrides (timeouts, error rates, rack ids, …).
+    /// The dynamic overrides of the client policy (timeouts, error rates,
+    /// rack ids and others).
     pub client: Option<ClientPolicyConfig>,
-    /// Overrides for read policies (`get`, `exists`, …).
+    /// The overrides of the read policies (`get`, `exists` and others).
     pub read: Option<ReadPolicyConfig>,
-    /// Overrides for write policies (`put`, `delete`, `operate`, …).
+    /// The overrides of the write policies (`put`, `delete`, `operate` and
+    /// others).
     pub write: Option<WritePolicyConfig>,
-    /// Overrides for query policies.
+    /// The overrides of the query policies.
     pub query: Option<QueryPolicyConfig>,
-    /// Overrides for the parent batch policy (`client.batch`).
+    /// The overrides of the parent batch policy (`client.batch`).
     pub batch: Option<BatchPolicyConfig>,
-    /// Overrides for batch *read*. Carries the per-record read fields (read
-    /// modes, timeouts, replica — like [`read`](Self::read)) plus the
-    /// batch-command wire flags (`allow_inline`, `allow_inline_ssd`,
-    /// `respond_all_keys`), which are applied to the parent batch policy.
+    /// The overrides of batch *read*. It holds the read fields of each record
+    /// (read modes, timeouts, replica, as in [`read`](Self::read)) and the
+    /// batch-command flags (`allow_inline`, `allow_inline_ssd`,
+    /// `respond_all_keys`). The client applies the flags to the parent batch
+    /// policy.
     pub batch_read: Option<BatchReadSectionConfig>,
-    /// Overrides for per-record batch *write* sub-policies. Carries the same
-    /// fields as [`write`](Self::write) (timeouts, `send_key`, `durable_delete`).
+    /// The overrides of the batch *write* policy of each record. It holds the
+    /// same fields as [`write`](Self::write) (timeouts, `send_key`,
+    /// `durable_delete`).
     pub batch_write: Option<WritePolicyConfig>,
-    /// Overrides for per-record batch *delete* sub-policies (`send_key`,
+    /// The overrides of the batch *delete* policy of each record (`send_key`,
     /// `durable_delete`).
     pub batch_delete: Option<BatchDeletePolicyConfig>,
-    /// Overrides for per-record batch *UDF* sub-policies (`send_key`,
+    /// The overrides of the batch *UDF* policy of each record (`send_key`,
     /// `durable_delete`).
     pub batch_udf: Option<BatchUdfPolicyConfig>,
-    /// Overrides for the multi-record-transaction *verify* policy (applied by
-    /// `commit`). Carries the `BasePolicy` knobs (timeouts, retries, read
-    /// modes).
+    /// The overrides of the transaction *verify* policy, which `commit` uses.
+    /// It holds the `BasePolicy` fields (timeouts, retries, read modes).
     pub txn_verify: Option<TxnVerifyPolicyConfig>,
-    /// Overrides for the multi-record-transaction *roll* policy (applied by
-    /// `commit` and `abort`). Carries the `BasePolicy` knobs.
+    /// The overrides of the transaction *roll* policy, which `commit` and
+    /// `abort` use. It holds the `BasePolicy` fields.
     pub txn_roll: Option<TxnRollPolicyConfig>,
-    /// Metrics enable flag plus metrics-policy overrides.
+    /// The metrics switch and the overrides of the metrics policy.
     pub metrics: Option<MetricsConfig>,
 }
 
 /// The `dynamic.batch_read` section.
 ///
-/// The flattened read-policy keys (the same ones as `dynamic.read`) drive each
-/// batch read's per-record read policy; the three batch-command wire flags are
-/// applied to the parent batch policy.
+/// The read-policy keys are the same as in `dynamic.read`. They set the read
+/// policy of each record of a batch read. The client applies the three
+/// batch-command flags to the parent batch policy.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct BatchReadSectionConfig {
-    /// Per-record read overrides (read modes, timeouts, retries, replica).
+    /// The read overrides of each record (read modes, timeouts, retries,
+    /// replica).
     #[serde(flatten)]
     pub read: ReadPolicyConfig,
-    /// Allow the server to process the batch inline in the receiving thread.
+    /// Lets the server process the batch inline in the thread that receives
+    /// it.
     pub allow_inline: Option<bool>,
-    /// Allow inline batch processing for SSD namespaces.
+    /// Lets the server process the batch inline for SSD namespaces.
     pub allow_inline_ssd: Option<bool>,
-    /// Attempt every key regardless of prior key-specific errors.
+    /// Makes the server try every key, also after an error on an earlier key.
     pub respond_all_keys: Option<bool>,
 }
 
-/// The `dynamic.metrics` section (cross-client schema, `metrics.md` §7).
+/// The `dynamic.metrics` section. All Aerospike clients share its schema.
 ///
-/// Carries the `enabled` master switch (which is not a
+/// It holds the `enabled` switch (which is not a
 /// [`MetricsPolicy`](crate::metrics::MetricsPolicy) field), the export
 /// `labels`, and the Tier 1 `extended` block:
 ///
@@ -194,43 +206,45 @@ pub struct BatchReadSectionConfig {
 /// ```
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct MetricsConfig {
-    /// Master switch: turn metrics collection (Tier 0 and any enabled Tier 1
-    /// group) on/off. `None` leaves the current state unchanged.
+    /// Turns metrics collection on or off: Tier 0 and each enabled Tier 1
+    /// group. `None` does not change the current state.
     pub enabled: Option<bool>,
 
-    /// Custom metadata labels shipped with metrics, as a flat key/value map
-    /// (the cross-client `metrics.labels` schema). Applied as a single label
-    /// entry on the metrics policy. `None` leaves existing labels intact; an
-    /// empty map is treated the same as no labels.
+    /// The custom labels that go with the metrics, as a flat map of keys to
+    /// values (the `metrics.labels` schema that the clients share). The
+    /// client applies them as one label entry on the metrics policy. `None`
+    /// does not change the labels. An empty map gives a policy without
+    /// labels.
     pub labels: Option<std::collections::HashMap<String, String>>,
 
-    /// The Tier 1 groups. Only `operational` is implemented; an unknown
-    /// `usage` block is ignored like any other unsupported key.
+    /// The Tier 1 groups. The client supports only `operational`. It ignores
+    /// a `usage` block, as it ignores each key that it does not support.
     pub extended: Option<ExtendedMetricsConfig>,
 }
 
-/// The `dynamic.metrics.extended` block: the independently enabled Tier 1
-/// groups.
+/// The `dynamic.metrics.extended` block: the Tier 1 groups, each with its own
+/// switch.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct ExtendedMetricsConfig {
-    /// The operational group: per-command latency/bytes/result-code
-    /// instruments and connection failure / close-reason counters.
+    /// The operational group: the latency, byte and result-code instruments
+    /// of each command, and the counters of connection failures and close
+    /// reasons.
     pub operational: Option<OperationalMetricsConfig>,
 }
 
 /// The `dynamic.metrics.extended.operational` block.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct OperationalMetricsConfig {
-    /// Turn the operational group on/off
+    /// Turns the operational group on or off
     /// ([`MetricsPolicy::operational`](crate::metrics::MetricsPolicy::operational)).
-    /// `None` leaves the current setting unchanged.
+    /// `None` does not change the current setting.
     pub enabled: Option<bool>,
 
-    /// Latency-histogram overrides: shape (`latency_columns`, `latency_shift`)
-    /// and time unit (`latency_unit`, `us` / `ms`).
+    /// The overrides of the latency histograms: the shape (`latency_columns`,
+    /// `latency_shift`) and the time unit (`latency_unit`, `us` or `ms`).
     ///
-    /// Applying any of the three discards the samples already collected — the
-    /// old ones cannot share buckets with the new shape or unit.
+    /// A change to one of the three discards the collected samples, because
+    /// the old samples cannot share buckets with the new shape or unit.
     #[serde(flatten)]
     pub policy: MetricsPolicyConfig,
 }

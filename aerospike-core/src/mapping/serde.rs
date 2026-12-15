@@ -12,22 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! serde ↔ [`Value`] bridge (the `serde_json::value` analog): serialize
-//! any `T: Serialize` into a [`Value`] tree and deserialize any
-//! `T: Deserialize` back out.
+//! The bridge between serde and [`Value`], equivalent to
+//! `serde_json::value`. It serializes a `T: Serialize` into a [`Value`] tree
+//! and deserializes a `T: Deserialize` from one.
 //!
-//! This powers the `#[record(serde)]` engine
-//! of the `RecordMapper` derive and is usable standalone.
+//! The `#[record(serde)]` engine of the `RecordMapper` derive uses it. You
+//! can also use it directly.
 //!
-//! Encoding notes (differences from the bespoke derive engine — the
-//! engine choice is part of your schema, don't switch it on populated
-//! data):
-//! - `Vec<u8>` serializes as a **List of integers** (serde has no
-//!   specialization); use `serde_bytes` for [`Value::Blob`].
-//! - Enums use serde's externally-tagged representation: unit variants
-//!   become strings, data variants become single-entry maps.
-//! - `None` maps to [`Value::Nil`] (deleting the bin at write time when
-//!   used at the top level of a record).
+//! The encoding is different from that of the default derive engine in the
+//! points below. The engine is part of your schema. Do not change it on data
+//! that is already stored.
+//! - `Vec<u8>` serializes as a **list of integers**, because serde has no
+//!   specialization. Use `serde_bytes` for [`Value::Blob`].
+//! - Enums use the externally tagged representation of serde. A unit
+//!   variant becomes a string, and a variant with data becomes a map with
+//!   one entry.
+//! - `None` becomes [`Value::Nil`]. At the top level of a record, it deletes
+//!   the bin on a write.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,7 +42,7 @@ use serde::{ser, Deserialize, Serialize};
 use crate::errors::{Error, Result};
 use crate::{FloatValue, IndexMap, Value};
 
-/// Serialize `T` into a [`Value`].
+/// Serializes `T` into a [`Value`].
 ///
 /// # Errors
 /// Values the encoding cannot represent (e.g. a `u64` above
@@ -52,7 +53,7 @@ pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<Value> {
         .map_err(|e| Error::invalid_argument(e.0))
 }
 
-/// Deserialize `T` from a [`Value`].
+/// Deserializes `T` from a [`Value`].
 ///
 /// # Errors
 /// Shape or type mismatches between the value tree and `T`.
@@ -60,11 +61,12 @@ pub fn from_value<'de, T: Deserialize<'de>>(value: &'de Value) -> Result<T> {
     T::deserialize(ValueDeserializer(value)).map_err(|e| Error::invalid_argument(e.0))
 }
 
-/// Serialize a struct into record bins: `T` must encode as a map with
+/// Serializes a struct into record bins. `T` must encode as a map with
 /// string keys (a struct or a `HashMap<String, _>`).
 ///
 /// # Errors
-/// Non-map encodings and unrepresentable values.
+/// An encoding that is not a map, or a value that a [`Value`] cannot
+/// represent.
 pub fn to_bins<T: Serialize + ?Sized>(value: &T) -> Result<IndexMap<String, Value>> {
     match to_value(value)? {
         Value::HashMap(map) => map
@@ -82,7 +84,7 @@ pub fn to_bins<T: Serialize + ?Sized>(value: &T) -> Result<IndexMap<String, Valu
     }
 }
 
-/// Deserialize a struct from record bins.
+/// Deserializes a struct from record bins.
 ///
 /// # Errors
 /// Shape or type mismatches between the bins and `T`.
@@ -97,13 +99,13 @@ pub fn from_bins<T: DeserializeOwned>(bins: &IndexMap<String, Value>) -> Result<
 
 // ===== error shim ===========================================================
 
-/// The error type for the serde bridge in this module — [`to_value`],
+/// The error type of the serde bridge in this module: [`to_value`],
 /// [`from_value`], [`to_bins`] and [`from_bins`].
 ///
-/// Serde builds its own diagnostics through `ser::Error` / `de::Error`, so this
-/// is a plain carrier for the message it hands over. Nothing here corresponds to
-/// a server result code: a value that cannot be represented as a
-/// [`Value`] fails before any command is sent.
+/// Serde makes its own messages through `ser::Error` and `de::Error`, and
+/// this type only holds the message. It has no server result code, because
+/// a value that a [`Value`] cannot represent fails before the client sends
+/// a command.
 #[derive(Debug)]
 pub struct SerdeError(String);
 
