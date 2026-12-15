@@ -584,8 +584,9 @@ pub enum SeedMergePolicy {
     Merge,
     /// At initialization, as [`Merge`](Self::Merge). Afterwards the discovered
     /// seeds of each applied refresh replace the list and the static seeds are
-    /// no longer tried; an empty result keeps the previous list. For a new
-    /// cloud deployment where the static seeds only bootstrap the client.
+    /// no longer tried; an empty result leaves no seed until a later refresh
+    /// returns hosts. For a new cloud deployment where the static seeds only
+    /// bootstrap the client.
     /// YAML value: `replace`.
     Replace,
     /// Discovered seeds only; the static seeds when discovery returns none,
