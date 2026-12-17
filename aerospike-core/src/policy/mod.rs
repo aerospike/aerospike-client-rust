@@ -13,7 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Policy types encapsulate optional parameters for various client operations.
+//! Policy types hold the optional settings of the client commands.
 //!
 //! # Constructing policies
 //!
@@ -34,9 +34,9 @@
 //! # let _ = (by_mutation, by_update);
 //! ```
 //!
-//! Policies gain fields in minor releases. Both forms above keep compiling
-//! when that happens; a literal that names every field does not, and is not a
-//! supported way to build a policy.
+//! Policies get new fields in minor releases. Both forms above still compile
+//! when that occurs. A literal that names every field does not, and it is not
+//! a supported way to build a policy.
 #![allow(clippy::missing_errors_doc)]
 
 
@@ -201,34 +201,42 @@ where
     }
 }
 
-/// Defines algorithm used to determine the target node for a command. The replica algorithm only affects single record and batch commands.
+/// The algorithm that selects the node for a command. It applies to
+/// single-record commands, batch rows and the partition reads of a query or
+/// scan.
+///
+/// In a strong-consistency namespace, a read with
+/// [`ReadModeSc::Session`] always goes to the master node, and a read with
+/// [`ReadModeSc::Linearize`] uses `Sequence` in place of `PreferRack`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum Replica {
-    /// Use node containing key's master partition.
+    /// Use the node that holds the master partition of the key.
     Master,
 
-    /// Distribute reads across nodes containing key's master and replicated partitions
-    /// in round-robin fashion. Writes always use the master node.
+    /// Distribute reads over the nodes that hold the master and the replica
+    /// partitions of the key, in round-robin order. Writes always use the
+    /// master node.
     MasterProles,
 
-    /// Distribute reads across all nodes in the cluster in round-robin fashion.
-    /// This option is useful when the replication factor equals the number of nodes
-    /// in the cluster and the overhead of requesting proles is not desired.
-    /// Writes always use the master node.
+    /// Distribute reads over all the nodes of the cluster, in round-robin
+    /// order. Use this value when the replication factor equals the number
+    /// of nodes. Writes always use the master node. The client refuses this
+    /// value for a query or scan.
     Random,
 
-    /// Try node containing master partition first.
-    /// If connection fails, all commands try nodes containing replicated partitions.
-    /// If socketTimeout is reached, reads also try nodes containing replicated partitions,
-    /// but writes remain on master node.
+    /// Try the node that holds the master partition first. A retry uses the
+    /// next replica. After a client timeout, a write stays on the same node,
+    /// and so does a linearized read.
     #[default]
     Sequence,
 
-    /// Try node on the same rack as the client first. If timeout or there are no nodes on the
-    /// same rack, use SEQUENCE instead.
+    /// For a read, try a node on the same rack as the client first. When no
+    /// node on that rack is active, or after a failed try, the client uses
+    /// another replica. A write uses `Sequence`.
     ///
-    /// `ClientPolicy::rack_ids` and server rack configuration must also be set to enable
-    /// this functionality.
+    /// Set `ClientPolicy::rack_ids` and the rack configuration of the server
+    /// too. Without rack ids in the client policy, the command fails with an
+    /// invalid-argument error.
     PreferRack,
 }
 
@@ -252,96 +260,115 @@ impl<'de> serde::Deserialize<'de> for Replica {
     }
 }
 
-/// Common parameters shared by all policy types.
+/// The settings that every command policy has.
+///
+/// The defaults below are those of `BasePolicy::default()`. A policy can set
+/// other defaults: `WritePolicy` has `max_retries` 0, and `QueryPolicy` has
+/// `max_retries` 5 and `total_timeout` 0.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct BasePolicy {
-    /// Read policy for AP (availability) namespaces.
-    /// Indicates how duplicates should be consulted in a read operation.
-    /// Only makes a difference during migrations and only applicable in AP mode.
+    /// How a read consults duplicates in an AP (availability) namespace. It
+    /// has an effect only during migrations.
+    ///
+    /// Default: `ReadModeAp::One`
     pub read_mode_ap: ReadModeAp,
 
-    /// Read policy for SC (strong consistency) namespaces.
-    /// Determines SC read consistency options.
+    /// The read consistency in an SC (strong consistency) namespace.
+    ///
+    /// Default: `ReadModeSc::Session`
     pub read_mode_sc: ReadModeSc,
 
-    /// Algorithm used to pick the node a command is sent to: single-record
-    /// commands, batch rows and query partition reads. A write with
-    /// `Sequence` or `PreferRack` moves to the next replica when it is
-    /// retried, as in the Java and Go clients; `Master`, `MasterProles` and
-    /// `Random` always write to the master.
+    /// The algorithm that selects the node for a command: single-record
+    /// commands, batch rows and the partition reads of a query. A write with
+    /// `Sequence` or `PreferRack` moves to the next replica on a retry, as in
+    /// the Java and Go clients. `Master`, `MasterProles` and `Random` always
+    /// write to the master.
     ///
     /// Default: `Replica::Sequence`
     pub replica: Replica,
 
-    /// Socket idle timeout when processing a database command.
+    /// Socket idle timeout of one try, in milliseconds.
     ///
-    /// If `socket_timeout` is zero and `total_timeout` is non-zero, then `socket_timeout` will be set
-    /// to `total_timeout`. If both `socket_timeout` and `total_timeout` are non-zero and
-    /// `socket_timeout` > `total_timeout`, then `socket_timeout` will be set to `total_timeout`. If both
-    /// `socket_timeout` and `total_timeout` are zero, then there will be no socket idle limit.
+    /// The client uses the smaller of `socket_timeout` and `total_timeout`.
+    /// When one of them is zero, the client uses the other. When both are
+    /// zero, the socket has no idle limit.
     ///
-    /// If `socket_timeout` is non-zero and the socket has been idle for at least `socket_timeout`,
-    /// both `max_retries` and `total_timeout` are checked. If `max_retries` and `total_timeout` are not
-    /// exceeded, the command is retried.
+    /// When the socket is idle for this time, the client retries the command
+    /// if `max_retries` and `total_timeout` allow it.
     ///
     /// Default: 30000
     pub socket_timeout: u32,
 
-    /// Total command timeout in milliseconds.
-    /// This timeout is used to set the socket timeout and is also sent to the
-    /// server along with the command in the wire protocol. `0` means no limit.
+    /// Total command timeout in milliseconds. `0` means no limit.
+    ///
+    /// When it is not zero, the client also sends the server the smaller of
+    /// this timeout and the socket timeout, and the server can end the
+    /// command at that time.
+    ///
+    /// Each try waits for at most the socket timeout or the time left of the
+    /// call, whichever is less. The total timeout bounds every read of an
+    /// answer, also an answer that arrives in several reads. It does not
+    /// bound the stream of a query or a scan.
     ///
     /// Default: 1000
     pub total_timeout: u32,
 
-    /// Delay milliseconds after socket read timeout in an attempt to recover the socket
-    /// in the background. Processing continues on the original command and the user
-    /// is still notified at the original command timeout.
+    /// Time in milliseconds, after a socket read timeout, in which the client
+    /// tries to recover the connection in the background. The command itself
+    /// still ends at its timeout.
     ///
-    /// When a command is stopped prematurely, the socket must be drained of all incoming
-    /// data or closed to prevent unread socket data from corrupting the next command
-    /// that would use that socket.
+    /// A connection that a command leaves in the middle of an answer holds
+    /// unread data. The client must read that data or close the connection.
+    /// Otherwise the next command on the connection reads the wrong answer.
     ///
-    /// If a socket read timeout occurs and `timeout_delay` is greater than zero, the socket
-    /// will be drained until all data has been read or `timeout_delay` is reached. If all
-    /// data has been read, the socket will be placed back into the connection pool. If
-    /// `timeout_delay` is reached before the draining is complete, the socket will be closed.
+    /// When `timeout_delay` is greater than zero, the client reads the rest
+    /// of the answer for at most this time. When the whole answer arrives,
+    /// the connection goes back into the pool. When it does not, the client
+    /// closes the connection.
     ///
-    /// Many cloud providers encounter performance problems when sockets are closed by the
-    /// client when the server still has data left to write (results in socket RST packet).
-    /// If the socket is fully drained before closing, the socket RST performance penalty
-    /// can be avoided on these cloud providers.
+    /// On many cloud providers, a client that closes a connection while the
+    /// server still has data to write causes a slow path (a TCP RST packet).
+    /// A connection that the client reads to the end does not have this
+    /// cost.
     ///
-    /// The disadvantage of enabling `timeout_delay` is that extra processing is required
-    /// to drain sockets and additional connections may still be needed for command retries.
+    /// The cost of `timeout_delay` is the work to read the late answers. The
+    /// retries of the command can still need more connections. A value of
+    /// 3000 ms is a good start.
     ///
-    /// If `timeout_delay` were to be enabled, 3000ms would be a reasonable value.
+    /// The whole late answer must arrive within `timeout_delay`, not each read
+    /// of it. The client closes a connection whose late answer it cannot
+    /// read, and a connection that is dropped where no runtime runs. The
+    /// setting applies only to the command that set it, not to later
+    /// commands on the same connection.
     ///
-    /// Default: 0 (no delay, connection closed on timeout)
+    /// Default: 0 (no delay, the client closes the connection on a timeout)
     pub timeout_delay: u32,
 
-    /// `max_retries` determines maximum number of retries before aborting the current transaction.
-    /// A retry is attempted when there is a network error other than timeout.
-    /// If `max_retries` is exceeded, the abort will occur even if the timeout
-    /// has not yet been exceeded.
+    /// The maximum number of retries of a command. The client retries after
+    /// a network error or a socket timeout. When the retries are used, the
+    /// command fails, also when the total timeout has time left.
+    /// `usize::MAX` retries until the total timeout ends the command.
     ///
     /// `0` is one attempt and no retry, for every command: a single-record
-    /// command, a batch, and a query or scan, whose retries are whole rounds
-    /// over the partitions still to do. When the attempts are used up the
-    /// command fails with [`ClientResultCode::MaxRetriesExceeded`](crate::ClientResultCode::MaxRetriesExceeded).
+    /// command, a batch, and a query or scan. A retry of a query or scan is a
+    /// whole round over the partitions that are not done. When the attempts
+    /// are used, the command fails with
+    /// [`ClientResultCode::MaxRetriesExceeded`](crate::ClientResultCode::MaxRetriesExceeded).
     ///
     /// Default: 2
     pub max_retries: usize,
 
-    /// Determines how record TTL (time to live) is affected on reads. When enabled, the server can
-    /// efficiently operate as a read-based LRU cache where the least recently used records are expired.
-    /// The value is expressed as a percentage of the TTL sent on the most recent write such that a read
-    /// within this interval of the record’s end of life will generate a touch.
+    /// How a read changes the TTL (time to live) of a record. With this
+    /// setting, the server can operate as a read-based LRU cache, in which
+    /// the records that were read least recently expire first. The value is
+    /// a percentage of the TTL of the most recent write. A read in that last
+    /// part of the life of the record touches the record.
     ///
-    /// For example, if the most recent write had a TTL of 10 hours and `read_touch_ttl` is set to
-    /// 80, the next read within 8 hours of the record's end of life (equivalent to 2 hours after the most
-    /// recent write) will result in a touch, resetting the TTL to another 10 hours.
+    /// For example, the most recent write had a TTL of 10 hours and
+    /// `read_touch_ttl` is 80. The next read in the last 8 hours of the
+    /// record (2 hours or more after the write) touches the record. The
+    /// touch sets the TTL to 10 hours again.
     ///
     /// Supported in server v8+.
     ///
@@ -349,55 +376,60 @@ pub struct BasePolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub read_touch_ttl: ReadTouchTtl,
 
-    /// Milliseconds to sleep between retries if a command fails and
-    /// the timeout was not exceeded. Zero skips the sleep.
+    /// Time in milliseconds that the client sleeps before a retry. Zero
+    /// means no sleep. When the sleep is longer than the time left of the
+    /// call, the call ends at once with a timeout.
     ///
     /// Default: 0
     pub sleep_between_retries: u32,
 
-    /// Multiplying factor for exponential backoff between retries. After each
-    /// retry sleep, the interval is multiplied by this factor. A value `<= 1.0`
+    /// Factor for exponential backoff between retries. After each sleep, the
+    /// client multiplies the sleep time by this factor. A value `<= 1.0`
     /// keeps the sleep constant at [`sleep_between_retries`](field@Self::sleep_between_retries).
+    /// The sleep grows up to 60 seconds, and it is never shorter than the
+    /// sleep before it.
     ///
     /// Default: 1.0 (no backoff growth).
     pub sleep_multiplier: f64,
 
-    /// Use zlib compression on command buffers sent to the server and responses received
-    /// from the server when the buffer size is greater than [`compression_threshold`](field@Self::compression_threshold).
+    /// Use zlib compression on the commands that the client sends and on the
+    /// answers of the server. The client compresses a command larger than
+    /// [`compression_threshold`](field@Self::compression_threshold), and
+    /// sends it as it is when compression does not make it smaller.
     ///
-    /// This option will increase cpu and memory usage (for extra compressed buffers), but
-    /// decrease the size of data sent over the network.
+    /// Compression uses more CPU and memory, and sends less data over the
+    /// network.
     ///
-    /// Valid for Aerospike Server Enterprise Edition only.
+    /// Aerospike Server Enterprise Edition only.
     ///
     /// Default: false
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub use_compression: bool,
 
-    /// Minimum command buffer size, in bytes, before compression is applied.
-    /// Buffers smaller than or equal to this value are sent uncompressed
-    /// even when [`use_compression`](field@Self::use_compression) is enabled —
-    /// the per-command CPU cost of zlib outweighs the savings on small
-    /// payloads.
+    /// The command size, in bytes, above which the client compresses a
+    /// command. The client sends a command of this size or smaller as it is,
+    /// because zlib costs more CPU than it saves on a small command.
     ///
-    /// Defaults to `128`. Tune higher when most operations touch only a
-    /// few small bins, lower when most payloads are large. Setting it to
-    /// `0` makes every command go through zlib whenever `use_compression`
-    /// is on.
+    /// Set a higher value when most commands use a few small bins, and a
+    /// lower value when most commands are large. With `0`, the client
+    /// compresses every command.
     ///
-    /// No effect when [`use_compression`](field@Self::use_compression) is `false`.
+    /// It has no effect when [`use_compression`](field@Self::use_compression)
+    /// is `false`.
+    ///
+    /// Default: 128
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub compression_threshold: usize,
 
-    /// Optional expression filter applied to each record **after** the server performs the
-    /// primary operation (index lookup, scan, read, write, etc.). If the expression evaluates
-    /// to `false` for a record, that record is excluded from the results (or the write is
-    /// skipped).
+    /// Optional filter expression. The server evaluates it for each record
+    /// that the command selects. When the result is `false`, a query or scan
+    /// leaves the record out, and the server does not apply a write. A
+    /// single-record command and a batch row then fail with
+    /// `ResultCode::FilteredOut`.
     ///
-    /// This is different from [`Filter::expression`](crate::query::Filter::expression), which
-    /// selects which **expression-based secondary index** to use for a query. In contrast,
-    /// `filter_expression` is a post-filter that narrows down the records returned by any
-    /// operation.
+    /// This is not [`Filter::expression`](crate::query::Filter::expression),
+    /// which selects the **expression-based secondary index** of a query.
+    /// `filter_expression` applies to the records of any command.
     ///
     /// # Example
     ///
@@ -414,41 +446,39 @@ pub struct BasePolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub filter_expression: Option<Expression>,
 
-    /// Optional Multi-Record Transaction (MRT). All commands in the transaction
-    /// must use the same namespace.
+    /// The transaction that this command is part of, if any. All commands of
+    /// a transaction must use the same namespace.
+    ///
+    /// Default: `None`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub txn: Option<Arc<Txn>>,
 
-    /// Populate `Record.results` (positional per-op value list) on parsed
-    /// records. When `false`, the parser leaves `results` as `None`, skipping
-    /// the per-record `Vec::with_capacity` + per-bin `value.clone()` cost.
+    /// Fill `Record.results`, the list of values by position, on the record
+    /// of a read. When `false`, `results` stays `None`, and the client does
+    /// not copy each bin value into the list.
     ///
-    /// Operate-style commands (`operate`, `batch_operate`) populate
-    /// `results` regardless of this flag — calling them without positional
-    /// results would be semantically broken.
+    /// An `operate` command always fills `results`, whatever this flag says.
     ///
-    /// Default: `false`. A client built on top of this crate that wants
-    /// positional results everywhere turns it on in its own default policy;
-    /// nothing is paid for it until a caller asks.
+    /// Default: `false`
     pub populate_positional_results: bool,
 
-    /// Requests extended server-supplied error detail on failure responses.
+    /// Asks the server for more detail in the answer of a failed command.
     ///
-    /// - `0` — disabled (no error details).
-    /// - `1` — subcode only.
-    /// - `2` — subcode and message.
-    /// - `3` — subcode, message, and (on expression build-failure paths) a
-    ///   structured expression trace.
+    /// - `0`: no error detail.
+    /// - `1`: the subcode only.
+    /// - `2`: the subcode and the message.
+    /// - `3`: the subcode, the message and, when an expression fails to
+    ///   build, a structured expression trace.
     ///
-    /// When greater than zero and the server attaches a detail, it is surfaced
-    /// on the error (see [`ErrorKind::Server`](crate::ErrorKind::Server)) and via the
+    /// When the value is greater than zero and the server sends a detail, the
+    /// error holds it (see [`ErrorKind::Server`](crate::ErrorKind::Server)).
+    /// Read it with
     /// [`Error::server_error_detail`](crate::errors::Error::server_error_detail),
     /// [`Error::sub_code`](crate::errors::Error::sub_code) and
-    /// [`Error::server_message`](crate::errors::Error::server_message)
-    /// accessors. See [`crate::ServerErrorDetail`].
+    /// [`Error::server_message`](crate::errors::Error::server_message).
+    /// See [`crate::ServerErrorDetail`].
     ///
-    /// Requires Aerospike server version 8.2.0 or later; older servers ignore
-    /// the flag.
+    /// Aerospike server 8.2.0 or later. An older server ignores the setting.
     ///
     /// Default: 0
     pub error_detail_verbosity: u8,

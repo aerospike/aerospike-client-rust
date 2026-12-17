@@ -24,10 +24,10 @@ use serde::Deserialize;
 #[cfg(feature = "serialization")]
 use serde::Serialize;
 
-/// User-provided labels appended to metrics on export.
+/// Labels from the user that go with the metrics on export.
 ///
-/// Each entry is a set of `key: value` pairs. Downstream metrics aggregators
-/// use these to group/identify metrics collected by the client.
+/// Each entry is a set of `key: value` pairs. A metrics aggregator uses them
+/// to group and identify the metrics of the client.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub struct Labels(pub Vec<HashMap<String, String>>);
@@ -39,13 +39,13 @@ impl Labels {
         Labels(Vec::new())
     }
 
-    /// Creates labels from the provided non-empty maps. Empty maps are skipped.
+    /// Creates labels from `pairs`. Empty maps are left out.
     #[must_use]
     pub fn with_pairs(pairs: Vec<HashMap<String, String>>) -> Self {
         Labels(pairs.into_iter().filter(|m| !m.is_empty()).collect())
     }
 
-    /// Appends a label set.
+    /// Appends a label set. An empty set is left out.
     pub fn push(&mut self, entry: HashMap<String, String>) {
         if !entry.is_empty() {
             self.0.push(entry);
@@ -59,36 +59,37 @@ impl Labels {
     }
 }
 
-/// Resolution in which elapsed-time metrics are measured and bucketed.
+/// The resolution of the elapsed-time metrics.
 ///
-/// This is the unit of every *time* value in the latency histograms — total
-/// command latency, connection-acquire time and parse time. Size histograms
-/// (bytes sent/received) are unaffected.
+/// This is the unit of every *time* value in the latency histograms: total
+/// command latency, connection-acquire time and parse time. It does not
+/// affect the size histograms (bytes sent and received).
 ///
 /// Milliseconds with 7 columns is the default (the `learn-metrics` log
-/// format); microseconds with 24 columns gives sub-millisecond resolution.
-/// Pick one with [`MetricsPolicy::millis`] or [`MetricsPolicy::micros`].
+/// format). Microseconds with 24 columns gives a resolution below one
+/// millisecond. Select one with [`MetricsPolicy::millis`] or
+/// [`MetricsPolicy::micros`].
 ///
-/// Serialized in metrics snapshots, and read from config files, as `"us"` /
-/// `"ms"`.
+/// Metrics snapshots and config files write it as `"us"` or `"ms"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 #[cfg_attr(feature = "dynamic-config", derive(Deserialize))]
 pub enum LatencyUnit {
-    /// Microseconds. With the default shift 1 and 24 columns the buckets are
+    /// Microseconds. With the default shift 1 and 24 columns, the buckets are
     /// `<=1µs >1µs >2µs ... >4.2s`.
     #[cfg_attr(
         any(feature = "serialization", feature = "dynamic-config"),
         serde(rename = "us")
     )]
     Microseconds,
-    /// Milliseconds. The default. With 7 columns and shift 1 the buckets are
+    /// Milliseconds. The default. With 7 columns and shift 1, the buckets are
     /// `<=1ms >1ms >2ms >4ms >8ms >16ms >32ms`.
     ///
-    /// A time is recorded in whole milliseconds, rounded down: a command
-    /// that took less than 1 ms adds 0 to the sum, and the minimum, the sum
-    /// and the average of a cluster that answers within a millisecond read
-    /// 0. Use [`Microseconds`](Self::Microseconds) to see such times.
+    /// The client records a time in whole milliseconds, rounded down. A
+    /// command that took less than 1 ms adds 0 to the sum. For a cluster
+    /// that answers within a millisecond, the minimum, the sum and the
+    /// average are therefore 0. Use [`Microseconds`](Self::Microseconds) to
+    /// see such times.
     #[cfg_attr(
         any(feature = "serialization", feature = "dynamic-config"),
         serde(rename = "ms")
@@ -98,7 +99,7 @@ pub enum LatencyUnit {
 }
 
 impl LatencyUnit {
-    /// Short name used in serialized metrics and in config files.
+    /// The short name in serialized metrics and in config files.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -147,92 +148,99 @@ impl std::fmt::Display for LatencyUnit {
     }
 }
 
-/// Default number of latency histogram columns (elapsed-time range buckets),
-/// paired with the default [`LatencyUnit::Milliseconds`] (`metrics.md` §5.3).
+/// The default number of latency histogram columns (elapsed-time range
+/// buckets), for the default [`LatencyUnit::Milliseconds`].
 pub const DEFAULT_LATENCY_COLUMNS: usize = 7;
-/// Latency columns that pair with [`LatencyUnit::Milliseconds`]. Same value as
-/// [`DEFAULT_LATENCY_COLUMNS`]; used by [`MetricsPolicy::millis`].
+/// The latency columns for [`LatencyUnit::Milliseconds`]. The same value as
+/// [`DEFAULT_LATENCY_COLUMNS`]. [`MetricsPolicy::millis`] uses it.
 pub const MILLIS_LATENCY_COLUMNS: usize = DEFAULT_LATENCY_COLUMNS;
-/// Latency columns that pair with [`LatencyUnit::Microseconds`]. Used by
-/// [`MetricsPolicy::micros`].
+/// The latency columns for [`LatencyUnit::Microseconds`].
+/// [`MetricsPolicy::micros`] uses it.
 pub const MICROS_LATENCY_COLUMNS: usize = 24;
-/// Default histogram boundary spacing exponent: boundaries multiply by
-/// `2^shift`, so `1` means every power of two (`>1 >2 >4 >8 ...`).
+/// The default exponent of the histogram boundary spacing. Each boundary is
+/// the previous one multiplied by `2^shift`, so `1` gives every power of two
+/// (`>1 >2 >4 >8 ...`).
 pub const DEFAULT_LATENCY_SHIFT: u32 = 1;
 
-/// Specifies client periodic metrics configuration.
+/// The configuration of the client periodic metrics.
 ///
-/// Collection is layered in two tiers (`metrics.md` §3):
+/// Collection has two tiers:
 ///
-/// - **Tier 0 (standard)** is on whenever metrics are enabled
+/// - **Tier 0 (standard)** is on when metrics are enabled
 ///   ([`crate::Client::enable_metrics`]): pool gauges read at snapshot time,
-///   connection opened/closed counts, tend and node add/remove counts. Nothing
-///   on the command hot path.
-/// - **Tier 1 (operational)** is opt-in through
-///   [`operational`](Self::operational): per-command latency histograms,
-///   bytes, result codes, retry/error counters, connection failure and
-///   close-reason counters. Subject to the [`sampler`](Self::sampler) and the
-///   `latency_*` histogram settings, which are ignored while it is off.
+///   connection opened and closed counts, tend and node add and remove
+///   counts. None of these is on the command path.
+/// - **Tier 1 (operational)** is on when
+///   [`operational`](Self::operational) is set: per-command latency
+///   histograms, bytes, result codes, retry and error counters, connection
+///   failure and close-reason counters. The [`sampler`](Self::sampler) and
+///   the `latency_*` histogram settings apply to it. The client ignores
+///   them while it is off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct MetricsPolicy {
     /// Enables the Tier 1 **operational** group: latency histograms, bytes,
-    /// result codes, command retry/error counters and connection failure /
-    /// close-reason counters. Off, only the always-on Tier 0 instruments
-    /// (pool gauges, opened/closed, tend and node counts) are recorded.
+    /// result codes, command retry and error counters, and connection
+    /// failure and close-reason counters. When it is off, the client records
+    /// only the Tier 0 instruments (pool gauges, opened and closed counts,
+    /// tend and node counts).
     ///
-    /// In dynamic-config files this is
-    /// `dynamic.metrics.extended.operational.enabled`; the `latency_*` keys
-    /// live in the same block.
+    /// In dynamic-config files, this is
+    /// `dynamic.metrics.extended.operational.enabled`. The `latency_*` keys
+    /// are in the same block.
     ///
     /// Default: `false`.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub operational: bool,
 
-    /// Resolution in which elapsed times are measured and bucketed.
+    /// The resolution of the elapsed times.
     ///
-    /// Set in code — usually via [`MetricsPolicy::millis`] /
-    /// [`MetricsPolicy::micros`], which also pick the matching column count — or
-    /// through the config file's `dynamic.metrics.extended.operational.latency_unit`
-    /// key (`ms` / `us`), alongside `latency_columns` and `latency_shift`.
+    /// Set it in code, usually with [`MetricsPolicy::millis`] or
+    /// [`MetricsPolicy::micros`], which also select the correct column count.
+    /// Or set it with the config file key
+    /// `dynamic.metrics.extended.operational.latency_unit` (`ms` or `us`),
+    /// next to `latency_columns` and `latency_shift`.
     ///
-    /// Changing it discards the latency samples collected so far: they were
-    /// measured in the other unit and cannot share buckets with the new one.
-    /// That is the same thing a `latency_columns` change does.
+    /// A change discards the latency samples collected so far. The client
+    /// measured them in the other unit, and they cannot share buckets with
+    /// the new unit. A change of `latency_columns` does the same.
     ///
     /// Default: [`LatencyUnit::Milliseconds`].
     pub latency_unit: LatencyUnit,
 
-    /// Number of elapsed-time range buckets in latency histograms. Bucket
-    /// units are whatever [`latency_unit`](Self::latency_unit) says, so the two
-    /// have to be chosen together: 7 columns of microseconds tops out at
-    /// `>32µs` and puts nearly everything in the last bucket. The
-    /// [`millis`](Self::millis) and [`micros`](Self::micros) presets pair them
-    /// correctly.
+    /// The number of elapsed-time range buckets in the latency histograms.
+    /// [`latency_unit`](Self::latency_unit) gives the unit of the buckets, so
+    /// choose the two together. 7 columns of microseconds end at `>32µs`
+    /// and put almost every sample in the last bucket. The
+    /// [`millis`](Self::millis) and [`micros`](Self::micros) presets set
+    /// matching values.
     ///
     /// Default: 7 (`<=1ms >1ms >2ms >4ms >8ms >16ms >32ms`).
     pub latency_columns: usize,
 
-    /// Histogram boundary spacing exponent: after the `<=1` bucket every
-    /// boundary is the previous one multiplied by `2^latency_shift`. `1` is
-    /// every power of two (`>1 >2 >4 >8 ...`); `3` skips two powers at a time
-    /// (`>1 >8 >64 ...`). Same semantics as `asadm` and `asloglatency`.
-    /// Values below 1 are treated as 1.
+    /// The exponent of the histogram boundary spacing. After the `<=1`
+    /// bucket, each boundary is the previous one multiplied by
+    /// `2^latency_shift`. `1` gives every power of two (`>1 >2 >4 >8 ...`).
+    /// `3` gives every third power (`>1 >8 >64 ...`). `asadm` and
+    /// `asloglatency` use the same rule. A value below 1 counts as 1.
     ///
     /// Default: 1.
     pub latency_shift: u32,
 
-    /// User-provided labels appended to metrics on export.
+    /// Labels from the user that go with the metrics on export.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub labels: Labels,
 
-    /// Decides, per command, whether its operational metrics are recorded.
+    /// Decides, for each command, whether the client records its
+    /// operational metrics.
     ///
-    /// A [`Sampler`] whose `range == threshold` records every command; a
-    /// `threshold` of `0` ([`Sampler::never`]) records nothing; otherwise it
-    /// records a `threshold / range` fraction. The decision is made once per
-    /// user call (before any retry) and covers everything that call records.
-    /// Defaults to [`Sampler::all`].
+    /// A [`Sampler`] whose `range == threshold` records every command. A
+    /// `threshold` of `0` ([`Sampler::never`]) records nothing. Any other
+    /// sampler records a `threshold / range` fraction. The client decides
+    /// once for each user call, before any retry, and the decision covers
+    /// everything that the call records.
+    ///
+    /// Default: [`Sampler::all`].
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub sampler: Sampler,
 }
@@ -246,12 +254,12 @@ impl Default for MetricsPolicy {
 }
 
 impl MetricsPolicy {
-    /// Millisecond-resolution latency histograms with 7 columns — the
-    /// default (`metrics.md` §5.3).
+    /// Latency histograms in milliseconds with 7 columns. The default.
     ///
-    /// Buckets: `<=1ms >1ms >2ms >4ms >8ms >16ms >32ms`. Sub-millisecond
-    /// phases record `0` and land in the first bucket. The operational tier
-    /// is off; turn it on with [`with_operational`](Self::with_operational).
+    /// Buckets: `<=1ms >1ms >2ms >4ms >8ms >16ms >32ms`. A phase shorter
+    /// than a millisecond records `0` and goes in the first bucket. The
+    /// operational tier is off. Turn it on with
+    /// [`with_operational`](Self::with_operational).
     #[must_use]
     pub const fn millis() -> Self {
         MetricsPolicy {
@@ -264,7 +272,7 @@ impl MetricsPolicy {
         }
     }
 
-    /// Microsecond-resolution latency histograms with 24 columns.
+    /// Latency histograms in microseconds with 24 columns.
     ///
     /// Buckets: `<=1µs >1µs >2µs ... >4.2s`.
     #[must_use]
@@ -276,7 +284,7 @@ impl MetricsPolicy {
         }
     }
 
-    /// Creates a default policy carrying the provided labels.
+    /// Creates a default policy with the labels in `pairs`.
     #[must_use]
     pub fn default_with_labels(pairs: Vec<HashMap<String, String>>) -> Self {
         MetricsPolicy {
@@ -285,9 +293,8 @@ impl MetricsPolicy {
         }
     }
 
-    /// Returns this policy with the Tier 1 operational group turned on or
-    /// off. Chainable with the presets:
-    /// `MetricsPolicy::micros().with_operational(true)`.
+    /// Returns this policy with the Tier 1 operational group on or off. Use
+    /// it after a preset: `MetricsPolicy::micros().with_operational(true)`.
     #[must_use]
     pub const fn with_operational(mut self, on: bool) -> Self {
         self.operational = on;

@@ -17,13 +17,18 @@ use super::{BasePolicy, BatchPolicy, PolicyLike, ReadModeSc, Replica};
 #[cfg(feature = "dynamic-config")]
 use crate::policy::BatchPolicyConfig;
 
-/// Policy for the *verify* phase of a multi-record transaction — reading and
-/// checking the versions of the records that took part in the transaction
-/// before it is committed.
+/// Policy for the *verify* phase of a transaction. Before a commit, the
+/// client reads and checks the versions of the records that the transaction
+/// read.
 ///
-/// Wraps a [`BatchPolicy`]: verification is sent to the server as one batch command per
-/// node, so the batch knobs (`concurrency`, `allow_inline`, `respond_all_keys`,
-/// `replica`, read modes) all apply.
+/// It wraps a [`BatchPolicy`]. The client sends the verify as one batch
+/// command for each node, so the batch settings (`concurrency`,
+/// `allow_inline`, `respond_all_keys`, `replica`, read modes) all apply.
+///
+/// The defaults differ from `BatchPolicy::default()`: `read_mode_sc` is
+/// `Linearize`, `replica` is `Master`, `max_retries` is 5, `socket_timeout` is
+/// 3000 ms, `total_timeout` is 10000 ms and `sleep_between_retries` is
+/// 1000 ms.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct TxnVerifyPolicy {
@@ -53,10 +58,15 @@ impl PolicyLike for TxnVerifyPolicy {
     }
 }
 
-/// Policy for the *roll* phase of a multi-record transaction — rolling records
-/// forward on commit or back on abort.
+/// Policy for the *roll* phase of a transaction. The client rolls the
+/// records forward on a commit, or back on an abort.
 ///
-/// Wraps a [`BatchPolicy`]: rolling is sent as one batch command per node.
+/// It wraps a [`BatchPolicy`]. The client sends the roll as one batch command
+/// for each node.
+///
+/// The defaults differ from `BatchPolicy::default()`: `replica` is `Master`,
+/// `max_retries` is 5, `socket_timeout` is 3000 ms, `total_timeout` is
+/// 10000 ms and `sleep_between_retries` is 1000 ms.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct TxnRollPolicy {

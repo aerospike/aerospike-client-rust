@@ -17,78 +17,74 @@ use std::fmt;
 
 use crate::errors::Error;
 
-/// Default privileges defined on the server.
+/// The privileges that the server defines.
 ///
-/// The server defines this set and extends it over time. A code this client
-/// has no name for comes back as [`Unknown`](Self::Unknown) with the raw
-/// value, so a role listing from a newer server still succeeds.
+/// The server extends this set over time. A code that this client has no
+/// name for becomes [`Unknown`](Self::Unknown) with the raw value, so a role
+/// listing from a newer server still succeeds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd)]
 #[non_exhaustive]
 pub enum PrivilegeCode {
-    /// User can edit/remove other users. Global scope only.
+    /// The user can edit and remove other users. Global scope only.
     UserAdmin,
 
-    /// User can perform systems administration functions on a database that do not involve user
-    /// administration. Examples include server configuration.
-    /// Global scope only.
+    /// The user can administer the system, except for user administration.
+    /// An example is server configuration. Global scope only.
     SysAdmin,
 
-    /// User can perform UDF and SINDEX administration actions. Global scope only.
+    /// The user can administer UDFs and secondary indexes. Global scope only.
     DataAdmin,
 
-    /// User can perform user-defined function(UDF) administration actions.
-    /// Examples include create/drop UDF. Global scope only.
-    /// Requires server version 6+
+    /// The user can administer user-defined functions (UDFs), for example
+    /// create and drop a UDF. Global scope only. Requires server version 6+.
     UdfAdmin,
 
-    /// User can perform secondary index administration actions.
-    /// Examples include create/drop index. Global scope only.
-    /// Requires server version 6+.
+    /// The user can administer secondary indexes, for example create and
+    /// drop an index. Global scope only. Requires server version 6+.
     SindexAdmin,
 
-    /// User can perform backup administration actions, such as starting and
-    /// aborting a backup. Global scope only.
-    /// Requires server version 8.2.1+; until backup and restore are generally
-    /// available, a server reports it in roles only when started with
-    /// `--preview backup-restore`. Role name: `backup-admin`.
+    /// The user can administer backups, for example start and abort a
+    /// backup. Global scope only. Requires server version 8.2.1+. Until
+    /// backup and restore are generally available, a server reports it in
+    /// roles only when it starts with `--preview backup-restore`. Role name:
+    /// `backup-admin`.
     BackupAdmin,
 
-    /// User can perform restore administration actions, such as starting and
-    /// aborting a restore. Global scope only.
-    /// Server version and preview requirements as for
-    /// [`BackupAdmin`](Self::BackupAdmin). Role name: `restore-admin`.
+    /// The user can administer restores, for example start and abort a
+    /// restore. Global scope only. The server version and preview
+    /// requirements are those of [`BackupAdmin`](Self::BackupAdmin). Role
+    /// name: `restore-admin`.
     RestoreAdmin,
 
-    /// User can read data only.
+    /// The user can read data only.
     Read,
 
-    /// User can read and write data.
+    /// The user can read and write data.
     ReadWrite,
 
-    /// User can read and write data through user-defined functions.
+    /// The user can read and write data, also through user-defined
+    /// functions.
     ReadWriteUdf,
 
-    /// User can read and write data through user-defined functions.
+    /// The user can write data only.
     Write,
 
-    /// User can truncate data only.
-    /// Requires server version 6+
+    /// The user can truncate data only. Requires server version 6+.
     Truncate,
 
-    /// User can perform data masking administration actions.
-    /// Global scope only.
+    /// The user can administer data masking.
     MaskingAdmin,
 
-    /// User can read masked data only.
+    /// The user can read masked data only.
     ReadMasked,
 
-    /// User can write masked data only.
+    /// The user can write masked data only.
     WriteMasked,
 
-    /// A privilege code the server reported that this client has no name
-    /// for, with the raw value. Scoped as the server scopes it: a code below
-    /// 10 is global, one from 10 up carries a namespace and set. Never sent
-    /// back to the server by name.
+    /// A privilege code from the server that this client has no name for,
+    /// with the raw value. The scope follows the server rule: a code below
+    /// 10 is global, and a code from 10 up carries a namespace and a set.
+    /// The client never sends it to the server by name.
     Unknown(u8),
 }
 
@@ -113,23 +109,25 @@ impl fmt::Display for PrivilegeCode {
     }
 }
 
-/// Privilege determines user access granularity.
+/// One privilege of a role: a code and its scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Privilege {
-    /// Role
+    /// The privilege code.
     pub code: PrivilegeCode,
 
-    /// Namespace determines namespace scope. Apply permission to this namespace only.
-    /// If namespace is None, the privilege applies to all namespaces.
+    /// The namespace that the privilege applies to. `None` applies it to
+    /// all namespaces. A data privilege that the server returns holds an
+    /// empty string here when it applies to all namespaces.
     pub namespace: Option<String>,
 
-    /// Set name scope. Apply permission to this set within namespace only.
-    /// If set is None, the privilege applies to all sets within namespace.
+    /// The set that the privilege applies to, within the namespace. `None`
+    /// applies it to all sets of the namespace. A data privilege that the
+    /// server returns holds an empty string here when it applies to all sets.
     pub set_name: Option<String>,
 }
 
 impl Privilege {
-    /// Initialize a new privilege
+    /// Creates a privilege.
     pub const fn new(
         code: PrivilegeCode,
         namespace: Option<String>,
@@ -143,8 +141,8 @@ impl Privilege {
     }
 }
 
-/// Every code converts: one this client has no name for becomes
-/// [`PrivilegeCode::Unknown`], so this never fails.
+/// Every code converts. A code that this client has no name for becomes
+/// [`PrivilegeCode::Unknown`], so this conversion never fails.
 impl TryFrom<u8> for PrivilegeCode {
     type Error = Error;
     fn try_from(pc: u8) -> std::result::Result<Self, Self::Error> {

@@ -19,12 +19,11 @@ use crate::policy::BasePolicy;
 #[cfg(feature = "dynamic-config")]
 use crate::policy::BasePolicyConfig;
 
-/// `ReadPolicy` encapsulates parameters for transaction policy attributes
-/// used in all database operation calls.
+/// `ReadPolicy` holds the settings of the read commands.
 #[derive(Debug, Default, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct ReadPolicy {
-    /// Base policy instance
+    /// The settings that every command policy has.
     #[cfg_attr(feature = "dynamic-config", config(flatten))]
     pub base_policy: BasePolicy,
 }

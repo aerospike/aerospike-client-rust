@@ -35,7 +35,7 @@ crate::flags::bit_flags! {
     const ICASE = 2;
     /// Do not report the position of matches.
     const NOSUB = 4;
-    /// Match-any-character operators don't match a newline.
+    /// Match-any-character operators do not match a newline.
     const NEWLINE = 8;
 }
 

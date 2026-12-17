@@ -13,7 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Types and methods used for database queries and scans.
+//! Types for database queries and scans.
 #![allow(clippy::missing_errors_doc)]
 
 pub use self::filter::{EqFilterValue, Filter, RangeFilterValue};

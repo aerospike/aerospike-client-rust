@@ -20,18 +20,22 @@ const DONT_UPDATE: u32 = 0xFFFF_FFFE; // -2 as i32
 /// Record expiration, also known as time-to-live (TTL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expiration {
-    /// Set the record to expire X seconds from now.
+    /// The record expires this number of seconds from now. Three values
+    /// have a special meaning on the wire: `0` is the same as
+    /// `NamespaceDefault`, `u32::MAX` the same as `Never`, and `u32::MAX - 1`
+    /// the same as `DontUpdate`.
     Seconds(u32),
 
-    /// Set the record's expiry time using the default time-to-live (TTL) value for the namespace.
+    /// The record gets the default time-to-live (TTL) of the namespace.
     NamespaceDefault,
 
-    /// Set the record to never expire. Requires Aerospike 2 server version 2.7.2 or later or
-    /// Aerospike 3 server version 3.1.4 or later. Do not use it with older servers.
+    /// The record never expires. Requires Aerospike 2 server version 2.7.2 or
+    /// later, or Aerospike 3 server version 3.1.4 or later. Do not use it
+    /// with an older server.
     Never,
 
-    /// Do not change the record's expiry time when updating the record; requires Aerospike server
-    /// version 3.10.1 or later.
+    /// An update does not change the expiry time of the record. Requires
+    /// Aerospike server version 3.10.1 or later.
     DontUpdate,
 }
 

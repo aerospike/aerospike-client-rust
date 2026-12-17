@@ -130,10 +130,11 @@ pub fn remove_by_key_list(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that removes map items identified by key range (keyBegin inclusive, keyEnd exclusive).
+/// Creates expression that removes map items identified by key range (`key_begin` inclusive,
+/// `key_end` exclusive).
 ///
-/// If keyBegin is null, the range is less than keyEnd.
-/// If keyEnd is null, the range is greater than equal to keyBegin.
+/// If `key_begin` is `None`, the range is less than `key_end`.
+/// If `key_end` is `None`, the range is greater than or equal to `key_begin`.
 #[must_use]
 pub fn remove_by_key_range(
     return_type: MapReturnType,
@@ -186,7 +187,8 @@ pub fn remove_by_key_relative_index_range(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that removes map items nearest to key and greater by index with a count limit.
+/// Creates expression that removes map items nearest to key and greater by index with a count
+/// limit.
 ///
 /// Examples for map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -250,10 +252,11 @@ pub fn remove_by_value_list(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that removes map items identified by value range (valueBegin inclusive, valueEnd exclusive).
+/// Creates expression that removes map items identified by value range (`value_begin` inclusive,
+/// `value_end` exclusive).
 ///
-/// If valueBegin is null, the range is less than valueEnd.
-/// If valueEnd is null, the range is greater than equal to valueBegin.
+/// If `value_begin` is `None`, the range is less than `value_end`.
+/// If `value_end` is `None`, the range is greater than or equal to `value_begin`.
 #[must_use]
 pub fn remove_by_value_range(
     return_type: MapReturnType,
@@ -303,7 +306,8 @@ pub fn remove_by_value_relative_rank_range(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that removes map items nearest to value and greater by relative rank with a count limit.
+/// Creates expression that removes map items nearest to value and greater by relative rank with a
+/// count limit.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///
@@ -436,7 +440,7 @@ pub fn remove_by_rank_range_count(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that returns list size.
+/// Creates expression that returns map size.
 ///
 /// ```
 /// // Map bin "a" size > 7
@@ -456,7 +460,7 @@ pub fn size(bin: Expression, ctx: &[CdtContext]) -> Expression {
 }
 
 /// Creates expression that selects map item identified by key and returns selected data
-/// specified by returnType.
+/// specified by `return_type`.
 ///
 /// ```
 /// // Map bin "a" contains key "B"
@@ -485,11 +489,12 @@ pub fn get_by_key(
     add_read(bin, value_type, args)
 }
 
-/// Creates expression that selects map items identified by key range (keyBegin inclusive, keyEnd exclusive).
+/// Creates expression that selects map items identified by key range (`key_begin` inclusive,
+/// `key_end` exclusive).
 ///
-/// If keyBegin is null, the range is less than keyEnd.
-/// If keyEnd is null, the range is greater than equal to keyBegin.
-/// Expression returns selected data specified by returnType.
+/// If `key_begin` is `None`, the range is less than `key_end`.
+/// If `key_end` is `None`, the range is greater than or equal to `key_begin`.
+/// Expression returns selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_key_range(
     return_type: MapReturnType,
@@ -515,7 +520,8 @@ pub fn get_by_key_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map items identified by keys and returns selected data specified by returnType
+/// Creates expression that selects map items identified by keys and returns selected data
+/// specified by `return_type`.
 #[must_use]
 pub fn get_by_key_list(
     return_type: MapReturnType,
@@ -534,7 +540,7 @@ pub fn get_by_key_list(
 }
 
 /// Creates expression that selects map items nearest to key and greater by index.
-/// Expression returns selected data specified by returnType.
+/// Expression returns selected data specified by `return_type`.
 ///
 /// Examples for ordered map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -563,8 +569,9 @@ pub fn get_by_key_relative_index_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map items nearest to key and greater by index with a count limit.
-/// Expression returns selected data specified by returnType.
+/// Creates expression that selects map items nearest to key and greater by index with a count
+/// limit.
+/// Expression returns selected data specified by `return_type`.
 ///
 /// Examples for ordered map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -596,7 +603,7 @@ pub fn get_by_key_relative_index_range_count(
 }
 
 /// Creates expression that selects map items identified by value and returns selected data
-/// specified by returnType.
+/// specified by `return_type`.
 ///
 /// ```
 /// // Map bin "a" contains value "BBB"
@@ -623,12 +630,13 @@ pub fn get_by_value(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map items identified by value range (valueBegin inclusive, valueEnd exclusive).
+/// Creates expression that selects map items identified by value range (`value_begin` inclusive,
+/// `value_end` exclusive).
 ///
-/// If valueBegin is null, the range is less than valueEnd.
-/// If valueEnd is null, the range is greater than equal to valueBegin.
+/// If `value_begin` is `None`, the range is less than `value_end`.
+/// If `value_end` is `None`, the range is greater than or equal to `value_begin`.
 ///
-/// Expression returns selected data specified by returnType.
+/// Expression returns selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_value_range(
     return_type: MapReturnType,
@@ -654,7 +662,8 @@ pub fn get_by_value_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map items identified by values and returns selected data specified by returnType.
+/// Creates expression that selects map items identified by values and returns selected data
+/// specified by `return_type`.
 #[must_use]
 pub fn get_by_value_list(
     return_type: MapReturnType,
@@ -673,7 +682,7 @@ pub fn get_by_value_list(
 }
 
 /// Creates expression that selects map items nearest to value and greater by relative rank.
-/// Expression returns selected data specified by returnType.
+/// Expression returns selected data specified by `return_type`.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///
@@ -699,8 +708,9 @@ pub fn get_by_value_relative_rank_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map items nearest to value and greater by relative rank with a count limit.
-/// Expression returns selected data specified by returnType.
+/// Creates expression that selects map items nearest to value and greater by relative rank with a
+/// count limit.
+/// Expression returns selected data specified by `return_type`.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///
@@ -728,7 +738,8 @@ pub fn get_by_value_relative_rank_range_count(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map item identified by index and returns selected data specified by returnType.
+/// Creates expression that selects map item identified by index and returns selected data
+/// specified by `return_type`.
 #[must_use]
 pub fn get_by_index(
     return_type: MapReturnType,
@@ -747,8 +758,9 @@ pub fn get_by_index(
     add_read(bin, value_type, args)
 }
 
-/// Creates expression that selects map items starting at specified index to the end of map and returns selected
-/// data specified by returnType.
+/// Creates expression that selects map items starting at specified index to the end of map and
+/// returns selected
+/// data specified by `return_type`.
 #[must_use]
 pub fn get_by_index_range(
     return_type: MapReturnType,
@@ -766,8 +778,9 @@ pub fn get_by_index_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects "count" map items starting at specified index and returns selected data
-/// specified by returnType.
+/// Creates expression that selects "count" map items starting at specified index and returns
+/// selected data
+/// specified by `return_type`.
 #[must_use]
 pub fn get_by_index_range_count(
     return_type: MapReturnType,
@@ -787,7 +800,8 @@ pub fn get_by_index_range_count(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects map item identified by rank and returns selected data specified by returnType.
+/// Creates expression that selects map item identified by rank and returns selected data specified
+/// by `return_type`.
 #[must_use]
 pub fn get_by_rank(
     return_type: MapReturnType,
@@ -807,7 +821,7 @@ pub fn get_by_rank(
 }
 
 /// Creates expression that selects map items starting at specified rank to the last ranked item and
-/// returns selected data specified by returnType.
+/// returns selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_rank_range(
     return_type: MapReturnType,
@@ -825,8 +839,9 @@ pub fn get_by_rank_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects "count" map items starting at specified rank and returns selected
-/// data specified by returnType.
+/// Creates expression that selects "count" map items starting at specified rank and returns
+/// selected
+/// data specified by `return_type`.
 #[must_use]
 pub fn get_by_rank_range_count(
     return_type: MapReturnType,

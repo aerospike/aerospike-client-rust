@@ -19,62 +19,64 @@ use crate::policy::BasePolicyConfig;
 use crate::policy::{BasePolicy, Concurrency, PolicyLike};
 
 
-/// `BatchPolicy` encapsulates parameters for all batch operations.
+/// `BatchPolicy` holds the settings of a batch command.
 ///
-/// [`default()`](Self::default) is the read default (`max_retries` 2).
-/// A batch that contains writes, deletes or UDF calls should use
+/// [`default()`](Self::default) is the default for reads (`max_retries` 2).
+/// For a batch that contains writes, deletes or UDF calls, use
 /// [`write_default()`](Self::write_default), whose `max_retries` is 0.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct BatchPolicy {
-    /// Base policy instance
+    /// The settings that every command policy has.
     #[cfg_attr(feature = "dynamic-config", config(flatten))]
     pub base_policy: BasePolicy,
 
-    /// How the nodes of the batch are asked: from the task of the caller,
-    /// or from one task for each node. See [`Concurrency`]. Default: `Parallel`.
+    /// How the client asks the nodes of the batch: from the task of the
+    /// caller, or from one task for each node. See [`Concurrency`].
+    ///
+    /// Default: `Parallel`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub concurrency: Concurrency,
 
-    /// Allow batch to be processed immediately in the server's receiving thread when the server
-    /// deems it to be appropriate. If false, the batch will always be processed in separate
-    /// transaction threads.
+    /// Lets the server process the batch in the thread that receives it,
+    /// when the server finds that appropriate. If `false`, the server always
+    /// processes the batch in separate threads.
     ///
-    /// For batch exists or batch reads of smaller sized records (<= 1K per record), inline
-    /// processing will be significantly faster on "in memory" namespaces. The server disables
-    /// inline processing on disk based namespaces regardless of this policy field.
+    /// Inline processing is much faster for batch exists and for batch reads
+    /// of small records (1 KB or less for each record) on in-memory
+    /// namespaces. The server does not process a batch inline on disk-based
+    /// namespaces, whatever this field says.
     ///
-    /// Inline processing can introduce the possibility of unfairness because the server can
-    /// process the entire batch before moving onto the next command.
+    /// Inline processing can be unfair to other commands, because the server
+    /// can process the whole batch before it starts the next command.
     ///
     /// Default: true
     pub allow_inline: bool,
 
-    /// Allow batch to be processed immediately in the server's receiving thread for SSD
-    /// namespaces. If false, the batch will always be processed in separate service threads.
-    /// Server versions before 6.0 ignore this field.
+    /// Lets the server process the batch in the thread that receives it, for
+    /// SSD namespaces. If `false`, the server always processes the batch in
+    /// separate service threads. A server before 6.0 ignores this field.
     ///
-    /// Inline processing can introduce the possibility of unfairness because the server
-    /// can process the entire batch before moving onto the next command.
+    /// Inline processing can be unfair to other commands, because the server
+    /// can process the whole batch before it starts the next command.
     ///
     /// Default: false
     pub allow_inline_ssd: bool, // = false
 
-    /// Should all batch keys be attempted regardless of errors. This field is used on both
-    /// the client and server. The client handles node specific errors and the server handles
-    /// key specific errors.
+    /// Whether the server tries every key of the batch after an error of one
+    /// key.
     ///
-    /// If true, every batch key is attempted regardless of previous key specific errors.
-    /// Node specific errors such as timeouts stop keys to that node, but keys directed at
-    /// other nodes will continue to be processed.
+    /// If `true`, the server tries every key, whatever errors the keys before
+    /// it had. An error of a node, such as a timeout, stops the keys of that
+    /// node. The keys of the other nodes still run.
     ///
-    /// If false, the server will stop the batch to its node on most key specific errors.
-    /// The exceptions are `ResultCode::KeyNotFoundError` and `ResultCode::FilteredOut` which never stop the batch.
-    /// The client never stops the batch on a node specific error, whatever the
-    /// [`Concurrency`]: the keys of the other nodes are still processed.
+    /// If `false`, the server stops the batch on its node at most errors of
+    /// a key. `ResultCode::KeyNotFoundError` and `ResultCode::FilteredOut`
+    /// never stop the batch. The client never stops the batch on an error of
+    /// a node, whatever the [`Concurrency`]: the keys of the other nodes
+    /// still run.
     ///
-    /// Server versions < 6.0 do not support this field and treat this value as false
-    /// for key specific errors.
+    /// A server before 6.0 does not support this field and uses `false`.
     ///
     /// Default: true
     pub respond_all_keys: bool, //= true;
@@ -86,12 +88,12 @@ impl BatchPolicy {
         BatchPolicy::default()
     }
 
-    /// The default policy for a batch that contains writes: `max_retries` is
-    /// 0, as in the Java and Go clients, because a retried write can be
-    /// applied twice when the first attempt did reach the server. Every other
-    /// field matches [`default()`](Self::default). Pass it to
-    /// [`Client::batch`](crate::Client::batch) when any row is a write, delete
-    /// or UDF call.
+    /// The default policy for a batch that contains writes. Its `max_retries`
+    /// is 0, as in the Java and Go clients, because the server can apply a
+    /// retried write twice when the first attempt reached it. Every other
+    /// field is the same as in [`default()`](Self::default). Pass it to
+    /// [`Client::batch`](crate::Client::batch) when a row is a write, a
+    /// delete or a UDF call.
     #[must_use]
     pub fn write_default() -> Self {
         let mut policy = Self::default();
@@ -99,8 +101,8 @@ impl BatchPolicy {
         policy
     }
 
-    /// The filter expression every row of the batch is evaluated against
-    /// (`base_policy.filter_expression`).
+    /// The filter expression that the server evaluates for every row of the
+    /// batch (`base_policy.filter_expression`).
     pub const fn filter_expression(&self) -> Option<&Expression> {
         self.base_policy.filter_expression.as_ref()
     }

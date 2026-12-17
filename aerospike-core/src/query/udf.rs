@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-/// User-defined function (UDF) language
+/// The language of a user-defined function (UDF).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UdfLang {
     /// Lua embedded programming language.

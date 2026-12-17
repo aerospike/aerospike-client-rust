@@ -19,7 +19,7 @@ use crate::task::{Status, Task};
 use crate::AdminPolicy;
 use std::sync::Arc;
 
-/// Struct for querying index creation status
+/// Task that reports whether every node has removed a UDF package.
 #[derive(Debug, Clone)]
 pub struct UdfRemoveTask {
     cluster: Arc<Cluster>,
@@ -53,7 +53,7 @@ impl super::task::sealed::Sealed for UdfRemoveTask {}
 
 #[async_trait::async_trait]
 impl Task for UdfRemoveTask {
-    /// Query the status of execution across all nodes
+    /// Asks every node whether it has removed the UDF package.
     async fn query_status(&self) -> Result<Status> {
         let nodes = self.cluster.nodes();
 

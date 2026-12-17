@@ -19,7 +19,7 @@ use crate::task::{Status, Task};
 use crate::AdminPolicy;
 use std::sync::Arc;
 
-/// Struct for querying udf register status
+/// Task that reports whether every node has a registered UDF package.
 #[derive(Debug, Clone)]
 pub struct RegisterTask {
     cluster: Arc<Cluster>,
@@ -43,7 +43,7 @@ impl super::task::sealed::Sealed for RegisterTask {}
 
 #[async_trait::async_trait]
 impl Task for RegisterTask {
-    /// Query the status of index creation across all nodes
+    /// Asks every node whether it has the UDF package.
     async fn query_status(&self) -> Result<Status> {
         let nodes = self.cluster.nodes();
 

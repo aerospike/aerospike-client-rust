@@ -22,7 +22,8 @@ use crate::{Error, Result};
 use super::from_packed_bytes;
 use super::Expression;
 
-/// First element of the root `MessagePack` array: server compiles the UTF-8 AEL string.
+/// The first element of the root `MessagePack` array. It tells the server to
+/// compile the UTF-8 AEL text that follows.
 pub const SERVER_COMPILED_AEL_EXPRESSION_OP: i64 = 128;
 
 /// Writes the AEL source as a `MessagePack` **bin** — `0xc4`/`0xc5`/`0xc6` by
@@ -53,23 +54,25 @@ fn pack_ael_text(buf: &mut Option<&mut Buffer>, text: &str) -> usize {
     size
 }
 
-/// Build a filter [`Expression`] from AEL (Aerospike Expression Language) source
-/// text for the server to compile and evaluate.
+/// Builds a filter [`Expression`] from AEL (Aerospike Expression Language) source
+/// text. The server compiles and evaluates the text.
 ///
-/// The client does no parsing and no validation beyond refusing empty text: the
-/// source is framed and sent as-is, and the server rejects invalid AEL with
-/// `PARAMETER_ERROR`, reporting the parser message and the 1-based line and
+/// The client refuses empty text. It does not parse or validate the source: it
+/// frames the text and sends it unchanged. The server rejects invalid AEL with
+/// `PARAMETER_ERROR`. When the policy sets
+/// [`error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)
+/// above zero, the error also gives the parser message and the 1-based line and
 /// column of the first error.
 ///
-/// The result is a **complete, standalone filter expression**. The server accepts
-/// the AEL opcode only as the top level of the payload, so assign it directly to
-/// a policy's `filter_expression` and never nest it inside
+/// The result is a complete filter expression. The server accepts the AEL
+/// opcode only at the top level of the payload. Assign the result directly to
+/// the `filter_expression` of a policy. Do not nest it in
 /// [`and`](super::and), [`or`](super::or), [`not`](super::not) or any other
 /// expression.
 ///
-/// Requires a server that supports `EXP_AEL_COMPILE` — 8.2.0 or later, which
+/// Requires server 8.2.0 or later (`EXP_AEL_COMPILE`).
 /// [`Version::supports_server_compiled_ael`](crate::cluster::version_parser::Version::supports_server_compiled_ael)
-/// reports; older servers reject the payload.
+/// reports the support. An older server rejects the payload.
 ///
 /// # Errors
 ///
@@ -103,12 +106,11 @@ pub fn from_ael(text: &str) -> Result<Expression> {
     Ok(from_packed_bytes(std::mem::take(&mut buf.data_buffer)))
 }
 
-/// Build a filter [`Expression`] for the AEL wire form: a two-element
-/// `MessagePack` array whose first element is
-/// [`SERVER_COMPILED_AEL_EXPRESSION_OP`] and whose second is the AEL bin.
+/// Builds a filter [`Expression`] for the AEL wire form: a two-element
+/// `MessagePack` array. The first element is
+/// [`SERVER_COMPILED_AEL_EXPRESSION_OP`] and the second is the AEL bin.
 ///
-/// The earlier name for [`from_ael`], kept working; new code should use
-/// `from_ael`.
+/// This is the earlier name of [`from_ael`]. New code uses `from_ael`.
 ///
 /// # Errors
 ///

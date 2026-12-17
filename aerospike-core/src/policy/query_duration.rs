@@ -14,34 +14,41 @@
 // the License.
 //
 
-/// `QueryDuration` defines the expected query duration. The server treats the query in different ways depending on the expected duration.
+/// `QueryDuration` is the expected duration of a query. The server handles a
+/// query in different ways for different durations.
 ///
-/// This enum is ignored for aggregation queries, background queries and server versions < 6.0.
+/// Aggregation queries, background queries and servers before 6.0 ignore
+/// this value.
 #[derive(Debug, PartialEq, Eq, Clone, Default, Copy)]
 pub enum QueryDuration {
-    /// Long specifies that the query is expected to return more than 100 records per node. The server optimizes for a large record set in
-    /// the following ways:
-    //
-    /// Allow query to be run in multiple threads using the server's query threading configuration.
-    /// Do not relax read consistency for AP namespaces.
-    /// Add the query to the server's query monitor.
-    /// Do not add the overall latency to the server's latency histogram.
-    /// Do not allow server timeouts.
+    /// The query is expected to return more than 100 records for each node.
+    /// The server optimizes for a large record set:
+    ///
+    /// - It can run the query in more than one thread, as its query
+    ///   threading configuration says.
+    /// - It does not relax read consistency for AP namespaces.
+    /// - It adds the query to its query monitor.
+    /// - It does not add the overall latency to its latency histogram.
+    /// - It does not allow server timeouts.
     #[default]
     Long = 0,
 
-    /// Short specifies that the query is expected to return less than 100 records per node. The server optimizes for a small record set in
-    /// the following ways:
-    /// Always run the query in one thread and ignore the server's query threading configuration.
-    /// Allow query to be inlined directly on the server's service thread.
-    /// Relax read consistency for AP namespaces.
-    /// Do not add the query to the server's query monitor.
-    /// Add the overall latency to the server's latency histogram.
-    /// Allow server timeouts. The default server timeout for a short query is 1 second.
+    /// The query is expected to return less than 100 records for each node.
+    /// The server optimizes for a small record set:
+    ///
+    /// - It always runs the query in one thread and ignores its query
+    ///   threading configuration.
+    /// - It can run the query inline on its service thread.
+    /// - It relaxes read consistency for AP namespaces.
+    /// - It does not add the query to its query monitor.
+    /// - It adds the overall latency to its latency histogram.
+    /// - It allows server timeouts. The default server timeout of a short
+    ///   query is 1 second.
     Short = 1,
 
-    /// `LongRelaxAp` will treat query as a Long query, but relax read consistency for AP namespaces.
-    /// This value is treated exactly like Long for server versions < 7.1.
+    /// The server handles the query as a `Long` query, but relaxes read
+    /// consistency for AP namespaces. A server before 7.1 handles this value
+    /// exactly as `Long`.
     LongRelaxAp = 2,
 }
 

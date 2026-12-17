@@ -138,19 +138,20 @@ fn parse_config_attrs(attrs: &[Attribute]) -> Result<ConfigFieldAttrs, syn::Erro
     Ok(out)
 }
 
-/// Derives a `<Name>Config` companion struct for a policy struct: every retained
-/// field becomes `Option<T>`, deserializable (serde) and mergeable back onto the
-/// original via `merge_into` (dynamic fields) / `merge_static_into` (fields tagged
-/// `#[config(startup)]`).
+/// Derives a `<Name>Config` struct for a policy struct. Each field that the
+/// derive keeps becomes an `Option<T>` that serde can deserialize.
+/// `merge_into` applies the dynamic fields to the policy, and
+/// `merge_static_into` applies the fields marked `#[config(startup)]`.
 ///
 /// Field attributes:
-/// - `#[config(skip)]` — omit the field from the config.
-/// - `#[config(flatten)]` — nest the field's own `<Type>Config` (serde-flattened),
-///   so the field's keys appear inline in the parent.
-/// - `#[config(startup)]` — apply only in `merge_static_into` (honored once at
-///   construction; `static` is a reserved keyword so it can't be the attr name).
-/// - `#[config(rename = "key")]` — serde key name for the generated field.
-/// - `#[config(with = path::fn)]` — convert on merge: `target.field = fn(value)`.
+/// - `#[config(skip)]`: leave the field out of the config.
+/// - `#[config(flatten)]`: nest the `<Type>Config` of the field, flattened by
+///   serde, so that its keys appear in the parent.
+/// - `#[config(startup)]`: apply the field only in `merge_static_into`, once,
+///   when the client is constructed.
+/// - `#[config(rename = "key")]`: the serde key name of the generated field.
+/// - `#[config(with = path::fn)]`: convert on merge, as
+///   `target.field = fn(value)`.
 #[proc_macro_derive(Config, attributes(config))]
 pub fn derive_config(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -295,13 +296,15 @@ pub fn derive_config(input: TokenStream) -> TokenStream {
         }
 
         impl #impl_generics #config_name #ty_generics #where_clause {
-            /// Applies the dynamic (non-`static`) config fields onto `target`.
+            /// Applies the dynamic config fields to `target`: those not marked
+            /// `#[config(startup)]`.
             pub fn merge_into(self, target: &mut #struct_name #ty_generics) {
                 #(#dynamic_merge)*
             }
 
-            /// Applies only the `#[config(static)]` fields onto `target`. These are
-            /// honored once at client construction (they cannot take effect at runtime).
+            /// Applies only the `#[config(startup)]` fields to `target`. The
+            /// client applies these once, when it is constructed. They
+            /// cannot change while the client runs.
             pub fn merge_static_into(self, target: &mut #struct_name #ty_generics) {
                 #(#static_merge)*
             }
@@ -407,32 +410,36 @@ fn parse_record_struct_attrs(attrs: &[Attribute]) -> Result<RecordStructAttrs, s
     Ok(RecordStructAttrs { root, serde })
 }
 
-/// Derives Aerospike object mapping for a struct with named fields, in
+/// Derives the Aerospike object mapping for a struct with named fields, in
 /// one of two modes:
 ///
-/// - **Entity mode** — the struct has a `#[record(key)]` field: derives
-///   `RecordMapper` (bins ↔ struct, key extraction), making the type
-///   usable with typed datasets and object write builders.
-/// - **Value mode** — no key field: derives `ToValue`/`FromValue`,
-///   encoding the struct as a map value so it can nest inside entity
-///   fields (recursively).
+/// - **Entity mode**: the struct has a `#[record(key)]` field. The derive
+///   implements `RecordMapper`, which converts between the struct and the
+///   bins of a record and gives the user key.
+/// - **Value mode**: the struct has no key field. The derive implements
+///   `ToValue` and `FromValue`, which encode the struct as a map value. Such
+///   a struct can be a field of an entity or of another value struct.
 ///
 /// Field attributes:
-/// - `#[record(key)]` — the record's user key (entity mode, exactly
-///   one). Not stored as a bin; `id()` reads it and `from_record`
-///   recovers it from the record key (requires stored keys —
-///   `send_key`).
-/// - `#[record(bin = "name")]` — bin/map-entry name override (default:
-///   the field name; bins must be at most 15 characters).
-/// - `#[record(generation)]` — populated with the record generation on
-///   reads, never written (entity mode only; field type must be `u32`).
-/// - `#[record(skip)]` — neither written nor read; rebuilt with
-///   `Default::default()`.
+/// - `#[record(key)]`: the user key of the record (entity mode, exactly
+///   one field). The key is not a bin. `id()` reads it, and `from_record`
+///   takes it from the record key, so the server must store the key
+///   (`send_key`).
+/// - `#[record(bin = "name")]`: the name of the bin or map entry. The
+///   default is the field name. A bin name is at most 15 bytes.
+/// - `#[record(generation)]`: a field that gets the record generation on a
+///   read and is never written (entity mode only, and the type must be
+///   `u32`).
+/// - `#[record(skip)]`: a field that is not written and not read. The
+///   derive builds it with `Default::default()`.
 ///
 /// Struct attributes:
-/// - `#[record(crate = "aerospike_sdk")]` — the crate path the generated
-///   code resolves Aerospike types through (default `::aerospike_core`;
-///   use the crate your project actually depends on).
+/// - `#[record(crate = "aerospike")]`: the crate path through which the
+///   generated code finds the Aerospike types. The default is
+///   `::aerospike_core`. Name the crate that the project depends on.
+/// - `#[record(serde)]`: map the struct with its serde implementation. Use
+///   the serde attributes to rename or skip a field: `#[record(bin)]` and
+///   `#[record(skip)]` are compile errors in this mode.
 #[proc_macro_derive(RecordMapper, attributes(record))]
 pub fn derive_record_mapper(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

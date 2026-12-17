@@ -68,12 +68,10 @@
 // risk drifting out of sync with actual `#[cfg]` attributes.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! A pure-rust client for the Aerospike `NoSQL` database.
+//! A pure-Rust client for the Aerospike `NoSQL` database.
 //!
-//! Aerospike is an enterprise-class, `NoSQL` database solution for real-time operational
-//! applications, delivering predictable performance at scale, superior uptime, and high
-//! availability at the lowest TCO compared to first-generation `NoSQL` and relational databases. For
-//! more information please refer to <https://www.aerospike.com/>.
+//! Aerospike is a distributed `NoSQL` database for real-time operational
+//! applications. For more information, see <https://www.aerospike.com/>.
 //!
 //! # Installation
 //!
@@ -86,7 +84,7 @@
 //!
 //! # Examples
 //!
-//! The following is a very simple example of CRUD operations in an Aerospike database.
+//! This example writes, reads, updates and deletes records in an Aerospike database.
 //!
 //! ```rust
 //! use std::env;

@@ -30,13 +30,14 @@ use super::{
 use crate::errors::{Error, Result};
 use crate::net::Host;
 
-/// Record type a [`DnsSeedCandidateProvider`] queries.
+/// The record type that a [`DnsSeedCandidateProvider`] queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RecordType {
     /// A and AAAA records. The default.
     #[default]
     A,
-    /// SRV records. Targets are resolved with A, then AAAA, queries.
+    /// SRV records. The provider resolves each target with A, then AAAA,
+    /// queries.
     Srv,
 }
 
@@ -69,12 +70,12 @@ impl std::str::FromStr for RecordType {
     }
 }
 
-/// Default port set on hosts resolved from A and AAAA records.
+/// The default port of the hosts resolved from A and AAAA records.
 pub const DEFAULT_PORT: u16 = 3000;
-/// Default total time for one refresh, in milliseconds, in
+/// The default total time for one refresh, in milliseconds, in
 /// [`DiscoveryExecutionMode::Thread`].
 pub const DEFAULT_TIMEOUT_MS: u32 = 2000;
-/// Default total time for one refresh, in milliseconds, in
+/// The default total time for one refresh, in milliseconds, in
 /// [`DiscoveryExecutionMode::Tend`], where the refresh runs on the tend
 /// task.
 pub const DEFAULT_TEND_TIMEOUT_MS: u32 = 80;
@@ -88,13 +89,14 @@ const RCODE_NXDOMAIN: u8 = 3;
 const RCODE_SERVFAIL: u8 = 2;
 const MAX_UDP: usize = 4096;
 
-/// Seed candidate provider that resolves DNS names on every refresh and
+/// A seed candidate provider that resolves DNS names on every refresh and
 /// returns the results as seed hosts. YAML: `provider: dns` with the `dns`
 /// block.
 ///
 /// Every returned host is an IP address, never a host name, so the client
-/// does no further name resolution when it seeds from the result. Hosts are
-/// deduplicated and returned in the same order for the same DNS answers.
+/// resolves no name when it seeds from the result. The provider removes
+/// duplicate hosts and returns the hosts in the same order for the same DNS
+/// answers.
 ///
 /// The provider needs periodic refresh and runs in either
 /// [execution mode](DiscoveryExecutionMode). Its
@@ -102,16 +104,17 @@ const MAX_UDP: usize = 4096;
 /// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout)
 /// in thread mode, or
 /// [`ClientPolicy::discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline)
-/// in tend mode; client construction fails otherwise. A timeout that is not
-/// set defaults by mode: [`DEFAULT_TIMEOUT_MS`] in thread mode,
-/// [`DEFAULT_TEND_TIMEOUT_MS`] in tend mode, where, with the default
-/// deadline of 100 ms, only a local resolver answers reliably in time.
+/// in tend mode. Otherwise client construction fails. A timeout that is not
+/// set takes the default of the mode: [`DEFAULT_TIMEOUT_MS`] in thread mode
+/// and [`DEFAULT_TEND_TIMEOUT_MS`] in tend mode. In tend mode, with the
+/// default deadline of 100 ms, only a local resolver answers reliably in
+/// time.
 ///
-/// Failure: a name that does not resolve is logged at warning level and the
-/// others are returned. When every name fails, the refresh fails with
-/// `DNS seed discovery failed for every name: ...`, which keeps the previous
-/// seed list on a periodic refresh and, at construction, leaves the static
-/// seeds.
+/// Failure: the provider logs a name that does not resolve as a warning and
+/// returns the hosts of the other names. When every name fails, the refresh
+/// fails with `DNS seed discovery failed for every name: ...`. On a periodic
+/// refresh, the client then keeps the previous seed list. At construction,
+/// it uses the static seeds.
 ///
 /// ```rust,edition2021
 /// use aerospike::discovery::dns::{DnsSeedCandidateProvider, RecordType};
@@ -153,37 +156,37 @@ impl DnsSeedCandidateProvider {
         Builder::default()
     }
 
-    /// The names resolved on every refresh.
+    /// The names that the provider resolves on every refresh.
     #[must_use]
     pub fn names(&self) -> &[String] {
         &self.names
     }
 
-    /// The record type queried.
+    /// The record type that the provider queries.
     #[must_use]
     pub const fn record_type(&self) -> RecordType {
         self.record_type
     }
 
-    /// The port set on hosts from A and AAAA records.
+    /// The port of the hosts from A and AAAA records.
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
     }
 
-    /// The TLS name set on every returned host.
+    /// The TLS name of every returned host.
     #[must_use]
     pub fn tls_name(&self) -> Option<&str> {
         self.tls_name.as_deref()
     }
 
-    /// Total time for one refresh, in milliseconds.
+    /// The total time for one refresh, in milliseconds.
     #[must_use]
     pub const fn timeout(&self) -> u32 {
         self.timeout
     }
 
-    /// The configured resolver addresses; empty for the system resolvers.
+    /// The configured resolver addresses. Empty for the system resolvers.
     #[must_use]
     pub fn servers(&self) -> &[String] {
         &self.servers
@@ -307,8 +310,8 @@ impl DnsSeedCandidateProvider {
 
 #[async_trait::async_trait]
 impl SeedCandidateProvider for DnsSeedCandidateProvider {
-    /// Resolves every name and returns the hosts, deduplicated by address and
-    /// port, within [`timeout`](Self::timeout).
+    /// Resolves every name within [`timeout`](Self::timeout) and returns the
+    /// hosts, without duplicates of the same address and port.
     async fn refresh_seed_candidates(&self, _ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
         let deadline = Instant::now() + Duration::from_millis(u64::from(self.timeout));
         let mut hosts: Vec<Host> = Vec::new();
@@ -358,7 +361,7 @@ impl SeedCandidateProvider for DnsSeedCandidateProvider {
         true
     }
 
-    /// `true`: all I/O of one refresh is bounded by [`timeout`](Self::timeout).
+    /// `true`: [`timeout`](Self::timeout) bounds all I/O of one refresh.
     fn supports_deadline(&self) -> bool {
         true
     }
@@ -395,8 +398,8 @@ impl fmt::Display for DnsSeedCandidateProvider {
     }
 }
 
-/// Builder for [`DnsSeedCandidateProvider`]. Values are validated by
-/// [`build`](Self::build).
+/// A builder for [`DnsSeedCandidateProvider`]. [`build`](Self::build)
+/// validates the values.
 #[derive(Debug, Clone, Default)]
 pub struct Builder {
     names: Vec<String>,
@@ -408,9 +411,9 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// DNS names to resolve. Required: one or more names, no duplicates
-    /// (compared case-insensitively, trailing dot optional). A name is
-    /// queried as an absolute name.
+    /// The DNS names to resolve. Required: one or more names, without
+    /// duplicates. The comparison ignores case and a trailing dot. The
+    /// provider queries each name as an absolute name.
     #[must_use]
     pub fn names<I, S>(mut self, names: I) -> Self
     where
@@ -421,34 +424,36 @@ impl Builder {
         self
     }
 
-    /// Record type queried for each name. Default: [`RecordType::A`].
+    /// The record type to query for each name. Default: [`RecordType::A`].
     #[must_use]
     pub const fn record_type(mut self, record_type: RecordType) -> Self {
         self.record_type = Some(record_type);
         self
     }
 
-    /// Port set on hosts resolved from A and AAAA records; ignored for SRV,
-    /// which uses each record's port. Default: [`DEFAULT_PORT`].
+    /// The port of the hosts resolved from A and AAAA records. SRV ignores
+    /// it and uses the port of each record. Must not be 0. Default:
+    /// [`DEFAULT_PORT`].
     #[must_use]
     pub const fn port(mut self, port: u16) -> Self {
         self.port = Some(port);
         self
     }
 
-    /// TLS name set on every returned host. Default: none, in which case the
-    /// TLS name is defaulted as for configured seeds.
+    /// The TLS name of every returned host. Must not be empty. Default:
+    /// none, and each host then gets the same default TLS name as a
+    /// configured seed.
     #[must_use]
     pub fn tls_name(mut self, tls_name: impl Into<String>) -> Self {
         self.tls_name = Some(tls_name.into());
         self
     }
 
-    /// Total time in milliseconds for one refresh, across every name, record
-    /// type, SRV target and resolver. Must be greater than zero and must not
-    /// exceed the discovery refresh timeout in thread mode or the discovery
-    /// tend refresh deadline in tend mode, which is checked at client
-    /// construction. Default: [`DEFAULT_TIMEOUT_MS`] in thread mode,
+    /// The total time in milliseconds for one refresh, across every name,
+    /// record type, SRV target and resolver. Must be greater than zero. It
+    /// must not exceed the discovery refresh timeout in thread mode, or the
+    /// discovery tend refresh deadline in tend mode. Client construction
+    /// checks that limit. Default: [`DEFAULT_TIMEOUT_MS`] in thread mode,
     /// [`DEFAULT_TEND_TIMEOUT_MS`] in tend mode.
     #[must_use]
     pub const fn timeout(mut self, timeout_ms: u32) -> Self {
@@ -456,12 +461,12 @@ impl Builder {
         self
     }
 
-    /// Resolver addresses, each an IP address with an optional port
-    /// (`ip[:port]`, an IPv6 address in brackets when a port is given:
-    /// `[2001:db8::1]:53`), tried in order. Default: the system resolvers,
-    /// read once by [`build`](Self::build): the `nameserver` entries of
-    /// `/etc/resolv.conf`, or on Windows the DNS servers of the network
-    /// adapters that are up.
+    /// The resolver addresses, which the provider tries in order. Each is
+    /// an IP address with an optional port (`ip[:port]`). Write an IPv6
+    /// address in brackets when it has a port: `[2001:db8::1]:53`. Default:
+    /// the system resolvers, which [`build`](Self::build) reads once. These
+    /// are the `nameserver` entries of `/etc/resolv.conf`, or on Windows
+    /// the DNS servers of the network adapters that are up.
     #[must_use]
     pub fn servers<I, S>(mut self, servers: I) -> Self
     where
@@ -476,7 +481,7 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// An invalid setting fails with a message naming it.
+    /// An invalid setting fails with a message that names it.
     pub fn build(self) -> Result<DnsSeedCandidateProvider> {
         if self.names.is_empty() {
             return Err(Error::invalid_argument(

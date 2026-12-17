@@ -26,11 +26,11 @@ use crate::Value;
 
 /// The Aerospike epoch: Friday 1 January 2010, 00:00:00 UTC.
 ///
-/// Record void-times cross the wire as a `u32` count of seconds since this
-/// instant rather than since the Unix epoch, which is what keeps expirations
-/// beyond 2106 representable. [`Record::time_to_live`] converts against it, and
-/// it is public so callers doing their own void-time arithmetic agree with the
-/// server on the origin.
+/// The wire carries the void time of a record as a `u32` count of seconds
+/// since this instant, not since the Unix epoch. That lets a `u32` hold an
+/// expiration after the year 2106. [`Record::time_to_live`] converts from
+/// it. It is public so that a caller who computes void times uses the same
+/// origin as the server.
 #[must_use]
 pub fn citrusleaf_epoch() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(CITRUSLEAF_EPOCH_UNIX_SECS)
@@ -40,45 +40,48 @@ pub fn citrusleaf_epoch() -> SystemTime {
 /// (2010-01-01T00:00:00Z).
 pub const CITRUSLEAF_EPOCH_UNIX_SECS: u64 = 1_262_304_000;
 
-/// Container object for a database record.
+/// A database record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub struct Record {
-    /// Record key. When reading a record from the database, the key is not set in the returned
-    /// Record struct.
+    /// Record key. A single-record read leaves it `None`. A record from a
+    /// query or a scan carries its key.
     pub key: Option<Key>,
 
     /// Map of named record bins, in the order the server returned them.
     ///
-    /// For an operate, every op the server answers lands here, a write's
-    /// `Value::Nil` included; a bin answered more than once holds a
-    /// `Value::MultiResult` of its answers in op order. An op that names no
-    /// bin (`touch`, `get_header`) answers in [`results`](Self::results)
-    /// only and never creates a nameless bin.
+    /// For an operate, the answer of every op is here, the `Value::Nil` of
+    /// a write included. A bin with more than one answer holds a
+    /// `Value::MultiResult` of its answers in op order. The answer of an op
+    /// that names no bin (`touch`, `get_header`) is in
+    /// [`results`](Self::results) only, and never makes a bin with no name.
     pub bins: IndexMap<String, Value>,
 
-    /// Positional op results in request order; `None` on non-operate paths.
-    /// Nil-result ops carry `Value::Nil` so indices line up with the op list.
+    /// The op results by position, in request order. `None` for a command
+    /// that is not an operate. An op with no result holds `Value::Nil`, so
+    /// the indices match the op list.
     pub results: Option<Vec<Value>>,
 
     /// Record modification count.
     pub generation: u32,
 
-    /// Date record will expire, in seconds from Jan 01 2010, 00:00:00 UTC.
+    /// When the record expires, in seconds since Jan 01 2010, 00:00:00 UTC.
     expiration: u32,
 }
 
 impl Record {
-    /// Construct a record.
+    /// Constructs a record.
     ///
-    /// The client builds these while parsing a reply, and so does anything that
-    /// forwards records on — a proxy, a cache, a test double. Every field but
-    /// `expiration` is public, so this is the only way to set that one.
+    /// The client builds records when it parses a reply. Code that forwards
+    /// records, such as a proxy, a cache or a test double, builds them too.
+    /// Every field except `expiration` is public, so this is the only way
+    /// to set `expiration`.
     ///
-    /// `expiration` is the server's own encoding: **seconds since the Citrusleaf
-    /// epoch** (2010-01-01 UTC, [`citrusleaf_epoch`]) at which the record expires,
-    /// with `0` meaning it never does. It is not a TTL, and it is not a Unix
-    /// timestamp; [`Record::time_to_live`] converts it to the remaining duration.
+    /// `expiration` uses the encoding of the server: the time at which the
+    /// record expires, in **seconds since the Citrusleaf epoch** (2010-01-01
+    /// UTC, [`citrusleaf_epoch`]). `0` means that the record never expires.
+    /// It is not a TTL and not a Unix timestamp. [`Record::time_to_live`]
+    /// converts it to the time that remains.
     ///
     /// ```
     /// use aerospike::{IndexMap, Record};
@@ -104,25 +107,26 @@ impl Record {
         }
     }
 
-    /// The server's expiration stamp as stored: seconds since the Citrusleaf
-    /// epoch ([`citrusleaf_epoch`]) at which the record expires, `0` when it
-    /// never does. [`time_to_live`](Self::time_to_live) is the remaining
-    /// duration.
+    /// The expiration as the server stores it: the time at which the record
+    /// expires, in seconds since the Citrusleaf epoch
+    /// ([`citrusleaf_epoch`]). `0` when the record never expires.
+    /// [`time_to_live`](Self::time_to_live) gives the time that remains.
     #[must_use]
     pub const fn expiration(&self) -> u32 {
         self.expiration
     }
 
-    /// The `i`th positional operation result, when `results` were populated.
-    /// `None` is returned both for not-populated and out-of-range — callers
-    /// can't distinguish.
+    /// The operation result at position `i`. `None` when the record has no
+    /// `results` and when `i` is out of range. The caller cannot tell the
+    /// two cases apart.
     #[must_use]
     pub fn operation_result(&self, i: usize) -> Option<&Value> {
         self.results.as_ref()?.get(i)
     }
 
-    /// Returns the remaining time-to-live (TTL, a.k.a. expiration time) for the record or `None`
-    /// if the record never expires.
+    /// Returns the time-to-live (TTL) that remains for the record, or `None`
+    /// if the record never expires. A record whose expiration has passed by
+    /// the local clock gives one second, not zero.
     pub fn time_to_live(&self) -> Option<Duration> {
         match self.expiration {
             0 => None,

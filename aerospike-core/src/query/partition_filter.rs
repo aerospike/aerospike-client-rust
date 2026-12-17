@@ -26,18 +26,17 @@ use std::sync::Arc;
 #[cfg(feature = "serialization")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// `PartitionFilter` is used in scan/queries. This filter is also used as a cursor.
+/// Selects the partitions that a scan or query reads. The filter is also the cursor of the query.
 ///
-/// If a previous scan/query returned all records specified by a `PartitionFilter` instance, a
-/// future scan/query using the same `PartitionFilter` instance will only return new records added
-/// after the last record read (in digest order) in each partition in the previous scan/query.
+/// A scan or query that uses the filter of an earlier one continues where that one stopped. In
+/// each partition, it returns only the records after the last record read, in digest order.
 #[derive(Debug)]
 pub struct PartitionFilter {
-    /// Beginning partition
+    /// The first partition.
     pub begin: usize,
-    /// Number of partitions from the beginning partition to include.
+    /// The number of partitions to read, from the first partition on.
     pub count: usize,
-    /// Digest of a Key to scan/query
+    /// The digest of the key after which the scan or query starts.
     pub digest: Option<[u8; 20]>,
 
     /// One slot per partition in `[begin, begin + count)`, indexed by offset
@@ -75,32 +74,31 @@ impl PartitionFilter {
         }
     }
 
-    /// Creates a partition filter that
-    /// reads all the partitions.
+    /// Creates a partition filter that reads all the partitions.
     pub const fn all() -> Self {
         Self::new(0, node::PARTITIONS)
     }
 
-    /// `NewPartitionFilterById` creates a partition filter by partition id.
-    /// Partition id is between 0 - 4095
+    /// Creates a partition filter for one partition. The partition id is
+    /// 0 to 4095.
     pub const fn by_id(partition_id: usize) -> Self {
         Self::new(partition_id, 1)
     }
 
-    /// `NewPartitionFilterByRange` creates a partition filter by partition range.
-    /// begin partition id is between 0 - 4095
-    /// count is the number of partitions, in the range of 1 - 4096 inclusive.
+    /// Creates a partition filter for a range of partitions. `begin` is a
+    /// partition id, 0 to 4095. `count` is the number of partitions, 1 to
+    /// 4096. A range past partition 4095 fails the query with an
+    /// invalid-argument error when the query starts.
     pub const fn by_range(begin: usize, count: usize) -> Self {
         Self::new(begin, count)
     }
 
-    /// Returns records after the key's digest in the partition containing the digest.
-    /// Records in all other partitions are not included. The digest is used to determine
-    /// order and this is not the same as userKey order.
-    //
-    /// This method only works for scan or query with nil filter (primary index query).
-    /// This method does not work for a secondary index query because the digest alone
-    /// is not sufficient to determine a cursor in a secondary index query.   
+    /// Creates a filter for the records after the digest of `key`, in the partition of that
+    /// digest. It reads no other partition. The order is digest order, which is not the order of
+    /// the user keys.
+    ///
+    /// Use this filter only for a scan, or a query with no secondary-index filter. It does not
+    /// work for a secondary-index query, because a digest alone does not give a cursor there.
     pub const fn by_key(key: &Key) -> Self {
         PartitionFilter {
             begin: key.partition_id(),
@@ -113,7 +111,15 @@ impl PartitionFilter {
         }
     }
 
-    /// Returns true if all specified data has been read.
+    /// Returns `true` when the query has read all the data that the filter
+    /// selects.
+    ///
+    /// A query that ends with an error leaves it `false`, so a resume reads
+    /// the rest. Page with `while !filter.done()`: the client refuses a query
+    /// from a cursor that is done, with
+    /// [`ErrorKind::InvalidNode`](crate::ErrorKind::InvalidNode) ("No nodes
+    /// were assigned: the cursor is done, every partition was read to its
+    /// end"), before it asks a node.
     pub fn done(&self) -> bool {
         self.done.load(Ordering::Relaxed)
     }
@@ -143,8 +149,8 @@ impl Default for PartitionFilter {
     }
 }
 
-/// A clone is an independent cursor: the per-partition progress is copied,
-/// so two queries resumed from a filter and its clone do not share state.
+/// A clone is a separate cursor. It copies the progress of each partition,
+/// so two queries that resume from a filter and its clone share no state.
 impl Clone for PartitionFilter {
     fn clone(&self) -> Self {
         // A clone is a cursor leaving its run: the position a run's next
@@ -201,13 +207,13 @@ struct PartitionRepr {
     digest: Option<[u8; 20]>,
 }
 
-/// A filter serializes as its resume state, so a paginated query can hand
-/// its cursor to another process and continue there: deserialize it, pass it
-/// to the same query (namespace, set and statement), and the records resume
-/// after the last digest read in each partition. Take the snapshot once the
-/// stream is exhausted, where
+/// A filter serializes as its resume state, so a paged query can give its
+/// cursor to another process and continue there. Deserialize the filter and
+/// pass it to the same query (namespace, set and statement). The records
+/// then continue after the last digest read in each partition. Serialize
+/// the filter when the stream has ended, where
 /// [`RecordStream::partition_filter`](crate::query::RecordStream::partition_filter)
-/// hands the filter back.
+/// returns it.
 #[cfg(feature = "serialization")]
 impl Serialize for PartitionFilter {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -247,9 +253,9 @@ impl Serialize for PartitionFilter {
     }
 }
 
-/// Rebuilds a filter from its serialized resume state. The range must lie
-/// within `0..4096` and the entries, when present, must cover exactly that
-/// range in order — anything else is a deserialization error rather than a
+/// Rebuilds a filter from its serialized resume state. The range must be
+/// within `0..4096`. The entries, when present, must cover exactly that
+/// range, in order. Any other input is a deserialization error, never a
 /// filter that skips or repeats partitions.
 #[cfg(feature = "serialization")]
 impl<'de> Deserialize<'de> for PartitionFilter {

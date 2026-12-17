@@ -12,37 +12,37 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// User and assigned roles.
+/// A user and the roles of the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
     /// User name.
     pub user: String,
 
-    /// List of assigned roles.
+    /// The roles of the user.
     pub roles: Vec<String>,
 
-    /// List of read statistics. List may be nil.
-    /// Current statistics by offset are:
+    /// The read statistics. The list can be empty.
+    /// The statistics by offset are:
     ///
     /// 0: read quota in records per second
     /// 1: single record read command rate (TPS)
     /// 2: read scan/query record per second rate (RPS)
     /// 3: number of limitless read scans/queries
     ///
-    /// Future server releases may add additional statistics.
+    /// Later server releases can add statistics.
     pub read_info: Vec<u32>,
 
-    /// List of write statistics. List may be nil.
-    /// Current statistics by offset are:
+    /// The write statistics. The list can be empty.
+    /// The statistics by offset are:
     ///
     /// 0: write quota in records per second
     /// 1: single record write command rate (TPS)
     /// 2: write scan/query record per second rate (RPS)
     /// 3: number of limitless write scans/queries
     ///
-    /// Future server releases may add additional statistics.
+    /// Later server releases can add statistics.
     pub write_info: Vec<u32>,
 
-    /// Number of currently open connections for the user
+    /// The number of open connections of the user.
     pub conns_in_use: u32,
 }

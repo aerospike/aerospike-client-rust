@@ -32,10 +32,10 @@ macro_rules! bit_flags {
         impl $name {
             $( $(#[$fmeta])* pub const $flag: Self = Self($value); )*
 
-            /// Flags from their raw server value. Any bit pattern is accepted,
-            /// so a flag the server supports before this client names it can
-            /// still be sent; the server rejects bits it does not know with
-            /// `PARAMETER_ERROR`.
+            /// Flags from their raw server value. Every bit pattern is
+            /// accepted, so the caller can send a flag that the server
+            /// supports before this client names it. The server rejects
+            /// bits it does not know with `PARAMETER_ERROR`.
             #[must_use]
             pub const fn from_bits(bits: $repr) -> Self {
                 Self(bits)
@@ -90,9 +90,9 @@ macro_rules! return_type {
 
             pub(crate) const INVERTED_BIT: i64 = 0x10000;
 
-            /// Select what the operation did *not* match: the items outside
+            /// Selects what the operation did *not* match: the items outside
             /// the given index, rank or value range. On a `remove_*`
-            /// operation those are the items removed.
+            /// operation, the server removes those items.
             #[must_use]
             pub const fn inverted(self) -> Self {
                 Self(self.0 | Self::INVERTED_BIT)
@@ -104,8 +104,8 @@ macro_rules! return_type {
                 self.0 & Self::INVERTED_BIT != 0
             }
 
-            /// A return type from its raw server value, for a selector the
-            /// server supports before this client names it.
+            /// A return type from its raw server value, for a selector that
+            /// the server supports before this client names it.
             #[must_use]
             pub const fn from_bits(bits: i64) -> Self {
                 Self(bits)

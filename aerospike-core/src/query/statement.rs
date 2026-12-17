@@ -37,39 +37,38 @@ pub struct Aggregation {
     pub function_args: Vec<Value>,
 }
 
-/// Query statement parameters.
+/// The parameters of a query or scan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Statement {
-    /// Namespace
+    /// Namespace.
     pub namespace: String,
 
-    /// Set name. If left empty, all the sets within the namespace will be scanned.
+    /// Set name. When empty, the query reads every set in the namespace.
     pub set_name: String,
 
-    /// Optional list of bin names to return in query.
+    /// The bins that the query returns.
     pub bins: Bins,
 
     /// Optional secondary-index filter. The server accepts one filter per
-    /// query; without one the statement scans the whole set.
+    /// query. With no filter, the statement scans the whole set.
     pub filter: Option<Filter>,
 
     /// Lua aggregation function parameters, set by the client's
     /// aggregate and background-UDF methods.
     pub(crate) aggregation: Option<Aggregation>,
 
-    /// Optional ops projection. When set, the server returns the result
-    /// of these operations for each matching record instead of the full
-    /// bin set selected by `bins`. Mutually exclusive with `bins` —
-    /// setting both makes the server use `operations` and ignore `bins`.
+    /// Optional operations. When set, the server returns the result of
+    /// these operations for each matching record, not the bins that `bins`
+    /// selects. When both are set, the server uses `operations` and
+    /// ignores `bins`.
     ///
-    /// On a foreground query (`Client::query`) only read operations are
-    /// allowed. Server versions before 8.1.2 only accept the basic
-    /// `Read` op here; 8.1.2+ accepts CDT, expression, bit, and HLL
-    /// reads as well.
+    /// A foreground query (`Client::query`) allows only read operations.
+    /// A server older than 8.1.2 accepts only the basic `Read` op here.
+    /// Server 8.1.2+ also accepts CDT, expression, bit and HLL reads.
     pub operations: Option<Vec<Operation>>,
 
-    /// Top-K order keys, at most two, compared in order; empty when the query
-    /// is not ranked. Set with [`Self::set_order_by`] and
+    /// Top-K order keys, at most two, compared in order. Empty when the
+    /// query has no ranking. Set them with [`Self::set_order_by`] and
     /// [`Self::then_order_by`].
     pub order_by: Vec<OrderBy>,
 
@@ -83,13 +82,12 @@ pub struct Statement {
 }
 
 impl Statement {
-    /// Creates a new query statement with the given namespace, set name and optional list of bin
-    /// names.
+    /// Creates a query statement from a namespace, a set name and the bins to return.
     ///
     /// # Examples
     ///
-    /// Creates a new statement to query the namespace "foo" and set "bar" and return the "name" and
-    /// "age" bins for each matching record.
+    /// This statement queries the namespace "foo" and the set "bar", and returns the "name" and
+    /// "age" bins of each matching record.
     ///
     /// ```rust
     /// # use aerospike::*;
@@ -110,33 +108,33 @@ impl Statement {
         }
     }
 
-    /// Attach operations to the statement. On a foreground query
-    /// ([`Client::query`](crate::Client::query)) the server returns the
-    /// result of these operations for each matching record instead of the
-    /// bins selected by `bins`; mutually exclusive with `bins` (the server
-    /// uses `operations` if both are set). On a background job
-    /// ([`Client::query_operate`](crate::Client::query_operate)) the server
-    /// applies them to each matching record.
+    /// Attaches operations to the statement. On a foreground query
+    /// ([`Client::query`](crate::Client::query)), the server returns the
+    /// result of these operations for each matching record, not the bins
+    /// that `bins` selects. When both are set, the server uses
+    /// `operations`. On a background job
+    /// ([`Client::query_operate`](crate::Client::query_operate)), the server
+    /// applies the operations to each matching record.
     ///
-    /// Foreground queries accept only read ops, and server versions before
-    /// 8.1.2 only accept the basic `Read` op; background jobs accept only
-    /// write ops.
+    /// A foreground query accepts only read ops, and a server older than
+    /// 8.1.2 accepts only the basic `Read` op. A background job accepts
+    /// only write ops.
     ///
     /// A foreground query with
     /// [`QueryPolicy::include_bin_data`](crate::QueryPolicy::include_bin_data)
-    /// set to `false` returns every matching record with no bins at all, so
-    /// these operations produce nothing the caller can read.
+    /// set to `false` returns every matching record with no bins. These
+    /// operations then give nothing that the caller can read.
     pub fn set_operations(&mut self, operations: impl Into<Vec<Operation>>) {
         self.operations = Some(operations.into());
     }
 
-    /// Set the statement's secondary-index filter, replacing any previous one.
-    /// The server accepts one filter per query.
+    /// Sets the secondary-index filter of the statement. It replaces an
+    /// earlier filter. The server accepts one filter per query.
     ///
     /// # Example
     ///
-    /// This example uses a numeric index on bin _baz_ in namespace _foo_ within set _bar_ to find
-    /// all records using a filter with the range 0 to 100 inclusive:
+    /// This example uses a numeric index on bin _baz_ in namespace _foo_ and set _bar_. The filter
+    /// finds all records in the range 0 to 100 inclusive:
     ///
     /// ```rust
     /// # use aerospike::*;
@@ -177,11 +175,11 @@ impl Statement {
         self.aggregation = Some(agg);
     }
 
-    /// Sets the Top-K order key and direction, replacing any keys set before.
+    /// Sets the Top-K order key and direction. It replaces the keys set
+    /// before.
     ///
-    /// The key must appear in the returned record. Pair it with
-    /// [`Self::set_top_k`]: an order key sent without `k` is refused by the
-    /// server.
+    /// The key must be a bin of the returned record. Use it with
+    /// [`Self::set_top_k`]: the server refuses an order key without `k`.
     pub fn set_order_by(&mut self, bin_name: &str, order_type: OrderByType, direction: Order) {
         self.order_by.clear();
         self.order_by.push(OrderBy {
@@ -191,13 +189,13 @@ impl Statement {
         });
     }
 
-    /// Adds a second order key, consulted when the first compares equal. It
-    /// must name a different bin from the first key; a Top-K query takes at
+    /// Adds a second order key, used when the first keys are equal. It
+    /// must name a different bin from the first key. A Top-K query takes at
     /// most two keys.
     ///
-    /// The first key comes from [`Self::set_order_by`], so this must follow
-    /// it. Called before it, the query fails validation, even if
-    /// `set_order_by` is called later.
+    /// Call [`Self::set_order_by`] first, because it sets the first key.
+    /// When this call comes before it, the query fails validation, also
+    /// when `set_order_by` comes later.
     pub fn then_order_by(&mut self, bin_name: &str, order_type: OrderByType, direction: Order) {
         if self.order_by.is_empty() {
             self.then_order_by_without_first = true;
@@ -211,6 +209,20 @@ impl Statement {
     }
 
     /// Sets the Top-K limit. Requires an order key, set in any order.
+    ///
+    /// Every node ranks its own records, and the client merges them into the
+    /// best `k`. When two nodes both return a record, the client keeps the
+    /// copy that was updated later. Run a Top-K query with
+    /// [`Client::query`](crate::Client::query) or
+    /// [`Client::query_with_plan`](crate::Client::query_with_plan). The client
+    /// refuses it with
+    /// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument),
+    /// before it asks a node, when:
+    ///
+    /// * a node of the cluster runs a server older than 8.2.1,
+    /// * the policy sets `max_records`, or sets `include_bin_data` to `false`,
+    /// * the partition filter resumes an earlier query, or
+    /// * the call is a callback, aggregation or background query.
     pub const fn set_top_k(&mut self, k: u32) {
         self.top_k = Some(k);
     }

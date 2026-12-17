@@ -216,10 +216,10 @@ impl std::fmt::Debug for CallbackCtx {
 
 /// Handle to a running [`Client::query_foreach`](crate::Client::query_foreach).
 ///
-/// Dropping the handle **detaches**: the query keeps running and the callback
-/// keeps being invoked until the query completes on its own — the handle is a
-/// remote control, not the query's lifetime. Use [`cancel`](Self::cancel) to
-/// stop it, [`wait`](Self::wait) for the C-style blocking behavior.
+/// A drop of the handle **detaches** it: the query continues, and the client
+/// calls the callback until the query ends. The handle controls the query
+/// and does not keep it alive. Use [`cancel`](Self::cancel) to stop the
+/// query, and [`wait`](Self::wait) to wait for its end.
 #[derive(Debug)]
 pub struct QueryHandle {
     pub(crate) ctx: Arc<CallbackCtx>,
@@ -229,23 +229,29 @@ pub struct QueryHandle {
 }
 
 impl QueryHandle {
-    /// Stops the query: node streams tear down after their in-flight callback
-    /// invocation returns, and their connections are discarded. Cancellation
-    /// granularity is one record.
+    /// Stops the query. Each node stream stops after its current callback
+    /// call returns, and the client discards its connection. A cancel takes
+    /// effect within one record.
     pub fn cancel(&self) {
         self.ctx.active.store(false, Ordering::Relaxed);
     }
 
-    /// Whether the query is still running.
+    /// Whether the query still runs.
     pub fn is_active(&self) -> bool {
         self.ctx.active.load(Ordering::Relaxed)
     }
 
-    /// Waits for the query to finish (complete, fail, or honor a cancel) and
-    /// returns its terminal status. Stream errors were already delivered to
-    /// the callback; the error returned here is the one that ended the query,
-    /// if any. The handle stays usable afterwards — for
-    /// [`partition_filter`](Self::partition_filter) in particular.
+    /// Waits for the query to end (complete, fail or stop on a cancel) and
+    /// returns its final status. The callback already got the stream errors.
+    /// The error returned here is the one that ended the query, if any. The
+    /// caller can still use the handle after this call, for example for
+    /// [`partition_filter`](Self::partition_filter).
+    ///
+    /// A query that the callback stopped by returning `false` ends with
+    /// `Ok`, and the client does not call the callback again. A query whose
+    /// callback panicked ends with the error of that panic, and the client
+    /// does not call the callback again. A query that a node refused ends
+    /// with the error of that node.
     pub async fn wait(&mut self) -> Result<()> {
         if let Some(task) = self.task.take() {
             #[cfg(feature = "rt-tokio")]
@@ -261,12 +267,12 @@ impl QueryHandle {
         }
     }
 
-    /// Once the query is no longer active, returns the resume cursor — the
-    /// same [`PartitionFilter`] contract as
+    /// Returns the resume cursor when the query is no longer active. The
+    /// [`PartitionFilter`] follows the same rules as
     /// [`Recordset::partition_filter`](crate::Recordset::partition_filter).
-    /// Because callback delivery commits the cursor as each invocation
-    /// returns, a resume after [`cancel`](Self::cancel) is exactly-once: no
-    /// record is lost, none is re-delivered.
+    /// The client commits the cursor as each callback call returns. A
+    /// resume after [`cancel`](Self::cancel) is therefore exactly-once: it
+    /// loses no record and gives none twice.
     pub fn partition_filter(&self) -> Option<PartitionFilter> {
         if !self.is_active() {
             return Some(self.ctx.tracker.partition_filter());

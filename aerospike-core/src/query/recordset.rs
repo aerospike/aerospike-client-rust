@@ -46,36 +46,33 @@ pub struct StreamEntry {
     pub(crate) stamp: Option<(u32, u64)>,
 }
 
-/// A stream over incoming records for a [`Recordset`] that can be iterated over either synchronously or asynchronously.
-///
-/// The channel carries *batches*; the `VecDeque` drains the current batch
-/// between polls.
+/// An asynchronous stream over the records of a [`Recordset`].
 pub struct RecordStream(
     Arc<Recordset>,
     std::pin::Pin<Box<Receiver<Vec<StreamEntry>>>>,
     std::collections::VecDeque<StreamEntry>,
 );
 
-/// Virtual collection of records retrieved through queries and scans.
+/// The records that a query or a scan returns.
 ///
-/// During a query/scan, multiple threads will retrieve records from the server nodes and put
-/// these records on an internal queue managed by the recordset. The single user thread consumes
-/// these records from the queue.
+/// During a query or scan, one task for each node reads records from the
+/// server and puts them in a queue of the record set. The caller reads the
+/// records from that queue.
 ///
-/// Delivery is **at-least-once and loss-free**: the resume cursor tracks what
-/// the consumer has taken out, not what was fetched, so an early
-/// [`close`](Self::close) plus a resume from
-/// [`partition_filter`](Self::partition_filter) re-fetches every undelivered
-/// record. A retry within one query resumes after the last record queued,
-/// so a round that fails with records still buffered does not deliver them
-/// twice. Duplicates can still appear when several concurrent consumers
-/// leave a gap that a resume re-fetches. Exactly-once delivery is the
-/// callback API's contract
+/// Delivery is **at-least-once and loses no record**. The resume cursor
+/// follows the records that the caller took, not the records that the
+/// client fetched. After an early [`close`](Self::close), a resume from
+/// [`partition_filter`](Self::partition_filter) therefore fetches every
+/// record that the caller did not take. A retry inside one query continues
+/// after the last record in the queue, so a failed round does not give the
+/// queued records twice. Duplicates are still possible when several
+/// concurrent consumers leave a gap, because a resume fetches the gap
+/// again. For exactly-once delivery, use the callback API
 /// ([`Client::query_foreach`](crate::Client::query_foreach)).
 ///
-/// Dropping the last handle to a record set closes the query, as
+/// A drop of the last handle to a record set closes the query, as
 /// [`close`](Self::close) does: the tasks that read the nodes stop and
-/// give their connections up.
+/// release their connections.
 #[derive(Debug)]
 pub struct Recordset {
     /// What the tasks of the query hold. They do not hold the record set
@@ -129,40 +126,40 @@ impl Recordset {
         &self.queue
     }
 
-    /// Close the query.
+    /// Closes the query.
     pub fn close(&self) {
         self.queue.close();
     }
 
-    /// Check whether the query is still active.
+    /// Whether the query is still active.
     pub fn is_active(&self) -> bool {
         self.queue.is_active()
     }
 
-    /// If the recordset is inactive, it will return the `PartitionFilter` cursor to use in a future scan/query.
-    /// It will still return nil while the scan/query is still running.
+    /// Returns the `PartitionFilter` cursor for a later scan or query, when the record set is
+    /// inactive. Returns `None` while the scan or query still runs.
     ///
-    /// The cursor is shared with the executor rather than handed over when the
-    /// query ends, so a consumer that cancels mid-scan — closing the recordset
-    /// while node streams are still winding down — reads it straight away.
-    /// It reflects the records the consumer has actually taken from the
-    /// stream, not those merely fetched: a resume from it re-fetches anything
-    /// that was buffered but never consumed, so cancelling early never loses
-    /// records — at-least-once, with duplicates possible only for records a
-    /// concurrent consumer delivered ahead of a sibling's unclosed gap.
+    /// The cursor is ready as soon as the caller closes the record set, also
+    /// while the node streams still stop. It follows the records that the
+    /// caller took from the stream, not the records that the client
+    /// fetched. A resume from it fetches again every record that was in the
+    /// queue and that the caller did not take, so an early close loses no
+    /// record. Delivery is at-least-once: a duplicate is possible only for
+    /// a record that one concurrent consumer took ahead of a gap that
+    /// another consumer left.
     pub fn partition_filter(&self) -> Option<PartitionFilter> {
         self.queue.partition_filter()
     }
 
     #[cfg(feature = "sync")]
-    /// Returns a result from the queue if it exists. Otherwise, returns None.
-    /// Available via the blocking `aerospike-sync` client.
+    /// Returns a record from the queue if one is ready, and `None`
+    /// otherwise. The blocking `aerospike-sync` client uses it.
     pub fn next_record(&self) -> Option<Result<Record>> {
         self.queue.next_record()
     }
 
-    /// Converts a reference to a [`Recordset`] into a [`RecordStream`] that can be used
-    /// to iterate over records.
+    /// Converts a shared [`Recordset`] into a [`RecordStream`] over its
+    /// records.
     pub fn into_stream(self: Arc<Self>) -> RecordStream {
         let rx = Box::pin(self.queue.rx.clone());
         RecordStream(self, rx, std::collections::VecDeque::new())
@@ -303,10 +300,9 @@ impl RecordQueue {
 impl Iterator for &Recordset {
     type Item = Result<Record>;
 
-    /// Blocking iterator: parks the calling thread until the next record
-    /// arrives; ends once the recordset is closed and drained. No
-    /// spinning — the channel wakes the thread exactly when there is
-    /// something to do. Available via the blocking `aerospike-sync` client.
+    /// Blocking iterator. It parks the calling thread until the next record
+    /// arrives, and ends when the record set is closed and empty. The
+    /// blocking `aerospike-sync` client uses it.
     fn next(&mut self) -> Option<Result<Record>> {
         loop {
             // Never hold the buffer lock across the blocking receive.
@@ -350,11 +346,10 @@ impl AsRef<Recordset> for RecordStream {
     }
 }
 
-/// If the record stream is inactive, it will return the `PartitionFilter` cursor to use in a future scan/query.
 impl RecordStream {
-    /// Waits until the next record can be taken without waiting, or the
-    /// stream has ended. Nothing is handed out, so the resume cursor does
-    /// not move: a record counts as seen only when the stream yields it.
+    /// Waits until the stream can give the next record at once, or has
+    /// ended. It gives no record, so the resume cursor does not move: the
+    /// caller has a record only when the stream yields it.
     pub async fn ready(&mut self) {
         while self.2.is_empty() {
             match self.1.next().await {
@@ -364,7 +359,8 @@ impl RecordStream {
         }
     }
 
-    /// Returns the partition filter from the recordset.
+    /// Returns the `PartitionFilter` cursor of the record set, when the
+    /// record set is inactive. See [`Recordset::partition_filter`].
     pub fn partition_filter(&self) -> Option<PartitionFilter> {
         self.0.partition_filter()
     }

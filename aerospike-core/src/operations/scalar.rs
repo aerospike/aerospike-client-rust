@@ -13,13 +13,14 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! String/number bin operations. Create operations used by the client's `operate()` method.
+//! Operations on a whole record, and on string and number bins, for the client's `operate()`
+//! method.
 
 use crate::operations::cdt_context::DEFAULT_CTX;
 use crate::operations::{Operation, OperationBin, OperationData, OperationType};
 use crate::Bin;
 
-/// Creates read all record bins database operation.
+/// Creates an operation that reads all bins of the record.
 #[must_use]
 pub const fn get() -> Operation {
     Operation {
@@ -30,7 +31,7 @@ pub const fn get() -> Operation {
     }
 }
 
-/// Creates a read record header database operation.
+/// Creates an operation that reads the record header only: no bins.
 #[must_use]
 pub const fn get_header() -> Operation {
     Operation {
@@ -41,7 +42,7 @@ pub const fn get_header() -> Operation {
     }
 }
 
-/// Creates read bin database operation.
+/// Creates an operation that reads one bin.
 #[must_use]
 pub fn get_bin(bin_name: impl Into<String>) -> Operation {
     Operation {
@@ -52,7 +53,7 @@ pub fn get_bin(bin_name: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates set database operation.
+/// Creates an operation that writes the bin.
 #[must_use]
 pub fn put(bin: &Bin) -> Operation {
     Operation {
@@ -63,7 +64,7 @@ pub fn put(bin: &Bin) -> Operation {
     }
 }
 
-/// Creates string append database operation.
+/// Creates an operation that appends the value to the string in the bin.
 #[must_use]
 pub fn append(bin: &Bin) -> Operation {
     Operation {
@@ -74,7 +75,7 @@ pub fn append(bin: &Bin) -> Operation {
     }
 }
 
-/// Creates string prepend database operation.
+/// Creates an operation that prepends the value to the string in the bin.
 #[must_use]
 pub fn prepend(bin: &Bin) -> Operation {
     Operation {
@@ -85,7 +86,7 @@ pub fn prepend(bin: &Bin) -> Operation {
     }
 }
 
-/// Creates integer add database operation.
+/// Creates an operation that adds the value to the number in the bin.
 #[must_use]
 pub fn add(bin: &Bin) -> Operation {
     Operation {
@@ -96,7 +97,7 @@ pub fn add(bin: &Bin) -> Operation {
     }
 }
 
-/// Creates a touch database operation.
+/// Creates an operation that touches the record.
 #[must_use]
 pub const fn touch() -> Operation {
     Operation {
@@ -107,7 +108,7 @@ pub const fn touch() -> Operation {
     }
 }
 
-/// Creates delete database operation
+/// Creates an operation that deletes the record.
 #[must_use]
 pub const fn delete() -> Operation {
     Operation {

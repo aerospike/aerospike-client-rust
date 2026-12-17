@@ -13,19 +13,19 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Client-side Lua runtime for stream UDF aggregation (`lua` feature).
+//! The Lua runtime of the client for stream UDF aggregation (`lua` feature).
 //!
-//! Aerospike aggregation queries split a stream UDF's operation chain in
-//! two: the server nodes run the first part (`map`/`filter`/`aggregate`)
-//! and return one partial result per node stream, and the client runs the
-//! remainder (from the first `reduce` onward) to combine those partials
-//! into the final result. That client-side portion executes in an embedded
-//! Lua 5.4 interpreter (via [mlua](https://docs.rs/mlua)), driven by
-//! [`Client::query_aggregate`](crate::Client::query_aggregate).
+//! An aggregation query divides the operations of a stream UDF into two
+//! parts. The server nodes run the first part (`map`, `filter`, `aggregate`)
+//! and return partial results. The client runs the remaining part, from the
+//! first `reduce`, to combine the partial results into the final result.
+//! The client part runs in an embedded Lua 5.4 interpreter
+//! ([mlua](https://docs.rs/mlua)), which
+//! [`Client::query_aggregate`](crate::Client::query_aggregate) starts.
 //!
-//! For that to work, the client needs the *same* UDF source that was
-//! registered on the server. Point the client at your local `.lua` files
-//! with [`set_lua_path`], or register the source in memory with
+//! The client must have the *same* UDF source that is registered on the
+//! server. Give the directory of your local `.lua` files to
+//! [`set_lua_path`], or register the source in memory with
 //! [`register_package`]:
 //!
 //! ```rust,no_run
@@ -70,30 +70,30 @@ static SOURCE_DIR: LazyLock<RwLock<PathBuf>> = LazyLock::new(|| RwLock::new(Path
 static PACKAGES: LazyLock<RwLock<HashMap<String, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-/// Set the directory where the client looks for `<package_name>.lua` files
-/// during aggregation queries.
+/// Sets the directory in which the client looks for `<package_name>.lua`
+/// files during aggregation queries.
 ///
-/// Defaults to `"udf"`. Process-wide.
+/// Default: `"udf"`. The setting applies to the whole process.
 pub fn set_lua_path<P: AsRef<Path>>(dir: P) {
     *write(&SOURCE_DIR) = dir.as_ref().to_path_buf();
 }
 
-/// The directory where the client looks for UDF packages.
+/// The directory in which the client looks for UDF packages.
 #[must_use]
 pub fn lua_path() -> PathBuf {
     read(&SOURCE_DIR).clone()
 }
 
-/// Register a UDF package source in memory under `package_name`.
+/// Registers the source of a UDF package in memory as `package_name`.
 ///
-/// Takes precedence over a `<package_name>.lua` file in the [`lua_path`]
-/// directory. Useful when the UDF source is embedded in the application
-/// rather than shipped as a file.
+/// The client uses it before a `<package_name>.lua` file in the [`lua_path`]
+/// directory. Use it when the application contains the UDF source and does
+/// not install it as a file.
 pub fn register_package(package_name: &str, source: &str) {
     write(&PACKAGES).insert(package_name.to_owned(), source.to_owned());
 }
 
-/// Remove a package registered with [`register_package`].
+/// Removes a package that [`register_package`] registered.
 pub fn unregister_package(package_name: &str) {
     write(&PACKAGES).remove(package_name);
 }

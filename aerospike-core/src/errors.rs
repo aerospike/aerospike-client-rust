@@ -15,12 +15,17 @@
 
 //! Error and Result types for the Aerospike client.
 //!
-//! [`Error`] is an opaque struct carrying metadata common to every failure —
-//! a numeric [`result_code`](Error::result_code) (negative for
-//! client-side failures, the server [`ResultCode`] value otherwise), the node,
-//! iteration count, in-doubt flag, retry sub-errors, and an optional causal
-//! [`source`](std::error::Error::source) — plus an [`ErrorKind`] describing
-//! the specific failure.
+//! [`Error`] is an opaque struct. It carries the metadata common to every
+//! failure and an [`ErrorKind`] that says what failed. The metadata is a
+//! numeric [`result_code`](Error::result_code), the node, the iteration
+//! count, the in-doubt flag, the errors of earlier tries and an optional
+//! [`source`](std::error::Error::source).
+//!
+//! A server failure carries the server [`ResultCode`] value. Most
+//! client-side failures carry a negative [`ClientResultCode`] value. A
+//! client timeout, an invalid argument, an invalid namespace and a UDF
+//! failure carry the positive code that the server uses for the same
+//! condition.
 //!
 //! # Examples
 //!
@@ -69,39 +74,39 @@ use crate::{ClientResultCode, ResultCode};
 
 /// The specific failure carried by an [`Error`].
 ///
-/// Metadata common to every failure (result code, node, iteration, in-doubt,
-/// sub-errors, cause) lives on [`Error`] itself; the kind says what went wrong.
+/// [`Error`] holds the metadata common to every failure (result code, node,
+/// iteration, in-doubt, sub-errors, cause). The kind says what went wrong.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// Server responded with a non-OK result code. The detail carries the
-    /// extended server-supplied error information (subcode, message,
-    /// expression trace) when it was requested via
-    /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity);
-    /// see [`crate::ServerErrorDetail`] and the [`Error::sub_code`] /
-    /// [`Error::server_message`] accessors.
+    /// The server answered with a result code other than OK. The detail
+    /// holds the extended error information of the server (subcode, message,
+    /// expression trace) when
+    /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)
+    /// asked for it. See [`crate::ServerErrorDetail`], [`Error::sub_code`]
+    /// and [`Error::server_message`].
     Server {
         /// The server result code.
         rc: ResultCode,
         /// Extended server-supplied error detail, when attached.
         detail: Option<Box<crate::ServerErrorDetail>>,
     },
-    /// Client-side timeout: the deadline elapsed or the retry budget was
-    /// exhausted before a response arrived. Server-reported timeouts are
-    /// [`ErrorKind::Server`] with [`ResultCode::Timeout`].
+    /// Client-side timeout: the deadline passed, or the command used all
+    /// its retries, before an answer arrived. A timeout that the server
+    /// reports is [`ErrorKind::Server`] with [`ResultCode::Timeout`].
     Timeout,
-    /// Network/connection failure while communicating with the cluster.
+    /// Network or connection failure in the communication with the cluster.
     Connection,
-    /// The connection pool had no ready connection. A background task may
-    /// have been spawned to open one; the operation should retry shortly.
-    /// Command retry loops treat this as a pacing wait that does not consume
-    /// the retry budget.
+    /// The connection pool had no ready connection. The client may have
+    /// started a background task to open one, so try again shortly. The
+    /// retry loop of a command waits on this error and does not count it as
+    /// a retry.
     ConnectionPoolEmpty,
-    /// Exceeded max. number of connections per node.
+    /// The node already has its maximum number of connections.
     NoMoreConnections,
-    /// Per-node circuit breaker has tripped: too many recent errors against
-    /// the node within the configured `error_rate_window`. The command was
-    /// *not* sent to the server.
+    /// The circuit breaker of the node is open: the node had too many errors
+    /// within the configured `error_rate_window`. The client did *not* send
+    /// the command to the server.
     MaxErrorRate,
     /// Cluster node is invalid or not currently active.
     InvalidNode,
@@ -109,26 +114,29 @@ pub enum ErrorKind {
     InvalidNamespace,
     /// One or more of the arguments passed to the client are invalid.
     InvalidArgument,
-    /// The client received a server response that it was not able to process.
+    /// The client could not process a server response:
+    /// a reply cut short, a reply that declares a wrong length or size, a
+    /// field of no length, or lists and maps nested deeper than 128 levels.
+    /// The client checks every read of a reply and never reads past it.
     BadResponse,
     /// Parsing a peer string failed.
     ParsePeers,
     /// Executing a User-Defined Function (UDF) resulted in an error.
     UdfBadResponse,
-    /// A scan/query record stream was terminated prematurely. The originating
-    /// cause (parse error, socket error, consumer cancellation), when known,
-    /// is on [`source`](std::error::Error::source).
+    /// A scan or query record stream ended early. The cause (parse error,
+    /// socket error, cancellation by the consumer), when known, is on
+    /// [`source`](std::error::Error::source).
     StreamTerminated,
-    /// Transaction commit failed. Carries per-stage records so callers can
-    /// implement selective recovery; the triggering error, if any, is on
-    /// [`source`](std::error::Error::source). Returned by
+    /// A transaction commit failed. It carries the records of each stage,
+    /// so that the caller can recover selectively. The error that caused
+    /// it, if any, is on [`source`](std::error::Error::source). Returned by
     /// [`Client::commit`](crate::Client::commit).
     Commit {
         /// Which stage of the commit failed.
         error_type: crate::txn::CommitErrorType,
-        /// Per-key outcomes of the verify phase. Empty when verify didn't run.
+        /// Per-key outcomes of the verify phase. Empty when verify did not run.
         verify_records: Vec<crate::BatchRecord>,
-        /// Per-key outcomes of the roll phase. Empty when roll didn't run.
+        /// Per-key outcomes of the roll phase. Empty when roll did not run.
         roll_records: Vec<crate::BatchRecord>,
     },
     /// Untyped client-side error.
@@ -150,7 +158,7 @@ pub enum ErrorKind {
     SeedDiscoveryFailed,
     /// A node has no alternate access address while
     /// [`ClientPolicy::use_services_alternate`](crate::ClientPolicy::use_services_alternate)
-    /// is set. Carries [`ClientResultCode::ClientError`].
+    /// is set. Carries [`ClientResultCode::AlternateAddressMissing`].
     AlternateAddressMissing,
     /// Error interpreting a byte sequence as UTF-8.
     InvalidUtf8(::std::str::Utf8Error),
@@ -186,12 +194,12 @@ struct ErrorInner {
 
 /// Aerospike client and protocol errors.
 ///
-/// See the [module docs](self) for the
-/// overall shape; use [`kind`](Error::kind) to dispatch on the specific
-/// failure and the accessors ([`result_code`](Error::result_code),
-/// [`in_doubt`](Error::in_doubt), [`node`](Error::node),
-/// [`iteration`](Error::iteration), [`sub_errors`](Error::sub_errors)) for
-/// the metadata every error carries.
+/// See the [module docs](self) for the overall shape. Use
+/// [`kind`](Error::kind) to dispatch on the specific failure. The accessors
+/// ([`result_code`](Error::result_code), [`in_doubt`](Error::in_doubt),
+/// [`node`](Error::node), [`iteration`](Error::iteration),
+/// [`sub_errors`](Error::sub_errors)) read the metadata that every error
+/// carries.
 pub struct Error(Box<ErrorInner>);
 
 impl fmt::Debug for Error {
@@ -390,8 +398,8 @@ impl Error {
         )
     }
 
-    /// Invalid argument passed to a client API. Carries the positive
-    /// `PARAMETER_ERROR` code, the same code the server uses for a bad parameter.
+    /// An invalid argument passed to a client API. It carries the positive
+    /// `PARAMETER_ERROR` code, which the server also uses for a bad parameter.
     #[must_use]
     pub fn invalid_argument(msg: impl Into<String>) -> Error {
         Error::new(
@@ -670,21 +678,26 @@ impl Error {
         &self.0.kind
     }
 
-    /// Numeric result code: the server [`ResultCode`] wire
-    /// value for server failures, a negative [`ClientResultCode`] value for
-    /// client-side failures. Uniform across every error.
+    /// Numeric result code. A server failure has the wire value of its
+    /// [`ResultCode`]. Most client-side failures have a negative
+    /// [`ClientResultCode`] value. A client timeout, an invalid argument, an
+    /// invalid namespace and a UDF failure have the positive server code for
+    /// the same condition.
     #[must_use]
     pub fn result_code(&self) -> i32 {
         self.0.result_code
     }
 
-    /// Returns the typed client-side result code carried by this error, if
-    /// any — the counterpart of [`server_result_code`](Self::server_result_code)
-    /// for failures generated on the client. Drills into the cause chain.
+    /// Returns the typed client-side result code of this error, if it has
+    /// one. This is the counterpart of
+    /// [`server_result_code`](Self::server_result_code) for failures that
+    /// the client generates. It also searches the cause chain.
     ///
-    /// `None` for server failures and for client-side timeouts (which use
-    /// the server `TIMEOUT` code — check for those
-    /// via [`kind`](Self::kind) / [`ErrorKind::Timeout`]).
+    /// `None` when no error in the chain has a negative code: a server
+    /// failure, or a client-side failure that uses a server code (a timeout
+    /// with `TIMEOUT`, an invalid argument, an invalid namespace, a UDF
+    /// failure). Use [`kind`](Self::kind) for those, for example
+    /// [`ErrorKind::Timeout`].
     #[must_use]
     pub fn client_result_code(&self) -> Option<ClientResultCode> {
         if self.0.result_code < 0 {
@@ -694,8 +707,8 @@ impl Error {
         }
     }
 
-    /// Last node the command was attempted on, when known. Drills into the
-    /// cause chain.
+    /// The last node that the client tried the command on, when known. It
+    /// also searches the cause chain.
     #[must_use]
     pub fn node(&self) -> Option<&str> {
         self.0
@@ -704,14 +717,15 @@ impl Error {
             .or_else(|| self.0.source.as_ref().and_then(|s| s.node()))
     }
 
-    /// Number of attempts before failing, when the retry loop recorded it.
+    /// Number of tries before the failure, when the retry loop recorded it.
     #[must_use]
     pub fn iteration(&self) -> Option<u32> {
         self.0.iteration
     }
 
-    /// Errors from prior retry attempts of the same command. Empty when no
-    /// retry occurred.
+    /// Errors of the earlier tries of the same command. Empty when the
+    /// client did not retry. The client keeps the failures of the last 32 tries
+    /// only. [`iteration`](Self::iteration) still counts every try.
     #[must_use]
     pub fn sub_errors(&self) -> &[Error] {
         &self.0.sub_errors
@@ -719,36 +733,34 @@ impl Error {
 
     /// The failure that caused this one, as a typed [`Error`].
     ///
-    /// [`std::error::Error::source`] also exposes the chain, but as
-    /// `&dyn Error`, so reading the cause's [`kind`](Self::kind) or
-    /// [`result_code`](Self::result_code) through it needs a downcast. This is
-    /// the same link, typed: a retry-decorated error reports
-    /// `MAX_RETRIES_EXCEEDED` on top, and this reaches the underlying timeout
-    /// or server failure without parsing the message.
+    /// [`std::error::Error::source`] gives the same chain as `&dyn Error`,
+    /// so the [`kind`](Self::kind) or [`result_code`](Self::result_code) of
+    /// the cause needs a downcast there. This accessor gives the same link,
+    /// typed. For example, the error of a retried command can report
+    /// `MAX_RETRIES_EXCEEDED` on top, and `cause` gives the timeout or
+    /// server failure below it.
     ///
-    /// Only the direct cause; walk it repeatedly for the whole chain. Returns
-    /// `None` for causes that are not this crate's errors (an `io::Error`
-    /// wrapped by [`ErrorKind::Io`], for instance) — those are reachable via
-    /// `source`.
+    /// It returns only the direct cause: call it again on the result for
+    /// the whole chain. It returns `None` for a cause that is not an error
+    /// of this crate (an `io::Error` in [`ErrorKind::Io`], for instance).
+    /// `source` gives those.
     #[must_use]
     pub fn cause(&self) -> Option<&Error> {
         self.0.source.as_deref()
     }
 
-    /// The bare text this error was built with: no result code, no node, no
-    /// cause chain, and none of the kind prefix (`Invalid argument: `,
+    /// The bare text that this error was built with. It has no result code,
+    /// no node, no cause chain, and no kind prefix (`Invalid argument: `,
     /// `Bad Server Response: `, …) that [`base_message`](Self::base_message)
-    /// adds. `None` when the error carries no text of its own, such as a
-    /// server failure described by its result code alone. This is the text
-    /// to embed when wrapping the error in another message; `Display` is for
-    /// logging.
+    /// adds. `None` when the error has no text of its own, such as a server
+    /// failure that only its result code describes. Use this text to put
+    /// the error in another message. Use `Display` for logging.
     #[must_use]
     pub fn message(&self) -> Option<&str> {
         self.0.message.as_deref()
     }
 
-    /// The message without the metadata decoration that [`fmt::Display`]
-    /// adds.
+    /// The message without the metadata that [`fmt::Display`] adds.
     #[must_use]
     pub fn base_message(&self) -> String {
         let i = &*self.0;
@@ -825,8 +837,9 @@ impl Error {
         }
     }
 
-    /// Returns the server result code carried by this error, if any. Drills
-    /// into the cause chain so checks still work after retry decoration.
+    /// Returns the server result code of this error, if it has one. It also
+    /// searches the cause chain, so the check works on the error of a
+    /// retried command.
     #[must_use]
     pub fn server_result_code(&self) -> Option<ResultCode> {
         match &self.0.kind {
@@ -836,10 +849,11 @@ impl Error {
     }
 
     /// True when this error, or any cause in its chain, carries one of the
-    /// given server result codes. Unlike
-    /// [`server_result_code`](Self::server_result_code), which reports the
-    /// first server code it meets, this keeps walking, so a retry-decorated
-    /// error whose root was `KeyBusy` still matches `KeyBusy`.
+    /// given server result codes.
+    /// [`server_result_code`](Self::server_result_code) reports the first
+    /// server code in the chain. `matches` searches the whole chain, so the
+    /// error of a retried command whose root was `KeyBusy` still matches
+    /// `KeyBusy`.
     #[must_use]
     pub fn matches(&self, codes: &[ResultCode]) -> bool {
         let own = match &self.0.kind {
@@ -862,11 +876,11 @@ impl Error {
             .is_some_and(|s| s.matches_client(codes))
     }
 
-    /// Returns the extended server-supplied error detail (subcode, message,
-    /// expression trace), if the server attached one. Requires
+    /// Returns the extended error detail of the server (subcode, message,
+    /// expression trace), if the server attached one. It needs
     /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity)
-    /// greater than zero and server version 8.2.0+. Drills into the cause
-    /// chain so checks still work after retry decoration.
+    /// greater than zero and server 8.2.0 or later. It also searches the
+    /// cause chain.
     #[must_use]
     pub fn server_error_detail(&self) -> Option<&crate::ServerErrorDetail> {
         match &self.0.kind {
@@ -877,19 +891,19 @@ impl Error {
         }
     }
 
-    /// Returns the server-supplied error subcode, or
+    /// Returns the error subcode of the server, or
     /// [`sub_code::NONE`](crate::server_error::sub_code::NONE) (0) when the
-    /// server did not send one. A subcode is only meaningful when interpreted
-    /// together with the result code: subcode values are scoped to their
-    /// parent result code and are NOT globally unique. Dispatch on the
-    /// ([`server_result_code`](Self::server_result_code), `sub_code`) pair.
+    /// server sent none. A subcode has a meaning only together with the
+    /// result code: subcode values belong to their result code and are NOT
+    /// unique across result codes. Dispatch on the pair
+    /// ([`server_result_code`](Self::server_result_code), `sub_code`).
     #[must_use]
     pub fn sub_code(&self) -> u32 {
         self.server_error_detail()
             .map_or(crate::server_error::sub_code::NONE, |d| d.sub_code)
     }
 
-    /// Returns the formatted server-supplied error detail message, if any.
+    /// Returns the formatted error detail message of the server, if any.
     #[must_use]
     pub fn server_message(&self) -> Option<&str> {
         self.server_error_detail()
@@ -897,18 +911,26 @@ impl Error {
             .filter(|m| !m.is_empty())
     }
 
-    /// True when the outcome of a write is uncertain: the command may have
-    /// been applied by the server even though an error was returned. Checks
-    /// the cause chain so checks work after retry decoration.
+    /// True when the outcome of a write is uncertain: the server may have
+    /// applied the command although the client returned an error. It also
+    /// searches the cause chain.
+    ///
+    /// The rule is the Java client's. A read is never in doubt, and neither
+    /// is a write that the client never sent. A write sent once is in doubt
+    /// unless the server answered it with a result code other than
+    /// `TIMEOUT`. A write sent more than once is always in doubt, because
+    /// the answer to the last request says nothing about the earlier ones.
+    /// The errors of earlier tries in [`sub_errors`](Self::sub_errors) follow
+    /// the same rule.
     #[must_use]
     pub fn in_doubt(&self) -> bool {
         self.0.in_doubt || self.0.source.as_ref().is_some_and(|s| s.in_doubt())
     }
 
-    /// Whether this error or any cause in its chain is a client-side
-    /// timeout ([`ErrorKind::Timeout`]). Server-reported timeouts are
-    /// `ErrorKind::Server` with [`ResultCode::Timeout`] and are not
-    /// matched here.
+    /// Whether this error, or any cause in its chain, is a client-side
+    /// timeout ([`ErrorKind::Timeout`]). A timeout that the server reports
+    /// is `ErrorKind::Server` with [`ResultCode::Timeout`] and does not
+    /// match.
     pub fn is_client_timeout(&self) -> bool {
         matches!(self.0.kind, ErrorKind::Timeout)
             || self
@@ -954,8 +976,8 @@ impl Error {
         }
     }
 
-    /// Prefix this error with a client-side context message; `self` becomes
-    /// the cause.
+    /// Puts a client-side context message in front of this error. `self`
+    /// becomes the cause.
     #[must_use]
     pub fn chain_error(self, msg: &str) -> Error {
         let mut e = Error::client_error(msg);
@@ -1182,12 +1204,12 @@ impl ErrorKind {
     }
 }
 
-/// Serializes the error as a structured record rather than its `Display`
-/// text, so a consumer can dispatch on it: `kind` (the variant name),
-/// `result_code`, `message` (the base message, no metadata), `node`,
-/// `iteration`, `in_doubt`, `server_error_detail` (subcode, message, trace, when
-/// the server sent any), `sub_errors` (earlier attempts) and `source` (the
-/// cause), the last two recursively in the same shape.
+/// Serializes the error as a structured record, not as its `Display` text,
+/// so that a consumer can dispatch on it. The fields are `kind` (the variant
+/// name), `result_code`, `message` (the base message, no metadata), `node`,
+/// `iteration`, `in_doubt`, `server_error_detail` (subcode, message, trace,
+/// when the server sent any), `sub_errors` (earlier tries) and `source` (the
+/// cause). The last two have the same shape, recursively.
 #[cfg(feature = "serialization")]
 impl serde::Serialize for Error {
     fn serialize<S: serde::Serializer>(
@@ -1217,13 +1239,12 @@ impl serde::Serialize for Error {
 impl fmt::Display for Error {
     /// Uniform format:
     /// `Error <code>[, SubCode: N][, iter=N][, In Doubt: true][, node=X]: <base message>`
-    /// followed by a `sub-errors:` block (one indented line per prior attempt)
-    /// and the cause chain.
+    /// followed by a `sub-errors:` block (one indented line for each earlier
+    /// try) and the cause chain.
     ///
-    /// The subcode is rendered here, beside the result code, rather than folded
-    /// into the server's message — the `(result code, subcode)` pair is the
-    /// dispatch key, and it must be reachable through
-    /// [`Error::sub_code`] rather than only by parsing this string.
+    /// The subcode is next to the result code, not inside the message of
+    /// the server. The pair `(result code, subcode)` is the dispatch key.
+    /// Read it with [`Error::sub_code`], not from this string.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let i = &*self.0;
         write!(f, "Error {}", i.result_code)?;

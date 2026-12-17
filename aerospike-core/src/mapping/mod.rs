@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Object mapping — the contract for converting between application
-//! types and Aerospike records.
+//! Object mapping: the conversion between application types and Aerospike
+//! records.
 //!
-//! Implement [`RecordMapper`] for an entity type to store it as a record
-//! and read it back:
+//! Implement [`RecordMapper`] for a type to store it as a record and to read
+//! it back:
 //!
 //! ```
 //! use aerospike::mapping::RecordMapper;
@@ -69,10 +69,10 @@
 //! }
 //! ```
 //!
-//! For types you don't own (the orphan rule prevents implementing this
-//! trait for them), wrap them in a newtype and implement the mapper on
-//! the wrapper; the implementation is resolved at compile time, so no
-//! runtime registry of mappers is needed.
+//! The orphan rule does not let you implement this trait for a type that you
+//! do not own. Put such a type in a newtype and implement the mapper on the
+//! newtype. The compiler selects the implementation, so there is no registry
+//! of mappers at runtime.
 
 #[cfg(feature = "serialization")]
 pub mod serde;
@@ -85,74 +85,73 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::errors::{Error, Result};
 use crate::{FloatValue, IndexMap, Key, Value};
 
-/// Conversion between an application type and an Aerospike record.
+/// The conversion between an application type and an Aerospike record.
 ///
-/// - [`to_bins`](Self::to_bins) produces the bins to write;
-/// - [`from_record`](Self::from_record) rebuilds the value from a read
-///   record's bins, key, and generation;
-/// - [`id`](Self::id) extracts the record's user key, letting typed
-///   write builders derive the full [`Key`] from a dataset.
+/// - [`to_bins`](Self::to_bins) gives the bins to write.
+/// - [`from_record`](Self::from_record) builds the value again from the
+///   bins, the key and the generation of a record.
+/// - [`id`](Self::id) gives the user key of the record, from which a typed
+///   write builder can make the full [`Key`].
 ///
-/// The key field itself is conventionally *not* stored as a bin: `id()`
-/// carries it into the key on writes and `from_record` recovers it from
-/// [`Key::user_key`] on reads (send-key policies control whether the
-/// server retains it).
+/// By convention, the key field is *not* stored as a bin. On a write, `id()`
+/// puts it into the key. On a read, `from_record` gets it from
+/// [`Key::user_key`]. The `send_key` policy field controls whether the
+/// server keeps the user key.
 pub trait RecordMapper: Sized {
-    /// The bins representing this value, in write order.
+    /// The bins of this value, in write order.
     ///
     /// # Errors
-    /// Implementations report values that cannot be represented.
+    /// An implementation returns an error for a value that it cannot
+    /// represent.
     fn to_bins(&self) -> Result<IndexMap<String, Value>>;
 
-    /// Rebuild a value from a read record.
+    /// Builds a value from a record that the client read.
     ///
     /// # Errors
-    /// Implementations report missing bins or type mismatches.
+    /// An implementation returns an error for a missing bin or a wrong type.
     fn from_record(bins: &IndexMap<String, Value>, key: &Key, generation: u32) -> Result<Self>;
 
-    /// The user key identifying this value within its dataset.
+    /// The user key that identifies this value in its set.
     ///
     /// # Errors
-    /// Implementations report a key field that cannot be represented as a
-    /// [`Value`].
+    /// An implementation returns an error for a key field that a [`Value`]
+    /// cannot represent.
     fn id(&self) -> Result<Value>;
 }
 
 // ===== Field-level conversions ==============================================
 
-/// Conversion of one field into a [`Value`] (the building block used by
-/// the `RecordMapper` derive for each struct field, recursively for
-/// nested collections).
+/// The conversion of one field into a [`Value`]. The `RecordMapper` derive
+/// uses it for each struct field, and recursively for nested collections.
 ///
-/// Notable encodings:
-/// - `Vec<u8>` maps to [`Value::Blob`] (the database-natural byte
-///   encoding); consequently `u8` itself does not implement this trait —
-///   use a wider integer for scalar byte fields.
-/// - `Option<T>`: `None` maps to [`Value::Nil`], which deletes the bin
-///   on write.
+/// Important encodings:
+/// - `Vec<u8>` becomes a [`Value::Blob`]. Thus `u8` does not implement this
+///   trait. Use a wider integer for a field of one byte.
+/// - `Option<T>`: `None` becomes [`Value::Nil`], which deletes the bin on a
+///   write.
 pub trait ToValue {
-    /// Convert to a [`Value`].
+    /// Converts to a [`Value`].
     ///
     /// # Errors
-    /// Values that cannot be represented (e.g. a `u64` above
-    /// `i64::MAX`).
+    /// A value that a [`Value`] cannot represent, for example a `u64` above
+    /// `i64::MAX`.
     fn to_value(&self) -> Result<Value>;
 }
 
-/// Conversion of a [`Value`] back into a field (the read-side twin of
-/// [`ToValue`]).
+/// The conversion of a [`Value`] into a field: the read side of
+/// [`ToValue`].
 pub trait FromValue: Sized {
-    /// Convert from a [`Value`].
+    /// Converts from a [`Value`].
     ///
     /// # Errors
-    /// Type or range mismatches.
+    /// A wrong type, or a value out of the range of the field.
     fn from_value(value: &Value) -> Result<Self>;
 
-    /// The value to use when the bin is absent from the record. The
-    /// default errors; `Option<T>` yields `None`.
+    /// The value to use when the record does not have the bin. The default
+    /// returns an error. `Option<T>` gives `None`.
     ///
     /// # Errors
-    /// By default, absence is an error.
+    /// By default, a missing bin is an error.
     fn from_missing() -> Result<Self> {
         Err(Error::invalid_argument("bin is missing"))
     }
@@ -421,18 +420,17 @@ where
 
 // -- Aerospike-specific wrapper types ------------------------------------------
 
-/// A field stored as the server's native `GeoJSON` particle
-/// ([`Value::GeoJson`]) instead of a plain string — queryable with
-/// geospatial filters.
+/// A field that the server stores as its `GeoJSON` type
+/// ([`Value::GeoJson`]) and not as a string. Geospatial filters can query
+/// it.
 ///
-/// Works in both derive engines; under serde-based
-/// serializers other than Aerospike's (JSON, YAML, ...) it encodes
-/// transparently as the inner string.
+/// It works in both derive engines. With a serde serializer other than that
+/// of Aerospike (JSON or YAML, for example), it encodes as the inner string.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GeoJson(pub String);
 
 impl GeoJson {
-    /// Wrap a `GeoJSON` document string.
+    /// Wraps a `GeoJSON` document string.
     #[must_use]
     pub fn new(geo_json: impl Into<String>) -> GeoJson {
         GeoJson(geo_json.into())
@@ -444,7 +442,7 @@ impl GeoJson {
         &self.0
     }
 
-    /// Unwrap into the document string.
+    /// Returns the document string.
     #[must_use]
     pub fn into_string(self) -> String {
         self.0
@@ -466,17 +464,17 @@ impl FromValue for GeoJson {
     }
 }
 
-/// A field stored as the server's `HyperLogLog` particle ([`Value::Hll`])
-/// instead of a plain blob — as written by HLL operations or backup
-/// restores.
+/// A field that the server stores as its `HyperLogLog` type
+/// ([`Value::Hll`]) and not as a blob. HLL operations and backup restores
+/// write this type.
 ///
-/// Works in both derive engines; under serde-based serializers
-/// other than Aerospike's it encodes transparently as bytes.
+/// It works in both derive engines. With a serde serializer other than that
+/// of Aerospike, it encodes as bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Hll(pub Vec<u8>);
 
 impl Hll {
-    /// Wrap raw HLL bytes.
+    /// Wraps raw HLL bytes.
     #[must_use]
     pub fn new(bytes: impl Into<Vec<u8>>) -> Hll {
         Hll(bytes.into())
@@ -488,7 +486,7 @@ impl Hll {
         &self.0
     }
 
-    /// Unwrap into the raw bytes.
+    /// Unwraps into the raw bytes.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0
@@ -512,10 +510,9 @@ impl FromValue for Hll {
 
 // -- std::time ------------------------------------------------------------------
 
-/// [`SystemTime`] encodes as epoch **milliseconds**; pre-epoch times are
-/// negative. Use
-/// the `serde_helpers` time modules for other resolutions under the
-/// serde engine.
+/// [`SystemTime`] encodes as **milliseconds** since the Unix epoch. A time
+/// before the epoch is negative. With the serde engine, use the time modules
+/// of `serde_helpers` for other resolutions.
 impl ToValue for SystemTime {
     fn to_value(&self) -> Result<Value> {
         let millis = match self.duration_since(UNIX_EPOCH) {
@@ -546,9 +543,10 @@ impl FromValue for SystemTime {
     }
 }
 
-/// [`Duration`] encodes as **nanoseconds** (full precision; errors above
-/// `i64::MAX` nanoseconds ≈ 292 years). Use the `serde_helpers` time
-/// modules for a milliseconds encoding under the serde engine.
+/// [`Duration`] encodes as **nanoseconds**, with full precision. A duration
+/// above `i64::MAX` nanoseconds (approximately 292 years) is an error. With
+/// the serde engine, use the time modules of `serde_helpers` to encode
+/// milliseconds.
 impl ToValue for Duration {
     fn to_value(&self) -> Result<Value> {
         i64::try_from(self.as_nanos())

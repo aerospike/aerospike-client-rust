@@ -13,47 +13,43 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Unique key map bin operations. Create map operations used by the client's `operate()` method.
+//! Unique key map bin operations, for the client's `operate()` method.
 //!
 //! All maps maintain an index and a rank. The index is the item offset from the start of the map,
 //! for both unordered and ordered maps. The rank is the sorted index of the value component.
-//! Map supports negative indexing for index and rank.
+//! A map operation takes a negative index and a negative rank.
 //!
 //! The default unique key map is unordered.
 //!
-//! Every operation that takes a map accepts any of the three map
-//! collection types — `HashMap` (unordered), `IndexMap`
-//! (insertion-ordered) or `BTreeMap` (key-sorted) — via the
-//! [`MapLike`] trait. Maps returned by map operations
-//! decode as [`Value::OrderedMap`] (or
-//! [`Value::SortedMap`] for K-ordered
-//! returns), preserving the pair order the server sent; the map
-//! `Value` variants compare equal by content, so results can be
-//! asserted against any representation.
+//! Every operation that takes a map accepts each of the three map
+//! collection types through the [`MapLike`] trait: `HashMap` (unordered),
+//! `IndexMap` (insertion order) and `BTreeMap` (key order). A map that a
+//! map operation returns decodes as [`Value::OrderedMap`], or as
+//! [`Value::SortedMap`] for a key-ordered return. A `KEY_VALUE` return
+//! decodes as a [`Value::KeyValueList`]. The decoded map keeps
+//! the pair order that the server sent. The map `Value` variants compare
+//! equal by content, so a test can compare a result with each of them.
 //!
-//! The [`MapOrder`] in a [`MapPolicy`] selects the storage/wire
-//! representation, not the returned pair order: verified against
-//! server 8.1, maps come back in canonical key order regardless of
-//! order setting or creation path (plain bin write, CDT put with an
-//! unordered policy, or explicit [`create`] with
-//! [`MapOrder::Unordered`]) — insertion order is never preserved. The
-//! observable difference is the decode variant (`OrderedMap` for
-//! unordered maps, `SortedMap` for K-ordered) plus server-side
-//! operation efficiency for ordered maps.
+//! The [`MapOrder`] in a [`MapPolicy`] selects how the server stores and
+//! sends the map. It does not select the order of the returned pairs.
+//! Server 8.1 returns a map in key order for each order setting and each
+//! way to create it: a plain bin write, a map put with an unordered
+//! policy, or [`create`] with [`MapOrder::Unordered`]. The server never
+//! keeps the insertion order. The visible differences are the decoded
+//! variant (`OrderedMap` for an unordered map, `SortedMap` for a
+//! key-ordered map) and faster server operations on ordered maps.
 //!
-//! K-ordered maps additionally support whole-map comparison in filter
-//! expressions (server 6.3+): compare a K-ordered bin against a
-//! `BTreeMap` literal via
-//! [`expressions::map_val`](crate::expressions::map_val) with
-//! `eq`/`lt`/etc.; ordering is canonical (length first, then
-//! entry-wise). Unordered operands are only comparable on servers with
+//! A key-ordered map also supports whole-map comparison in filter
+//! expressions (server 6.3+). Compare a key-ordered bin with a `BTreeMap`
+//! literal through [`expressions::map_val`](crate::expressions::map_val)
+//! and `eq`, `lt` and the other comparisons. The order is by length first,
+//! then by entry. The server compares unordered operands only when it has
 //! AER-6930 (8.1.2.3+).
 //!
-//! Key and value ordering (index positions in K-ordered maps, ranks,
-//! range operations) follows the server's canonical value order —
-//! keys sort `Int < String < Blob`, each type by its natural
-//! (numeric / lexicographic / byte-wise) order; see
-//! [`Value`]'s `Ord` implementation, which matches it.
+//! Index positions in key-ordered maps, ranks and range operations use
+//! the value order of the server. Keys sort `Int < String < Blob`. Inside a
+//! type, the order is by number, by character or by byte. The `Ord`
+//! implementation of [`Value`] matches this order.
 //!
 //! Index/Count examples:
 //!
@@ -124,17 +120,16 @@ pub(crate) enum CdtMapOpType {
 pub enum MapOrder {
     /// Map is not ordered. This is the default.
     ///
-    /// Note (verified against server 8.1): the order setting controls
-    /// the map's storage/wire representation, NOT the returned pair
-    /// order — the server returns the entries of an unordered map in
-    /// canonical key order too, just without the K-ordered wire flag
-    /// (so it decodes as [`Value::OrderedMap`]
-    /// rather than [`Value::SortedMap`]).
-    /// Insertion order is never preserved server-side.
+    /// The order setting selects how the server stores and sends the map.
+    /// It does not select the order of the returned pairs. Server 8.1
+    /// returns the entries of an unordered map in key order also, without
+    /// the key-ordered wire flag. Such a map decodes as
+    /// [`Value::OrderedMap`], not as [`Value::SortedMap`]. The server
+    /// never keeps the insertion order.
     Unordered = 0,
 
-    /// Order map by key. Returns carry the K-ordered wire flag and
-    /// decode as [`Value::SortedMap`].
+    /// Order map by key. A returned map has the key-ordered wire flag and
+    /// decodes as [`Value::SortedMap`].
     KeyOrdered = 1,
 
     /// Order map by key, then value.
@@ -187,57 +182,55 @@ crate::flags::return_type! {
     /// * N = Nth largest value
     /// * -1 = smallest value
     const REVERSE_RANK = 4;
-    /// Return count of items selected.
+    /// Return the number of items selected.
     const COUNT = 5;
     /// Return key for single key read and key list for range read.
     const KEY = 6;
     /// Return value for single key read and value list for range read.
     const VALUE = 7;
-    /// Return key/value items. The possible return types are:
-    ///
-    /// * `Value::HashMap`: Returned for unordered maps
-    /// * `Value::KeyValueList`: Returned for range results where range order needs to be preserved.
+    /// Return key/value items. The result decodes as a
+    /// `Value::KeyValueList` that keeps the order of the server, for an
+    /// unordered map and for a key-ordered map.
     const KEY_VALUE = 8;
-    /// Returns true if count > 0.
+    /// Return true when the count is more than 0.
     const EXISTS = 13;
-    /// Returns an unordered map.
+    /// Return an unordered map.
     const UNORDERED_MAP = 16;
-    /// Returns an ordered map.
+    /// Return an ordered map.
     const ORDERED_MAP = 17;
 }
 
 crate::flags::bit_flags! {
-    /// Map write flags. Combine with `|`. Requires server version 4.3+.
+    /// Map write flags. Combine with `|`. Needs Aerospike server 4.3 or later.
     pub struct MapWriteFlags(u8);
     /// Default. Allow create or update.
     const DEFAULT = 0;
-    /// If the key already exists, the item will be denied.
-    /// If the key does not exist, a new item will be created.
+    /// If the key exists, the server denies the item.
+    /// If the key does not exist, the server creates a new item.
     const CREATE_ONLY = 1;
-    /// If the key already exists, the item will be overwritten.
-    /// If the key does not exist, the item will be denied.
+    /// If the key exists, the server overwrites the item.
+    /// If the key does not exist, the server denies the item.
     const UPDATE_ONLY = 2;
-    /// Do not raise error if a map item is denied due to write flag constraints.
+    /// Do not raise an error when a write flag denies a map item.
     const NO_FAIL = 4;
-    /// Allow other valid map items to be committed if a map item is denied due to
-    /// write flag constraints.
+    /// When a write flag denies one map item, commit the other valid map items.
     const PARTIAL = 8;
 }
 
-/// [`MapPolicy`] directives when creating a map and writing map items.
+/// Policy for map write operations: the order of a new map, the write flags and the index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MapPolicy {
-    /// The Order of the Map
+    /// The order of the map when the operation creates it.
     pub order: MapOrder,
     /// The map write flags.
     pub flags: MapWriteFlags,
-    /// Whether to persist the index for this map.
+    /// Whether the server persists the index of this map.
     pub persist_index: bool,
 }
 
 impl MapPolicy {
-    /// A map policy with the given ordering and write flags (combine them
-    /// with `|`; `MapWriteFlags::DEFAULT` allows create or update).
+    /// Creates a map policy with the given order and write flags. Combine
+    /// flags with `|`. `MapWriteFlags::DEFAULT` allows create or update.
     pub const fn new(order: MapOrder, flags: MapWriteFlags) -> Self {
         MapPolicy {
             order,
@@ -246,9 +239,8 @@ impl MapPolicy {
         }
     }
 
-    /// Like [`new`](Self::new), and the server also persists the map's
-    /// index (the 0x10 bit of the order attribute), on servers that support
-    /// persisted map indexes.
+    /// Same as [`new`](Self::new), and the server also persists the index
+    /// of the map. The server must support persisted map indexes.
     pub const fn with_persisted_index(order: MapOrder, flags: MapWriteFlags) -> Self {
         MapPolicy {
             order,
@@ -272,8 +264,10 @@ impl Default for MapPolicy {
     }
 }
 
-/// Determines the correct operation to use when setting one or more map values, depending on the
-/// map policy.
+/// Creates a map create operation. The server creates a map with the given order at the level
+/// that `ctx` gives.
+///
+/// With an empty `ctx`, this is the same as [`set_order`].
 #[must_use]
 pub fn create(bin: impl Into<String>, map_order: MapOrder, ctx: Vec<CdtContext>) -> Operation {
     if ctx.is_empty() {
@@ -295,10 +289,9 @@ pub fn create(bin: impl Into<String>, map_order: MapOrder, ctx: Vec<CdtContext>)
     }
 }
 
-/// Creates map create operation with a persisted index.
+/// Creates a map create operation with a persisted index.
 ///
-/// Server creates map at the top level with a persisted index. The persisted index flag (0x10)
-/// is OR'd with the map order to signal the server to maintain a separate index data structure.
+/// The server creates a top-level map with the given order and keeps a separate index for it.
 #[must_use]
 pub fn create_with_index(bin: impl Into<String>, map_order: MapOrder) -> Operation {
     let cdt_op = CdtOperation {
@@ -314,11 +307,12 @@ pub fn create_with_index(bin: impl Into<String>, map_order: MapOrder) -> Operati
     }
 }
 
-/// Creates set map policy operation. Server sets the map policy attributes.
-/// Server does not return a result.
+/// Creates a set map policy operation. The server sets the map policy attributes.
+/// The server does not return a result.
 ///
-/// The required map policy attributes can be changed after the map has been created.
-/// Supports optional CDT context for nested map operations.
+/// You can change the map policy attributes after the server creates the map.
+/// `ctx` selects a nested map. With a non-empty `ctx`, the client does not send the persisted
+/// index flag.
 #[must_use]
 pub fn set_policy(policy: &MapPolicy, bin: impl Into<String>, ctx: Vec<CdtContext>) -> Operation {
     let mut attr = policy.order_attr();
@@ -339,10 +333,10 @@ pub fn set_policy(policy: &MapPolicy, bin: impl Into<String>, ctx: Vec<CdtContex
     }
 }
 
-/// Creates set map policy operation. Server set the map policy attributes. Server does not
-/// return a result.
+/// Creates a set map order operation. The server sets the order of the map. The server does
+/// not return a result.
 ///
-/// The required map policy attributes can be changed after the map has been created.
+/// You can change the order after the server creates the map.
 #[must_use]
 pub fn set_order(bin: impl Into<String>, map_order: MapOrder) -> Operation {
     let cdt_op = CdtOperation {
@@ -358,11 +352,11 @@ pub fn set_order(bin: impl Into<String>, map_order: MapOrder) -> Operation {
     }
 }
 
-/// Creates map put operation. Server writes the key/value item to the map bin and returns the
+/// Creates a map put operation. The server writes the key/value item to the map bin and returns the
 /// map size.
 ///
-/// The required map policy dictates the type of map to create when it does not exist. The map
-/// policy also specifies the mode used when writing items to the map.
+/// The map policy gives the type of map to create when the map does not exist. It also gives the
+/// write flags for the items.
 #[must_use]
 pub fn put(policy: &MapPolicy, bin: impl Into<String>, key: Value, val: Value) -> Operation {
     let with_flags = policy.flags != MapWriteFlags::DEFAULT;
@@ -387,15 +381,15 @@ pub fn put(policy: &MapPolicy, bin: impl Into<String>, key: Value, val: Value) -
     }
 }
 
-/// Creates map put items operation. Server writes each map item to the map bin and returns the
-/// map size.
+/// Creates a map put items operation. The server writes each map item to the map bin and returns
+/// the map size.
 ///
-/// The required map policy dictates the type of map to create when it does not exist. The map
-/// policy also specifies the mode used when writing items to the map.
+/// The map policy gives the type of map to create when the map does not exist. It also gives the
+/// write flags for the items.
 ///
-/// With an ordered map policy ([`MapOrder::KeyOrdered`] or [`MapOrder::KeyValueOrdered`]),
-/// `HashMap` and `IndexMap` items are sorted client-side and sent with the key-ordered wire
-/// header, so the server can merge them without re-sorting.
+/// With an ordered map policy ([`MapOrder::KeyOrdered`] or [`MapOrder::KeyValueOrdered`]), the
+/// client sorts `HashMap` and `IndexMap` items and sends them with the key-ordered wire header. The
+/// server can then merge them without a second sort.
 #[allow(clippy::implicit_hasher)]
 pub fn put_items<M: MapLike<Value, Value>>(policy: &MapPolicy, bin: impl Into<String>, items: M) -> Operation {
     // With an ordered map policy the items are sent pre-sorted with the
@@ -431,11 +425,11 @@ pub fn put_items<M: MapLike<Value, Value>>(policy: &MapPolicy, bin: impl Into<St
     }
 }
 
-/// Creates map increment operation. Server increments values by `incr` for all items identified
-/// by the key and returns the final result. Valid only for numbers.
+/// Creates a map increment operation. The server adds `incr` to the value of the item with the
+/// given key and returns the final result. The value must be a number.
 ///
-/// The required map policy dictates the type of map to create when it does not exist. The map
-/// policy also specifies the mode used when writing items to the map.
+/// The map policy gives the type of map to create when the map does not exist. The client sends
+/// only the order of the policy, not its write flags.
 #[must_use]
 pub fn increment_value(policy: &MapPolicy, bin: impl Into<String>, key: Value, incr: Value) -> Operation {
     let mut args = vec![CdtArgument::Value(key)];
@@ -456,11 +450,11 @@ pub fn increment_value(policy: &MapPolicy, bin: impl Into<String>, key: Value, i
     }
 }
 
-/// Creates map decrement operation. Server decrements values by `decr` for all items identified
-/// by the key and returns the final result. Valid only for numbers.
+/// Creates a map decrement operation. The server subtracts `decr` from the value of the item with
+/// the given key and returns the final result. The value must be a number.
 ///
-/// The required map policy dictates the type of map to create when it does not exist. The map
-/// policy also specifies the mode used when writing items to the map.
+/// The map policy gives the type of map to create when the map does not exist. The client sends
+/// only the order of the policy, not its write flags.
 #[must_use]
 pub fn decrement_value(policy: &MapPolicy, bin: impl Into<String>, key: Value, decr: Value) -> Operation {
     let mut args = vec![CdtArgument::Value(key)];
@@ -481,8 +475,8 @@ pub fn decrement_value(policy: &MapPolicy, bin: impl Into<String>, key: Value, d
     }
 }
 
-/// Creates map clear operation. Server removes all items in the map. Server does not return a
-/// result.
+/// Creates a map clear operation. The server removes all items in the map. The server does not
+/// return a result.
 #[must_use]
 pub fn clear(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -498,8 +492,8 @@ pub fn clear(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates map remove operation. Server removes the map item identified by the key and returns
-/// the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map item with the given key and returns
+/// the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_key(
     bin: impl Into<String>,
@@ -522,8 +516,8 @@ pub fn remove_by_key(
     }
 }
 
-/// Creates map remove operation. Server removes map items identified by keys and returns
-/// removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map items with one of the given keys and
+/// returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_key_list(
     bin: impl Into<String>,
@@ -546,11 +540,12 @@ pub fn remove_by_key_list(
     }
 }
 
-/// Creates map remove operation.
+/// Creates a map remove operation.
 ///
-/// Server removes map items identified by the key range (`begin` inclusive, `end` exclusive).
-/// If `begin` is `Value::Nil`, the range is less than `end`. If `end` is `Value::Nil`, the
-/// range is greater than equal to `begin`. Server returns removed data specified by `return_type`.
+/// The server removes the map items in the given key range (`begin` inclusive, `end` exclusive). If
+/// `begin` is nil, the range is everything less than `end`. If `end` is nil, the range is
+/// everything greater than or equal to `begin`. The server returns the removed data that
+/// `return_type` selects.
 #[must_use]
 pub fn remove_by_key_range(
     bin: impl Into<String>,
@@ -578,8 +573,8 @@ pub fn remove_by_key_range(
     }
 }
 
-/// Creates map remove operation. Server removes the map items identified by value and returns
-/// the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map items with the given value and
+/// returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_value(
     bin: impl Into<String>,
@@ -602,8 +597,8 @@ pub fn remove_by_value(
     }
 }
 
-/// Creates map remove operation. Server removes the map items identified by values and returns
-/// the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map items with one of the given values
+/// and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_value_list(
     bin: impl Into<String>,
@@ -626,12 +621,12 @@ pub fn remove_by_value_list(
     }
 }
 
-/// Creates map remove operation.
+/// Creates a map remove operation.
 ///
-/// Server removes map items identified by value range (`begin` inclusive, `end` exclusive).
-/// If `begin` is `Value::Nil`, the range is less than `end`. If `end` is `Value::Nil`, the
-/// range is greater than equal to `begin`. Server returns the removed data specified by
-/// `return_type`.
+/// The server removes the map items in the given value range (`begin` inclusive, `end` exclusive).
+/// If `begin` is nil, the range is everything less than `end`. If `end` is nil, the range is
+/// everything greater than or equal to `begin`. The server returns the removed data that
+/// `return_type` selects.
 #[must_use]
 pub fn remove_by_value_range(
     bin: impl Into<String>,
@@ -659,8 +654,8 @@ pub fn remove_by_value_range(
     }
 }
 
-/// Creates map remove operation. Server removes the map item identified by the index and return
-/// the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map item at the given index and returns
+/// the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_index(
     bin: impl Into<String>,
@@ -683,8 +678,8 @@ pub fn remove_by_index(
     }
 }
 
-/// Creates map remove operation. Server removes `count` map items starting at the specified
-/// index and returns the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes `count` map items starting at the specified
+/// index and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_index_range(
     bin: impl Into<String>,
@@ -709,8 +704,8 @@ pub fn remove_by_index_range(
     }
 }
 
-/// Creates map remove operation. Server removes the map items starting at the specified index
-/// to the end of the map and returns the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map items starting at the specified index
+/// to the end of the map and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_index_range_from(
     bin: impl Into<String>,
@@ -733,8 +728,8 @@ pub fn remove_by_index_range_from(
     }
 }
 
-/// Creates map remove operation. Server removes the map item identified by rank and returns the
-/// removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map item at the given rank and returns
+/// the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_rank(
     bin: impl Into<String>,
@@ -757,8 +752,8 @@ pub fn remove_by_rank(
     }
 }
 
-/// Creates map remove operation. Server removes `count` map items starting at the specified
-/// rank and returns the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes `count` map items starting at the specified
+/// rank and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_rank_range(
     bin: impl Into<String>,
@@ -783,8 +778,8 @@ pub fn remove_by_rank_range(
     }
 }
 
-/// Creates map remove operation. Server removes the map items starting at the specified rank to
-/// the last ranked item and returns the removed data specified by `return_type`.
+/// Creates a map remove operation. The server removes the map items starting at the specified rank
+/// to the last ranked item and returns the removed data that `return_type` selects.
 #[must_use]
 pub fn remove_by_rank_range_from(
     bin: impl Into<String>,
@@ -807,7 +802,7 @@ pub fn remove_by_rank_range_from(
     }
 }
 
-/// Creates map size operation. Server returns the size of the map.
+/// Creates a map size operation. The server returns the size of the map.
 #[must_use]
 pub fn size(bin: impl Into<String>) -> Operation {
     let cdt_op = CdtOperation {
@@ -823,8 +818,8 @@ pub fn size(bin: impl Into<String>) -> Operation {
     }
 }
 
-/// Creates map get by key operation. Server selects the map item identified by the key and
-/// returns the selected data specified by `return_type`.
+/// Creates a map get by key operation. The server selects the map item with the given key and
+/// returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_key(
     bin: impl Into<String>,
@@ -847,12 +842,12 @@ pub fn get_by_key(
     }
 }
 
-/// Creates map get by key range operation.
+/// Creates a map get by key range operation.
 ///
-/// Server selects the map items identified by the key range (`begin` inclusive, `end`
-/// exclusive). If `begin` is `Value::Nil`, the range is less than `end`. If `end` is
-/// `Value::Nil` the range is greater than equal to `begin`. Server returns the selected data
-/// specified by `return_type`.
+/// The server selects the map items in the given key range (`begin` inclusive, `end` exclusive). If
+/// `begin` is nil, the range is everything less than `end`. If `end` is nil, the range is
+/// everything greater than or equal to `begin`. The server returns the data that `return_type`
+/// selects.
 #[must_use]
 pub fn get_by_key_range(
     bin: impl Into<String>,
@@ -880,8 +875,8 @@ pub fn get_by_key_range(
     }
 }
 
-/// Creates map get by value operation. Server selects the map items identified by value and
-/// returns the selected data specified by `return_type`.
+/// Creates a map get by value operation. The server selects the map items with the given value and
+/// returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_value(
     bin: impl Into<String>,
@@ -904,12 +899,12 @@ pub fn get_by_value(
     }
 }
 
-/// Creates map get by value range operation.
+/// Creates a map get by value range operation.
 ///
-/// Server selects the map items identified by the value range (`begin` inclusive, `end`
-/// exclusive). If `begin` is `Value::Nil`, the range is less than `end`. If `end` is
-/// `Value::Nil`, the range is greater than equal to `begin`. Server returns the selected data
-/// specified by `return_type`.
+/// The server selects the map items in the given value range (`begin` inclusive, `end` exclusive).
+/// If `begin` is nil, the range is everything less than `end`. If `end` is nil, the range is
+/// everything greater than or equal to `begin`. The server returns the data that `return_type`
+/// selects.
 #[must_use]
 pub fn get_by_value_range(
     bin: impl Into<String>,
@@ -937,8 +932,8 @@ pub fn get_by_value_range(
     }
 }
 
-/// Creates map get by index operation. Server selects the map item identified by index and
-/// returns the selected data specified by `return_type`.
+/// Creates a map get by index operation. The server selects the map item at the given index and
+/// returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_index(
     bin: impl Into<String>,
@@ -961,8 +956,8 @@ pub fn get_by_index(
     }
 }
 
-/// Creates map get by index range operation. Server selects `count` map items starting at the
-/// specified index and returns the selected data specified by `return_type`.
+/// Creates a map get by index range operation. The server selects `count` map items starting at the
+/// specified index and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_index_range(
     bin: impl Into<String>,
@@ -987,9 +982,8 @@ pub fn get_by_index_range(
     }
 }
 
-/// Creates map get by index range operation. Server selects the map items starting at the
-/// specified index to the end of the map and returns the selected data specified by
-/// `return_type`.
+/// Creates a map get by index range operation. The server selects the map items starting at the
+/// specified index to the end of the map and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_index_range_from(
     bin: impl Into<String>,
@@ -1012,8 +1006,8 @@ pub fn get_by_index_range_from(
     }
 }
 
-/// Creates map get by rank operation. Server selects the map item identified by rank and
-/// returns the selected data specified by `return_type`.
+/// Creates a map get by rank operation. The server selects the map item at the given rank and
+/// returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_rank(
     bin: impl Into<String>,
@@ -1036,8 +1030,8 @@ pub fn get_by_rank(
     }
 }
 
-/// Creates map get rank range operation. Server selects `count` map items at the specified
-/// rank and returns the selected data specified by `return_type`.
+/// Creates a map get by rank range operation. The server selects `count` map items starting at the
+/// specified rank and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_rank_range(
     bin: impl Into<String>,
@@ -1062,9 +1056,8 @@ pub fn get_by_rank_range(
     }
 }
 
-/// Creates map get by rank range operation. Server selects the map items starting at the
-/// specified rank to the last ranked item and returns the selected data specified by
-/// `return_type`.
+/// Creates a map get by rank range operation. The server selects the map items starting at the
+/// specified rank to the last ranked item and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_rank_range_from(
     bin: impl Into<String>,
@@ -1087,9 +1080,9 @@ pub fn get_by_rank_range_from(
     }
 }
 
-/// Creates a map remove by key relative to index range operation.
-/// Server removes map items nearest to key and greater by index.
-/// Server returns removed data specified by returnType.
+/// Creates a map remove by key relative to index range operation. The server removes the map items
+/// nearest to `key` and greater, by index. The server returns the removed data that `return_type`
+/// selects.
 ///
 /// Examples for map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -1123,9 +1116,10 @@ pub fn remove_by_key_relative_index_range(
     }
 }
 
-/// Creates map remove by key relative to index range operation.
-/// Server removes map items nearest to key and greater by index with a count limit.
-/// Server returns removed data specified by returnType.
+/// Creates a map remove by key relative to index range operation.
+///
+/// The server removes the map items nearest to `key` and greater, by index, up to `count` items.
+/// The server returns the removed data that `return_type` selects.
 ///
 /// Examples for map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -1161,9 +1155,10 @@ pub fn remove_by_key_relative_index_range_count(
     }
 }
 
-/// reates a map remove by value relative to rank range operation.
-/// Server removes map items nearest to value and greater by relative rank.
-/// Server returns removed data specified by returnType.
+/// Creates a map remove by value relative to rank range operation.
+///
+/// The server removes the map items nearest to `value` and greater, by relative rank. The server
+/// returns the removed data that `return_type` selects.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///
@@ -1196,8 +1191,8 @@ pub fn remove_by_value_relative_rank_range(
 
 /// Creates a map remove by value relative to rank range operation.
 ///
-/// Server removes map items nearest to value and greater by relative rank with a count limit.
-/// Server returns removed data specified by returnType.
+/// The server removes the map items nearest to `value` and greater, by relative rank, up to `count`
+/// items. The server returns the removed data that `return_type` selects.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///
@@ -1230,8 +1225,8 @@ pub fn remove_by_value_relative_rank_range_count(
     }
 }
 
-/// Creates a map get by key list operation.
-/// Server selects map items identified by keys and returns selected data specified by returnType.
+/// Creates a map get by key list operation. The server selects the map items with one of the given
+/// keys and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_key_list(
     bin: impl Into<String>,
@@ -1254,8 +1249,8 @@ pub fn get_by_key_list(
     }
 }
 
-/// Creates a map get by value list operation.
-/// Server selects map items identified by values and returns selected data specified by returnType.
+/// Creates a map get by value list operation. The server selects the map items with one of the
+/// given values and returns the data that `return_type` selects.
 #[must_use]
 pub fn get_by_value_list(
     bin: impl Into<String>,
@@ -1278,9 +1273,8 @@ pub fn get_by_value_list(
     }
 }
 
-/// Creates a map get by key relative to index range operation.
-/// Server selects map items nearest to key and greater by index.
-/// Server returns selected data specified by returnType.
+/// Creates a map get by key relative to index range operation. The server selects the map items
+/// nearest to `key` and greater, by index. The server returns the data that `return_type` selects.
 ///
 /// Examples for ordered map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -1315,8 +1309,9 @@ pub fn get_by_key_relative_index_range(
 }
 
 /// Creates a map get by key relative to index range operation.
-/// Server selects map items nearest to key and greater by index with a count limit.
-/// Server returns selected data specified by returnType.
+///
+/// The server selects the map items nearest to `key` and greater, by index, up to `count` items.
+/// The server returns the data that `return_type` selects.
 ///
 /// Examples for ordered map [{0=17},{4=2},{5=15},{9=10}]:
 ///
@@ -1352,9 +1347,9 @@ pub fn get_by_key_relative_index_range_count(
     }
 }
 
-/// Creates a map get by value relative to rank range operation.
-/// Server selects map items nearest to value and greater by relative rank.
-/// Server returns selected data specified by returnType.
+/// Creates a map get by value relative to rank range operation. The server selects the map items
+/// nearest to `value` and greater, by relative rank. The server returns the data that `return_type`
+/// selects.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///
@@ -1387,8 +1382,8 @@ pub fn get_by_value_relative_rank_range(
 
 /// Creates a map get by value relative to rank range operation.
 ///
-/// Server selects map items nearest to value and greater by relative rank with a count limit.
-/// Server returns selected data specified by returnType.
+/// The server selects the map items nearest to `value` and greater, by relative rank, up to `count`
+/// items. The server returns the data that `return_type` selects.
 ///
 /// Examples for map [{4=2},{9=10},{5=15},{0=17}]:
 ///

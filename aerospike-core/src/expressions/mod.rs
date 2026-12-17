@@ -13,7 +13,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Functions used for Filter Expressions. This module requires Aerospike Server version >= 5.2
+//! Builders for filter expressions. Requires Aerospike Server 5.2 or later.
 
 /// Server-compiled AEL (Aerospike Expression Language) filters: the client
 /// packs the text and the server parses it (8.2.0+).
@@ -44,7 +44,8 @@ use crate::{Error, Result};
 use crate::{ParticleType, Value};
 use std::fmt::Debug;
 
-/// Expression data types for use in filter expressions on Map and List operations.
+/// The data type of an expression: the type of a bin, of a record key, or of
+/// the result of a list, map, bit, HLL or path expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpType {
     /// Nil.
@@ -190,10 +191,11 @@ impl LoopVarPart {
     }
 }
 
-/// Filter expression, which can be applied to most commands to control which records are affected.
+/// A filter expression. Most commands take one to select the records they
+/// affect.
 ///
-/// Filter expressions are created using the functions in the
-/// [expressions](crate::expressions) module and its submodules.
+/// Build one with the functions of the [expressions](crate::expressions)
+/// module and its submodules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expression {
     /// The Operation code
@@ -523,10 +525,10 @@ impl Expression {
     }
 }
 
-/// Creates a record key expression of specified type.
+/// Creates a record key expression of the specified type.
 /// ```
 /// use aerospike::expressions::{ExpType, ge, int_val, key};
-/// // Integer record key >= 100000
+/// // Integer record key >= 10000
 /// let _ = ge(key(ExpType::Int), int_val(10000));
 /// ```
 #[must_use]
@@ -543,10 +545,14 @@ pub fn key(exp_type: ExpType) -> Expression {
 
 /// Creates an expression from a base64-encoded expression string.
 ///
-/// Packed bytes are opaque to the client, so an expression rebuilt this way
-/// skips the check that refuses a vector expression when not every node in
-/// the cluster supports vectors. A node without vector support then refuses
-/// the expression itself, as it does any expression it cannot parse.
+/// The client does not read the packed bytes. So it cannot refuse a vector
+/// expression when a node of the cluster does not support vectors. Such a
+/// node refuses the expression itself, as it refuses any expression it
+/// cannot parse.
+///
+/// # Errors
+///
+/// `BadResponse` when `b64` is not valid base64.
 pub fn from_base64(b64: &str) -> Result<Expression> {
     let bytes = BASE64
         .decode(b64)
@@ -554,13 +560,11 @@ pub fn from_base64(b64: &str) -> Result<Expression> {
     Ok(from_packed_bytes(bytes))
 }
 
-/// Build an expression from already-packed wire bytes.
+/// Builds an expression from wire bytes that are already packed.
 ///
-/// Used when restoring
-/// an expression-form CDT context entry from `ctx_from_bytes` — we don't
-/// re-parse the expression structure, we just keep the raw bytes so a
-/// later pack emits them verbatim. Mirrors what `from_base64` does, minus
-/// the base64 decode.
+/// The client does not parse the bytes. It keeps them and writes them
+/// unchanged when it packs the expression. [`from_base64`] does the same
+/// after it decodes the base64 text.
 #[must_use]
 pub const fn from_packed_bytes(bytes: Vec<u8>) -> Expression {
     Expression {
@@ -575,9 +579,10 @@ pub const fn from_packed_bytes(bytes: Vec<u8>) -> Expression {
     }
 }
 
-/// Creates an expression that returns whether the primary key is stored in the record meta data.
+/// Creates an expression that returns whether the record meta data holds the primary key.
 ///
-/// This would occur when [`WritePolicy::send_key`](crate::WritePolicy::send_key) is true on record write.
+/// The server stores the key when [`WritePolicy::send_key`](crate::WritePolicy::send_key) is true
+/// on the write of the record.
 /// ```
 /// // Key exists in record meta data
 /// use aerospike::expressions::key_exists;
@@ -588,16 +593,16 @@ pub fn key_exists() -> Expression {
     Expression::new(Some(ExpOp::KeyExists), None, None, None, None, None)
 }
 
-/// Creates 64 bit int bin expression.
+/// Creates a bin expression of the value type that the caller supplies.
+///
+/// Use the typed accessors (`int_bin`, `string_bin` and so on) when the code
+/// knows the bin type at compile time. Use this form when the bin type is
+/// known only at run time. Both forms pack the same bytes.
 /// ```
 /// // Integer bin "a" == 500
 /// use aerospike::expressions::{int_bin, int_val, eq};
 /// let _ = eq(int_bin("a".to_string()), int_val(500));
 /// ```
-/// Creates a bin expression with an explicitly supplied value type.
-/// Prefer the typed accessors (`int_bin`, `string_bin`, …) when the bin
-/// type is known at compile time; this generic form is for callers whose
-/// bin types are only known at run time.
 #[must_use]
 pub fn bin(name: impl Into<String>, exp_type: ExpType) -> Expression {
     Expression::new(
@@ -844,11 +849,11 @@ pub fn set_name() -> Expression {
     Expression::new(Some(ExpOp::SetName), None, None, None, None, None)
 }
 
-/// Creates expression that returns the record size. This expression usually evaluates
-/// quickly because record meta data is cached in memory.
+/// Creates an expression that returns the record size. This expression usually evaluates
+/// quickly because the server caches record meta data in memory.
 ///
-/// Requires server version 7.0+, where it replaces the older `device_size` and
-/// `memory_size` expressions (equivalent there, deprecated by the server since 8.1).
+/// Requires server version 7.0+. There it replaces the older `device_size` and
+/// `memory_size` expressions, which the server deprecates since 8.1.
 ///
 /// ```
 /// use aerospike::expressions::{ge, record_size, int_val};
@@ -872,8 +877,8 @@ pub fn last_update() -> Expression {
     Expression::new(Some(ExpOp::LastUpdate), None, None, None, None, None)
 }
 
-/// Creates expression that returns milliseconds since the record was last updated.
-/// This expression usually evaluates quickly because record meta data is cached in memory.
+/// Creates an expression that returns the milliseconds since the last update of the record.
+/// This expression usually evaluates quickly because the server caches record meta data in memory.
 ///
 /// ```
 /// // Record last updated more than 2 hours ago
@@ -889,8 +894,8 @@ pub fn since_update() -> Expression {
 /// nanoseconds since 1970-01-01 epoch.
 /// ```
 /// // Expires on 2020-08-01
-/// use aerospike::expressions::{and, ge, last_update, float_val, lt};
-/// let _ = and(vec![ge(last_update(), float_val(1.5962E+18)), lt(last_update(), float_val(1.5963E+18))]);
+/// use aerospike::expressions::{and, ge, void_time, float_val, lt};
+/// let _ = and(vec![ge(void_time(), float_val(1.5962E+18)), lt(void_time(), float_val(1.5963E+18))]);
 /// ```
 #[must_use]
 pub fn void_time() -> Expression {
@@ -908,8 +913,8 @@ pub fn ttl() -> Expression {
     Expression::new(Some(ExpOp::TTL), None, None, None, None, None)
 }
 
-/// Creates expression that returns if record has been deleted and is still in tombstone state.
-/// This expression usually evaluates quickly because record meta data is cached in memory.
+/// Creates an expression that returns whether the record is deleted and still in tombstone state.
+/// This expression usually evaluates quickly because the server caches record meta data in memory.
 ///
 /// ```
 /// // Deleted records that are in tombstone state.
@@ -993,25 +998,25 @@ pub fn bool_val(val: bool) -> Expression {
     Expression::new(None, Some(Value::from(val)), None, None, None, None)
 }
 
-/// Creates a string bin value.
+/// Creates a string value.
 #[must_use]
 pub fn string_val(val: impl Into<String>) -> Expression {
     Expression::new(None, Some(Value::String(val.into())), None, None, None, None)
 }
 
-/// Creates a 64-bit float bin value.
+/// Creates a 64-bit float value.
 #[must_use]
 pub fn float_val(val: f64) -> Expression {
     Expression::new(None, Some(Value::from(val)), None, None, None, None)
 }
 
-/// Creates a blob bin value.
+/// Creates a blob value.
 #[must_use]
 pub fn blob_val(val: Vec<u8>) -> Expression {
     Expression::new(None, Some(Value::from(val)), None, None, None, None)
 }
 
-/// Creates a list bin value.
+/// Creates a list value.
 #[must_use]
 pub fn list_val(val: Vec<Value>) -> Expression {
     Expression::new(
@@ -1024,17 +1029,17 @@ pub fn list_val(val: Vec<Value>) -> Expression {
     )
 }
 
-/// Creates a map bin value. Accepts any of the three map collection
-/// types — `HashMap`, `IndexMap` or `BTreeMap` — via
-/// [`MapLike`].
+/// Creates a map value. Takes any of the three map collection types
+/// (`HashMap`, `IndexMap` or `BTreeMap`) through [`MapLike`].
 ///
-/// To compare whole maps in an expression (`eq`, `lt`, … — supported for
-/// ordered maps since server 6.3), pass a `BTreeMap`: it is packed with
-/// the K-ordered wire flag, and comparisons against a K-ordered bin then
-/// follow the canonical map order (length first, then entry-wise).
-/// `HashMap`/`IndexMap` literals are packed in canonical (key-sorted)
-/// form without the flag; comparisons involving an unordered operand on
-/// either side require server AER-6930 (8.1.2.3+).
+/// To compare whole maps in an expression (`eq`, `lt` and so on), pass a
+/// `BTreeMap`. The server compares ordered maps since version 6.3. The
+/// client packs a `BTreeMap` with the K-ordered wire flag. A comparison
+/// against a K-ordered bin then follows the canonical map order: length
+/// first, then entry by entry. The client packs a `HashMap` or an
+/// `IndexMap` in canonical (key-sorted) form without the flag. A comparison
+/// with an unordered operand on either side needs server 8.1.2.3 or later
+/// (AER-6930).
 #[allow(clippy::implicit_hasher)]
 pub fn map_val<M: MapLike<Value, Value>>(val: M) -> Expression {
     Expression::new(
@@ -1152,8 +1157,8 @@ pub const fn xor(exps: Vec<Expression>) -> Expression {
 }
 
 /// Creates an "exclusive" operator: true when exactly one of the
-/// expressions is true (alias of [`xor`] — both compile to the same server
-/// opcode).
+/// expressions is true. An alias of [`xor`]: both pack the same server
+/// opcode.
 /// ```
 /// // exactly one of a == 0, b == 0
 /// use aerospike::expressions::{exclusive, eq, int_bin, int_val};
@@ -1193,7 +1198,7 @@ pub fn eq(left: Expression, right: Expression) -> Expression {
     }
 }
 
-/// Creates not equal (!=) expression
+/// Creates not equal (!=) expression.
 /// ```
 /// // a != 13
 /// use aerospike::expressions::{ne, int_bin, int_val};
@@ -1295,7 +1300,7 @@ pub fn le(left: Expression, right: Expression) -> Expression {
 
 /// Creates "add" (+) operator that applies to a variable number of expressions.
 ///
-/// Return sum of all `FilterExpressions` given. All arguments must resolve to the same type (integer or float).
+/// Returns the sum of all the expressions. All arguments must resolve to the same type (integer or float).
 /// Requires server version 5.6.0+.
 /// ```
 /// use aerospike::expressions::{eq, num_add, int_bin, int_val};
@@ -1318,9 +1323,9 @@ pub const fn num_add(exps: Vec<Expression>) -> Expression {
 
 /// Creates "subtract" (-) operator that applies to a variable number of expressions.
 ///
-/// If only one `FilterExpressions` is provided, return the negation of that argument.
-/// Otherwise, return the sum of the 2nd to Nth `FilterExpressions` subtracted from the 1st
-/// `FilterExpressions`. All `FilterExpressions` must resolve to the same type (integer or float).
+/// With one expression, returns the negation of that expression.
+/// With more, returns the first expression minus the sum of the others.
+/// All expressions must resolve to the same type (integer or float).
 /// Requires server version 5.6.0+.
 /// ```
 /// use aerospike::expressions::{gt, num_sub, int_bin, int_val};
@@ -1343,8 +1348,8 @@ pub const fn num_sub(exps: Vec<Expression>) -> Expression {
 
 /// Creates "multiply" (*) operator that applies to a variable number of expressions.
 ///
-/// Return the product of all `FilterExpressions`. If only one `FilterExpressions` is supplied, return
-/// that `FilterExpressions`. All `FilterExpressions` must resolve to the same type (integer or float).
+/// Returns the product of all the expressions. With one expression, returns that expression.
+/// All expressions must resolve to the same type (integer or float).
 /// Requires server version 5.6.0+.
 /// ```
 /// use aerospike::expressions::{lt, num_mul, int_val, int_bin};
@@ -1367,9 +1372,9 @@ pub const fn num_mul(exps: Vec<Expression>) -> Expression {
 
 /// Creates "divide" (/) operator that applies to a variable number of expressions.
 ///
-/// If there is only one `FilterExpressions`, returns the reciprocal for that `FilterExpressions`.
-/// Otherwise, return the first `FilterExpressions` divided by the product of the rest.
-/// All `FilterExpressions` must resolve to the same type (integer or float).
+/// With one expression, returns the reciprocal of that expression.
+/// With more, returns the first expression divided by the product of the others.
+/// All expressions must resolve to the same type (integer or float).
 /// Requires server version 5.6.0+.
 /// ```
 /// use aerospike::expressions::{lt, int_val, int_bin, num_div};
@@ -1480,7 +1485,7 @@ pub fn num_abs(value: Expression) -> Expression {
 
 /// Creates expression that rounds a floating point number down to the closest integer value.
 /// The return type is float.
-// Requires server version 5.6.0+.
+/// Requires server version 5.6.0+.
 /// ```
 /// // floor(2.95) == 2.0
 /// use aerospike::expressions::{eq, num_floor, float_val};
@@ -1522,7 +1527,7 @@ pub fn num_ceil(num: Expression) -> Expression {
     }
 }
 
-/// Creates expression that converts an integer to a float.
+/// Creates expression that converts a float to an integer.
 /// Requires server version 5.6.0+.
 /// ```
 /// // int(2.5) == 2
@@ -1543,7 +1548,7 @@ pub fn to_int(num: Expression) -> Expression {
     }
 }
 
-/// Creates expression that converts a float to an integer.
+/// Creates expression that converts an integer to a float.
 /// Requires server version 5.6.0+.
 /// ```
 /// // float(2) == 2.0
@@ -1675,7 +1680,7 @@ pub fn int_lshift(value: Expression, shift: Expression) -> Expression {
 /// Creates integer "logical right shift" (>>>) operator.
 /// Requires server version 5.6.0+.
 /// ```
-/// // a >> 8 > 0xff
+/// // a >>> 8 > 0xff
 /// use aerospike::expressions::{int_val, int_bin, gt, int_rshift};
 /// let _ = gt(int_rshift(int_bin("a".to_string()), int_val(8)), int_val(0xff));
 /// ```
@@ -1697,7 +1702,7 @@ pub fn int_rshift(value: Expression, shift: Expression) -> Expression {
 /// The sign bit is preserved and not shifted.
 /// Requires server version 5.6.0+.
 /// ```
-/// // a >>> 8 > 0xff
+/// // a >> 8 > 0xff
 /// use aerospike::expressions::{int_val, int_bin, gt, int_arshift};
 /// let _ = gt(int_arshift(int_bin("a".to_string()), int_val(8)), int_val(0xff));
 /// ```
@@ -1736,11 +1741,11 @@ pub fn int_count(exp: Expression) -> Expression {
     }
 }
 
-/// Creates expression that scans integer bits from left (most significant bit) to right, looking for a search bit value.
+/// Creates expression that scans integer bits from left (most significant bit) to right for a search bit value.
 ///
-/// When the search value is found, the index of that bit (where the most significant bit is
-/// index 0) is returned. If "search" is true, the scan will search for the bit
-/// value 1. If "search" is false it will search for bit value 0.
+/// The expression returns the index of the first bit that has the search value. The most
+/// significant bit is index 0. When `search` is true, the scan looks for bit value 1.
+/// When `search` is false, it looks for bit value 0.
 /// Requires server version 5.6.0+.
 /// ```
 /// // lscan(a, true) == 4
@@ -1761,11 +1766,11 @@ pub fn int_lscan(value: Expression, search: Expression) -> Expression {
     }
 }
 
-/// Creates expression that scans integer bits from right (least significant bit) to left, looking for a search bit value.
+/// Creates expression that scans integer bits from right (least significant bit) to left for a search bit value.
 ///
-/// When the search value is found, the index of that bit (where the most significant bit is
-/// index 0) is returned. If "search" is true, the scan will search for the bit
-/// value 1. If "search" is false it will search for bit value 0.
+/// The expression returns the index of the first bit that has the search value. The most
+/// significant bit is index 0. When `search` is true, the scan looks for bit value 1.
+/// When `search` is false, it looks for bit value 0.
 /// Requires server version 5.6.0+.
 /// ```
 /// // rscan(a, true) == 4
@@ -1834,8 +1839,8 @@ pub const fn max(exps: Vec<Expression>) -> Expression {
 // Variables
 //--------------------------------------------------
 
-/// Conditionally select an expression from a variable number of expression pairs
-/// followed by default expression action.
+/// Selects one action expression. The arguments are pairs of a boolean expression
+/// and an action expression, and then a default action expression.
 /// Requires server version 5.6.0+.
 /// ```
 /// // Args Format: bool exp1, action exp1, bool exp2, action exp2, ..., action-default
@@ -1865,7 +1870,7 @@ pub const fn cond(exps: Vec<Expression>) -> Expression {
     }
 }
 
-/// Define variables and expressions in scope.
+/// Defines variables, and the expression that uses them.
 /// Requires server version 5.6.0+.
 /// ```
 /// // 5 < a < 10
@@ -1894,7 +1899,7 @@ pub const fn exp_let(exps: Vec<Expression>) -> Expression {
     }
 }
 
-/// Assign variable to an expression that can be accessed later.
+/// Assigns an expression to a variable, for use in the scope of an [`exp_let`].
 /// Requires server version 5.6.0+.
 /// ```
 /// // 5 < a < 10
@@ -1923,7 +1928,7 @@ pub fn def(name: impl Into<String>, value: Expression) -> Expression {
     }
 }
 
-/// Retrieve expression value from a variable.
+/// Reads the value of a variable.
 /// Requires server version 5.6.0+.
 #[must_use]
 pub fn var(name: impl Into<String>) -> Expression {
@@ -1939,9 +1944,9 @@ pub fn var(name: impl Into<String>) -> Expression {
     }
 }
 
-/// Creates unknown value. Used to intentionally fail an expression.
+/// Creates an unknown value. Use it to make an expression fail on purpose.
 ///
-/// The failure can be ignored with [`ExpWriteFlags::EVAL_NO_FAIL`](crate::operations::exp::ExpWriteFlags::EVAL_NO_FAIL)
+/// The command ignores the failure with [`ExpWriteFlags::EVAL_NO_FAIL`](crate::operations::exp::ExpWriteFlags::EVAL_NO_FAIL)
 /// or [`ExpReadFlags::EVAL_NO_FAIL`](crate::operations::exp::ExpReadFlags::EVAL_NO_FAIL).
 /// Requires server version 5.6.0+.
 ///
@@ -2203,11 +2208,10 @@ pub fn exp_remove_result() -> Expression {
     Expression::new(Some(ExpOp::ResultRemove), None, None, None, None, None)
 }
 
-/// Test whether `value` is contained in `list`. Returns a boolean
-/// expression.
+/// Tests whether `list` contains `value`. Returns a boolean expression.
 ///
-/// Both arguments are themselves expressions, so this composes with
-/// path expressions and loop variables — e.g. `in_list(loop_var, val(known_set))`.
+/// Both arguments are expressions, so this works with path expressions and
+/// loop variables.
 /// Requires Aerospike Server version >= 8.1.2.
 #[must_use]
 pub fn in_list(value: Expression, list: Expression) -> Expression {
@@ -2221,11 +2225,11 @@ pub fn in_list(value: Expression, list: Expression) -> Expression {
     )
 }
 
-/// Extract the keys of a map expression as a list.
+/// Returns the keys of a map expression as a list.
 ///
-/// Distinct from [`crate::operations::cdt_context::ctx_map_keys_in`],
-/// which is a CTX entry that *filters* a map down to a named subset of
-/// keys. This expression *converts* a map into its key list.
+/// This is not [`crate::operations::cdt_context::ctx_map_keys_in`]. That
+/// context entry filters a map to a named subset of its keys. This
+/// expression converts a map into the list of its keys.
 /// Requires Aerospike Server version >= 8.1.2.
 #[must_use]
 pub fn map_keys(map: Expression) -> Expression {
@@ -2239,7 +2243,7 @@ pub fn map_keys(map: Expression) -> Expression {
     )
 }
 
-/// Extract the values of a map expression as a list.
+/// Returns the values of a map expression as a list.
 /// Requires Aerospike Server version >= 8.1.2.
 #[must_use]
 pub fn map_values(map: Expression) -> Expression {
@@ -2255,12 +2259,12 @@ pub fn map_values(map: Expression) -> Expression {
 
 // ===== Path-based Expression Operations =====
 
-/// Create an expression that selects from a CDT bin using a path context.
+/// Creates an expression that selects from a CDT bin with a path context.
 /// Requires Aerospike Server version >= 8.1.1.
 ///
-/// Accepts any value convertible to `&[CdtContext]` — pass a slice, a
-/// `Vec<CdtContext>`, or a [`Path`](crate::operations::cdt_context::Path)
-/// directly.
+/// `ctx` is a slice of `CdtContext`: pass a slice, a reference to a
+/// `Vec<CdtContext>`, or a reference to a
+/// [`Path`](crate::operations::cdt_context::Path).
 #[must_use]
 pub fn exp_select_by_path(
     return_type: ExpType,
@@ -2283,16 +2287,14 @@ pub fn exp_select_by_path(
     }
 }
 
-/// Create an expression that modifies a CDT bin using a path context.
+/// Creates an expression that modifies a CDT bin with a path context.
 /// Requires Aerospike Server version >= 8.1.1.
 ///
-/// Like [`exp_select_by_path`] this accepts anything convertible to
-/// `&[CdtContext]`.
+/// `ctx` is a slice of `CdtContext`, as for [`exp_select_by_path`].
 ///
-/// Beyond updating values, `modify_exp` can also delete them. Passing [`exp_remove_result`]
-/// **removes** every leaf node matching the path instead of overwriting it.
-///
-/// If you prefer a simpler API, the [`exp_remove`] wrapper handles this for you:
+/// `modify_exp` gives the new value of each leaf that the path matches. Pass
+/// [`exp_remove_result`] to remove each matching leaf. The [`exp_remove`]
+/// wrapper does that in one call:
 /// ```rust
 /// use aerospike::expressions::{exp_modify_by_path, exp_remove, exp_remove_result, ExpType};
 /// use aerospike::operations::cdt_context::Path;
@@ -2425,8 +2427,8 @@ pub fn exp_modify(
     )
 }
 
-/// Convenience wrapper: modify with `NO_FAIL` so type-mismatched leaves
-/// are silently skipped instead of aborting the whole expression.
+/// Convenience wrapper: modify with `ModifyFlag::NO_FAIL`. The server skips
+/// a leaf of the wrong type and does not fail the whole expression.
 /// Requires Aerospike Server version >= 8.1.1.
 #[must_use]
 pub fn exp_modify_no_fail(
@@ -2444,10 +2446,10 @@ pub fn exp_modify_no_fail(
     )
 }
 
-/// Convenience wrapper: remove the leaves resolved by a path.
+/// Convenience wrapper: remove the leaves that a path resolves to.
 ///
-/// Equivalent
-/// to `exp_modify_by_path(return_type, ModifyFlag::DEFAULT, bin_exp, exp_remove_result(), ctx)`.
+/// The same as
+/// `exp_modify_by_path(return_type, ModifyFlag::DEFAULT, bin_exp, exp_remove_result(), ctx)`.
 /// Requires Aerospike Server version >= 8.1.1.
 #[must_use]
 pub fn exp_remove(

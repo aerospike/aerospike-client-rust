@@ -22,20 +22,23 @@
 use crate::errors::{Error, Result};
 
 #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Clone)]
-/// Holds version numbers.
+/// The version of a server node: `major.minor.patch.build`.
+///
+/// Versions compare number by number, the major number first. The
+/// `supports_*` methods tell whether a server of this version has a feature.
 pub struct Version {
-    /// Major value.
+    /// The major number.
     pub major: u64,
-    /// Minor value.
+    /// The minor number.
     pub minor: u64,
-    /// Patch value.
+    /// The patch number.
     pub patch: u64,
-    /// Build value.
+    /// The build number.
     pub build: u64,
 }
 
 impl Version {
-    /// Initializes a version number.
+    /// Builds a version from its four numbers.
     pub const fn new(major: u64, minor: u64, patch: u64, build: u64) -> Self {
         Version {
             major,
@@ -54,106 +57,110 @@ impl Version {
         self >= &Version::new(8, 1, 0, 0)
     }
 
-    /// Server supports partition scans.
+    /// The server supports partition scans (4.9.0.3).
     pub fn supports_partition_scan(&self) -> bool {
         self >= &Version::new(4, 9, 0, 3)
     }
 
-    /// Server supports query-show command.
+    /// The server supports the `query-show` and `scan-show` info commands
+    /// (5.7).
     pub fn supports_query_show(&self) -> bool {
         self >= &Version::new(5, 7, 0, 0)
     }
 
-    /// Server supports blob secondary indexes
-    /// ([`IndexType::Blob`](crate::IndexType)).
+    /// The server supports blob secondary indexes
+    /// ([`IndexType::Blob`](crate::IndexType)) (7.0).
     pub fn supports_blob_index(&self) -> bool {
         self >= &Version::new(7, 0, 0, 0)
     }
 
-    /// Server supports batch-index commands.
+    /// The server supports batch commands of any kind: reads, writes, deletes
+    /// and UDFs (6.0).
     pub fn supports_batch_any(&self) -> bool {
         self >= &Version::new(6, 0, 0, 0)
     }
 
-    /// Server supports partition queries.
+    /// The server supports partition queries (6.0).
     pub fn supports_partition_query(&self) -> bool {
         self >= &Version::new(6, 0, 0, 0)
     }
 
-    /// Server supports app-id.
+    /// The server takes the name of the client in the `user-agent-set` info
+    /// command (8.1).
     pub fn supports_app_id(&self) -> bool {
         self >= &Version::new(8, 1, 0, 0)
     }
 
-    /// Server supports CDT path expression operations (`select_by_path` / `modify_by_path`).
+    /// The server supports CDT path expression operations: `select_by_path`
+    /// and `modify_by_path` (8.1.1).
     pub fn supports_cdt_path_expressions(&self) -> bool {
         self >= &Version::new(8, 1, 1, 0)
     }
 
-    /// Server supports the enhanced expression API: `in_list`,
-    /// `map_keys`, `map_values`, `ctx_map_keys_in`, `ctx_and_filter`.
+    /// The server supports the enhanced expression API: `in_list`,
+    /// `map_keys`, `map_values`, `ctx_map_keys_in`, `ctx_and_filter` (8.1.2).
     pub fn supports_enhanced_expression_api(&self) -> bool {
         self >= &Version::new(8, 1, 2, 0)
     }
 
-    /// Server supports extended read ops (CDT, expression, bit, HLL
-    /// reads) in foreground query ops projection. Earlier servers only
-    /// accept the basic `Read` op (i.e. plain bin reads) when ops are
-    /// attached to a query.
+    /// The server supports CDT, expression, bit and HLL read operations
+    /// on a foreground query (8.1.2). An earlier server accepts only plain
+    /// bin reads as the operations of a query.
     pub fn supports_query_ops_projection_ext(&self) -> bool {
         self >= &Version::new(8, 1, 2, 0)
     }
 
-    /// Server supports Multi-Record Transactions (MRT).
+    /// The server supports transactions (8.0).
     pub fn supports_mrt(&self) -> bool {
         self >= &Version::new(8, 0, 0, 0)
     }
 
-    /// Server supports CDT string operations (`StringOperation` builders).
+    /// The server supports string operations and expressions (8.2).
     pub fn supports_string_operations(&self) -> bool {
         self >= &Version::new(8, 2, 0, 0)
     }
 
-    /// Server accepts `INTEGER` as a secondary-index type
-    /// ([`IndexType::Integer`](crate::IndexType::Integer)); older servers
-    /// only know `NUMERIC`.
+    /// The server accepts `INTEGER` as a secondary-index type
+    /// ([`IndexType::Integer`](crate::IndexType::Integer)) (8.2). An older
+    /// server knows only `NUMERIC`.
     pub fn supports_integer_index(&self) -> bool {
         self >= &Version::new(8, 2, 0, 0)
     }
 
-    /// Server creates set indexes through the sindex framework
-    /// (`sindex-create … indextype=set`), see
+    /// The server creates set indexes through the secondary-index commands
+    /// (`sindex-create … indextype=set`) (8.1.2). See
     /// [`Client::create_set_index`](crate::Client::create_set_index).
     pub fn supports_set_index(&self) -> bool {
         self >= &Version::new(8, 1, 2, 0)
     }
 
-    /// Server supports extended error detail (subcode, message, expression
-    /// trace) requested via
+    /// The server supports extended error detail: sub-code, message and
+    /// expression trace (8.2). The caller asks for it with
     /// [`BasePolicy::error_detail_verbosity`](crate::policy::BasePolicy::error_detail_verbosity).
-    /// Older servers ignore the request flags.
+    /// An older server ignores the request.
     pub fn supports_extended_error_detail(&self) -> bool {
         self >= &Version::new(8, 2, 0, 0)
     }
 
-    /// Server accepts server-compiled textual AEL on filter field 43 (`[128, <utf-8 bin>]`),
-    /// from 8.2.0 on.
+    /// The server compiles a textual AEL filter itself (8.2). The client
+    /// sends the text in filter field 43 (`[128, <utf-8 bin>]`).
     pub fn supports_server_compiled_ael(&self) -> bool {
         self >= &Version::new(8, 2, 0, 0)
     }
 
-    /// Server supports VECTOR values and expressions (8.2.1).
+    /// The server supports `VECTOR` values and expressions (8.2.1).
     pub fn supports_vector(&self) -> bool {
         self >= &Version::new(8, 2, 1, 0)
     }
 
-    /// Server supports server-side Top-K: the order-by and Top-K query fields
+    /// The server supports Top-K queries: the order-by and Top-K query fields
     /// (8.2.1).
     pub fn supports_query_top_k(&self) -> bool {
         self >= &Version::new(8, 2, 1, 0)
     }
 
-    /// Server supports two-phase server query selection (field **44** WHERE explain → execute).
+    /// The server supports two-phase query selection: explain, then execute
+    /// (8.2). The client sends the selection in field 44.
     pub fn supports_query_selection(&self) -> bool {
         self >= &Version::new(8, 2, 0, 0)
     }

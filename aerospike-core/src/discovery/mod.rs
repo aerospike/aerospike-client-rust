@@ -17,34 +17,36 @@
 //!
 //! Two plugin points decide which addresses the client connects to:
 //!
-//! - A [`SeedCandidateProvider`] returns the seed hosts the client tries when
-//!   it initializes the cluster and when it re-seeds because no node is
-//!   active. The built-in providers are [`StaticSeedCandidateProvider`] (the
-//!   hosts passed to [`Client::new`](crate::Client::new), the default),
+//! - A [`SeedCandidateProvider`] returns the seed hosts that the client
+//!   tries when it initializes the cluster, and when it seeds the cluster
+//!   again because no node is active. The built-in providers are
+//!   [`StaticSeedCandidateProvider`] (the hosts passed to
+//!   [`Client::new`](crate::Client::new), the default),
 //!   [`DnsSeedCandidateProvider`](dns::DnsSeedCandidateProvider) and, with the
 //!   `discovery-aws` feature,
 //!   [`AwsEc2TagSeedCandidateProvider`](aws::AwsEc2TagSeedCandidateProvider).
 //!   [`ClientPolicy::discovery_merge_policy`](crate::ClientPolicy::discovery_merge_policy)
 //!   combines the discovered seeds with the static ones.
-//! - An [`AddressTranslator`] rewrites each address a server advertises into
-//!   the address the client connects to. The built-in translators are
+//! - An [`AddressTranslator`] changes each address that a server advertises
+//!   into the address that the client connects to. The built-in translators
+//!   are
 //!   [`StaticMapAddressTranslator`] (host to host, the default, built from
 //!   [`ClientPolicy::ip_map`](crate::ClientPolicy::ip_map)),
 //!   [`PortMapAddressTranslator`] (`host:port` or node name to `host:port`)
-//!   and [`PassThroughAddressTranslator`] (every address unchanged). A miss
-//!   is handled by
-//!   [`ClientPolicy::translation_on_miss`](crate::ClientPolicy::translation_on_miss).
+//!   and [`PassThroughAddressTranslator`] (every address unchanged).
+//!   [`ClientPolicy::translation_on_miss`](crate::ClientPolicy::translation_on_miss)
+//!   decides what a miss does.
 //!
-//! Both are set on the [`ClientPolicy`](crate::ClientPolicy) in code, or
-//! selected from the YAML configuration file under `static.client.discovery`
-//! and `static.client.translation` (see the `dynamic-config` feature and
+//! Set both on the [`ClientPolicy`](crate::ClientPolicy) in code, or select
+//! them in the YAML configuration file under `static.client.discovery` and
+//! `static.client.translation` (see the `dynamic-config` feature and
 //! [`ClientPolicy::register_seed_candidate_provider`](crate::ClientPolicy::register_seed_candidate_provider)).
 //!
 //! # Execution modes
 //!
-//! A provider whose seeds can change
+//! The client refreshes a provider whose seeds can change
 //! ([`needs_periodic_refresh`](SeedCandidateProvider::needs_periodic_refresh))
-//! is refreshed every
+//! every
 //! [`discovery_refresh_interval`](crate::ClientPolicy::discovery_refresh_interval),
 //! in one of two modes
 //! ([`discovery_execution_mode`](crate::ClientPolicy::discovery_execution_mode)):
@@ -53,38 +55,60 @@
 //!   starts one background task that makes every refresh, the first
 //!   included, and publishes the seed list. The tend task only reads the
 //!   published list and never calls the provider, so a slow provider cannot
-//!   hold a tend. A refresh is measured against
+//!   stop a tend.
+//!
+//!   The client measures a refresh against
 //!   [`discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout)
-//!   and never cut short by it: one that takes longer logs a warning and its
-//!   result is still applied. Client construction waits for the first
-//!   refresh that long, then goes on with the seeds the merge policy leaves,
-//!   or fails with
+//!   but does not stop it. A refresh that takes longer logs a warning, and
+//!   the client still applies its result. Client construction waits that
+//!   long for the first refresh. It then continues with the seeds that the
+//!   merge policy leaves, or fails with
 //!   [`ErrorKind::SeedDiscoveryFailed`](crate::ErrorKind::SeedDiscoveryFailed)
-//!   when none are left; a first refresh that returns later is used by later
-//!   re-seeds. A tend that finds no active node re-seeds from the list it
-//!   has and asks the task for a refresh now, without waiting for it: at
-//!   most once per refresh interval, and not while a refresh is running.
-//!   [`Client::close`](crate::Client::close) waits for a refresh in flight
-//!   for at most the refresh timeout, cancels it after that, and the
-//!   provider is closed once.
-//! * [`Tend`](DiscoveryExecutionMode::Tend). No task is started. The first
-//!   refresh runs in the client constructor and later ones on the cluster
-//!   tend task, so the provider must return `true` from
+//!   when none are left. Later seeding uses a first refresh that returns
+//!   late.
+//!
+//!   A tend that finds no active node seeds the cluster again from the list
+//!   it has. It also asks the task for a refresh at once and does not wait
+//!   for it. It asks at most once per refresh interval, and not while a
+//!   refresh runs. [`Client::close`](crate::Client::close) waits for a
+//!   running refresh for at most the refresh timeout, then cancels it. The
+//!   client closes the provider once.
+//! * [`Tend`](DiscoveryExecutionMode::Tend). The client starts no task. The
+//!   first refresh runs in the client constructor, and later ones run on
+//!   the cluster tend task. The provider must therefore return `true` from
 //!   [`supports_deadline`](SeedCandidateProvider::supports_deadline) and
 //!   finish within
-//!   [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline):
-//!   the deadline is measured, not enforced. A refresh that runs past it
-//!   holds the tend until it returns, is logged and counted, and its answer
-//!   is published like any other. After three consecutive overruns the
-//!   provider is disabled for the life of the client and the seed list it
-//!   published last is kept. No urgent refresh is made in this mode.
+//!   [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline).
+//!   The client measures the deadline but does not enforce it. A refresh
+//!   that runs past it stops the tend until it returns. The client logs and
+//!   counts the overrun, and publishes the answer like any other. After
+//!   three consecutive overruns, the client disables the provider for the
+//!   life of the client and keeps the seed list that the provider published
+//!   last. The tend asks for no refresh at once in this mode.
 //!
-//! A provider that needs no periodic refresh is called once, in the client
-//! constructor, and no task is started in either mode. `dns` runs in either
-//! mode and `aws-tags` in thread mode only: a cold EC2 call takes several
-//! hundred milliseconds, more than a tend can give. A translator runs on
-//! the tend task, in memory only: no I/O of any kind, including name
-//! resolution.
+//! The client calls a provider that needs no periodic refresh once, in the
+//! client constructor, and starts no task in either mode. `dns` runs in
+//! either mode. `aws-tags` runs in thread mode only: a cold EC2 call takes
+//! several hundred milliseconds, which is more than a tend can give. A
+//! translator runs on the tend task and must work in memory only: no I/O
+//! of any kind, including name resolution.
+//!
+//! # Address collisions
+//!
+//! Two addresses are the same when their ports are equal and their host
+//! names are equal in any case. The client does not resolve names to
+//! compare them. When two nodes have the same address after translation,
+//! neither node uses it: each node tries its next address, and a live node
+//! is kept. The client also skips an address that answers under the name of
+//! a node it already has. An address that is the socket of another live
+//! node stops the attempt at that peer.
+//!
+//! A node left with no address of its own is a warning with
+//! [`ErrorKind::TranslationCollision`](crate::ErrorKind::TranslationCollision).
+//! The warning names the first three shared addresses, the node that has
+//! each, and the addresses the client did not try. The client logs each
+//! skipped address: as a warning when the translator produced it, and as
+//! information when the server advertised it.
 //!
 //! # Writing a provider
 //!
@@ -188,17 +212,17 @@ pub const BUILT_IN_TRANSLATORS: [&str; 3] = [
     PASS_THROUGH_TRANSLATOR,
 ];
 
-/// What a [`SeedCandidateProvider`] is told about the call it is answering.
+/// The data that the client gives a [`SeedCandidateProvider`] with each call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedCandidateContext {
-    /// Expected cluster name from
+    /// The expected cluster name from
     /// [`ClientPolicy::cluster_name`](crate::ClientPolicy::cluster_name).
     pub cluster_name: Option<String>,
     /// The static seed hosts passed to the client constructor.
     pub configured_seeds: Vec<Host>,
-    /// Cluster tend count when the provider is called: 0 at client
-    /// initialization, then the number of completed tend iterations.
-    /// Informational only.
+    /// The cluster tend count at the time of the call: 0 at client
+    /// initialization, then the number of completed tend iterations. For
+    /// information only.
     pub tend_iteration: u64,
 }
 
@@ -218,65 +242,69 @@ impl SeedCandidateContext {
     }
 }
 
-/// Source of the seed hosts the client tries when it initializes the cluster
-/// and when it re-seeds because no node is active.
+/// A source of the seed hosts that the client tries when it initializes the
+/// cluster, and when it seeds the cluster again because no node is active.
 ///
 /// See the [module documentation](self) for the threading rules and an
-/// example. Hosts returned are used as seeds, so they must carry the TLS name
-/// when TLS is enabled; a missing TLS name is defaulted the same way as for
-/// the configured seeds (the cluster name when set, otherwise the host name).
+/// example. The client uses the returned hosts as seeds, so they must carry
+/// the TLS name when TLS is enabled. A host without a TLS name gets the same
+/// default as a configured seed: the cluster name when set, otherwise the
+/// host name.
 #[async_trait::async_trait]
 pub trait SeedCandidateProvider: Send + Sync {
     /// Returns the current seed candidates.
     ///
-    /// Called once at client initialization with
-    /// [`tend_iteration`](SeedCandidateContext::tend_iteration) 0, before the
-    /// cluster is seeded, and on each periodic refresh from the cluster tend
-    /// task. An error at initialization is logged at warning level and the
-    /// client continues with the seeds left by the merge policy; when none
-    /// are left, construction fails with
-    /// [`ClientResultCode::SeedDiscoveryFailed`](crate::ClientResultCode::SeedDiscoveryFailed).
-    /// An error on a periodic refresh is logged at warning level and the
-    /// previous seed list is kept. A panic is caught and is an error like
-    /// any other, here and in [`close`](Self::close).
+    /// The client calls this once at client initialization with
+    /// [`tend_iteration`](SeedCandidateContext::tend_iteration) 0, before it
+    /// seeds the cluster. It also calls it on each periodic refresh: from
+    /// the discovery task in [`DiscoveryExecutionMode::Thread`], and from the
+    /// cluster tend task in [`DiscoveryExecutionMode::Tend`].
     ///
-    /// An empty list from a periodic refresh is an answer, not a failure:
-    /// the merge policy is applied to it like any other, so under
-    /// [`SeedMergePolicy::Replace`] an empty refresh leaves the client with
-    /// no seed until a later one returns hosts. An empty list at
-    /// initialization that leaves no seed after the merge fails
-    /// construction, as an error does. A host with an empty name
-    /// or with port 0 (a port is 1 to 65535) fails the whole answer the way
-    /// an error does, unless its name and port are those of a configured
-    /// seed.
+    /// The client logs an error at initialization as a warning and continues
+    /// with the seeds that the merge policy leaves. When none are left,
+    /// construction fails with
+    /// [`ClientResultCode::SeedDiscoveryFailed`](crate::ClientResultCode::SeedDiscoveryFailed).
+    /// The client logs an error on a periodic refresh as a warning and keeps
+    /// the previous seed list. The client catches a panic and treats it as
+    /// an error, here and in [`close`](Self::close).
+    ///
+    /// An empty list from a periodic refresh is an answer, not a failure.
+    /// The client applies the merge policy to it like any other answer.
+    /// Under [`SeedMergePolicy::Replace`], an empty refresh therefore leaves
+    /// the client with no seed until a later refresh returns hosts. An empty
+    /// list at initialization that leaves no seed after the merge fails
+    /// construction, as an error does. A host with an empty name or with
+    /// port 0 (a port is 1 to 65535) fails the whole answer, as an error
+    /// does, unless its name and port are those of a configured seed.
     async fn refresh_seed_candidates(&self, ctx: &SeedCandidateContext) -> Result<Vec<Host>>;
 
-    /// Whether the candidates can change and must be refreshed periodically.
-    /// A provider returning `false` is called once, at construction, and the
-    /// client schedules no periodic work for it. Called once, at
-    /// construction.
+    /// Whether the candidates can change, so that the client must refresh
+    /// them periodically. The client calls a provider that returns `false`
+    /// once, at construction, and schedules no periodic work for it. The
+    /// client calls this method once, at construction.
     fn needs_periodic_refresh(&self) -> bool;
 
     /// Whether [`refresh_seed_candidates`](Self::refresh_seed_candidates)
-    /// honours a deadline: it either does no I/O or bounds all of its I/O so
-    /// that it returns within a caller-supplied time limit. Only such a
-    /// provider may be refreshed on the tend task
-    /// ([`DiscoveryExecutionMode::Tend`]). Called once, at construction.
+    /// honors a deadline: it does no I/O, or it bounds all of its I/O so
+    /// that it returns within the time limit that the caller gives. The
+    /// client refreshes only such a provider on the tend task
+    /// ([`DiscoveryExecutionMode::Tend`]). The client calls this method
+    /// once, at construction.
     ///
-    /// Optional. The default is `false`: a provider makes no promise about
-    /// deadlines unless it overrides this, and it then runs in
+    /// Optional. The default is `false`: a provider that does not override
+    /// this method makes no promise about deadlines and runs in
     /// [`DiscoveryExecutionMode::Thread`] only.
     fn supports_deadline(&self) -> bool {
         false
     }
 
-    /// The longest one refresh can take, when the provider bounds its I/O by
-    /// a configured timeout. Checked at client construction for a provider
-    /// that needs periodic refresh, against
+    /// The longest time that one refresh can take, when the provider bounds
+    /// its I/O by a configured timeout. For a provider that needs periodic
+    /// refresh, client construction checks it against
     /// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout)
     /// in thread mode and
     /// [`ClientPolicy::discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline)
-    /// in tend mode: a timeout above the limit fails construction. `None`
+    /// in tend mode. A timeout above the limit fails construction. `None`
     /// (the default) skips the check.
     fn refresh_timeout(&self) -> Option<Duration> {
         None
@@ -295,12 +323,12 @@ pub trait SeedCandidateProvider: Send + Sync {
         None
     }
 
-    /// Releases the provider's resources. Called once after
-    /// [`Client::close`](crate::Client::close), from the tend task as it
-    /// exits, after the last refresh has returned, and once when the client
-    /// could not be constructed, before the error is returned. An error is
-    /// logged at warning level, and so is a panic. A provider shared by several clients is
-    /// closed by each of them. The default does nothing.
+    /// Releases the resources of the provider. The client calls this once
+    /// after [`Client::close`](crate::Client::close), when the last refresh
+    /// has returned or the client has cancelled it. The client also calls
+    /// it once when construction fails, before it returns the error. The
+    /// client logs an error or a panic as a warning. Each client that shares
+    /// a provider closes it. The default does nothing.
     async fn close(&self) -> Result<()> {
         Ok(())
     }
@@ -320,20 +348,21 @@ impl fmt::Debug for dyn SeedCandidateProvider {
     }
 }
 
-/// Two providers are equal when they are the same object: a policy holding
-/// one compares by identity, as it does for its TLS configuration.
+/// Two providers are equal when they are the same object. A policy that
+/// holds one compares it by identity, as it does for its TLS configuration.
 impl PartialEq for dyn SeedCandidateProvider {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::addr_eq(self, other)
     }
 }
 
-/// Rewrites each address a server advertises into the address the client
-/// connects to.
+/// Changes each address that a server advertises into the address that the
+/// client connects to.
 ///
 /// See the [module documentation](self) for the threading rules and an
-/// example. The TLS name is never rewritten: the client always uses the
-/// advertised endpoint's TLS name, whatever the returned host carries.
+/// example. The translator cannot change the TLS name: the client always
+/// uses the TLS name of the advertised endpoint, whatever the returned host
+/// carries.
 pub trait AddressTranslator: Send + Sync {
     /// Returns the host to connect to for `advertised`, or `None` when the
     /// translator has no mapping for it (a miss). `Some` is a hit, even when
@@ -341,34 +370,36 @@ pub trait AddressTranslator: Send + Sync {
     /// [`ClientPolicy::translation_on_miss`](crate::ClientPolicy::translation_on_miss)
     /// to a miss.
     ///
-    /// The returned port is 1 to 65535; a host with port 0 is taken as a
-    /// miss, with a warning.
+    /// The returned port is 1 to 65535. The client treats a host with port 0
+    /// as a miss and logs a warning.
     ///
-    /// Runs on the cluster tend task and must be in memory only: no I/O of
-    /// any kind, including name resolution. A panic is caught: the address
-    /// is left out with a warning, as on a strict miss, and the tend goes
-    /// on. A panic in [`on_cluster_view_changed`](Self::on_cluster_view_changed)
-    /// or [`close`](Self::close) is a warning and no more.
+    /// This method runs on the cluster tend task and must work in memory
+    /// only: no I/O of any kind, including name resolution. The client
+    /// catches a panic: it leaves the address out with a warning, as on a
+    /// strict miss, and the tend continues. A panic in
+    /// [`on_cluster_view_changed`](Self::on_cluster_view_changed) or
+    /// [`close`](Self::close) causes only a warning.
     fn translate(&self, advertised: &Endpoint) -> Option<Host>;
 
-    /// Notifies the translator that the cluster view changed, so it can drop
-    /// cached state. The client keeps one counter per client instance,
-    /// starting at 0, and adds one for each tend that adds or removes a node
-    /// or changes the address a node advertises, whether the node came from
-    /// a peers list or from the seeds; the view established at
-    /// initialization is the starting view and is not notified. Runs on
-    /// the tend task, in memory only. The default does nothing.
+    /// Tells the translator that the cluster view changed, so that it can
+    /// drop cached state. Each client instance keeps one counter that starts
+    /// at 0. The client adds one for each tend that adds or removes a node,
+    /// or changes the address that a node advertises. This applies to a node
+    /// from a peers list and to a node from the seeds. The view at
+    /// initialization is the starting view, and the client does not call
+    /// this method for it. This method runs on the tend task and must work
+    /// in memory only. The default does nothing.
     fn on_cluster_view_changed(&self, view_change: u32) {
         let _ = view_change;
     }
 
-    /// Releases the translator's resources. Called once after
-    /// [`Client::close`](crate::Client::close), from the tend task as it
-    /// exits, when no other call to the translator is in progress; `close`
-    /// returns after it. Also called once when the client could not be
-    /// constructed, before the error is returned. A translator shared by
-    /// several clients is closed by each of them. In memory only, as the
-    /// other methods. The default does nothing.
+    /// Releases the resources of the translator. The client calls this once
+    /// after [`Client::close`](crate::Client::close), when no other call to
+    /// the translator is in progress. `Client::close` returns after it. The
+    /// client also calls it once when construction fails, before it returns
+    /// the error. Each client that shares a translator closes it. This
+    /// method must work in memory only, like the other methods. The default
+    /// does nothing.
     fn close(&self) {}
 
     /// The name the client logs for this translator: the YAML name of a
@@ -393,26 +424,27 @@ impl PartialEq for dyn AddressTranslator {
     }
 }
 
-/// Info command list an advertised address was returned by.
+/// The info command list that returned an advertised address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceList {
     /// The standard lists: `peers-clear-std`, `peers-tls-std`,
     /// `service-clear-std`, `service-tls-std`.
     Standard,
     /// The alternate lists: `peers-clear-alt`, `peers-tls-alt`,
-    /// `service-clear-alt`, `service-tls-alt`, set by the server's
-    /// `alternate-access-address` and `alternate-access-port`. Used when
+    /// `service-clear-alt`, `service-tls-alt`. The server settings
+    /// `alternate-access-address` and `alternate-access-port` fill them. The
+    /// client uses them when
     /// [`ClientPolicy::use_services_alternate`](crate::ClientPolicy::use_services_alternate)
     /// is set.
     Alternate,
 }
 
-/// An address a server advertised, as handed to an [`AddressTranslator`].
+/// An address that a server advertised, as an [`AddressTranslator`] gets it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Endpoint {
-    /// Name of the node that advertised the address.
+    /// The name of the node that advertised the address.
     pub node_name: String,
-    /// TLS certificate name of the node, if any.
+    /// The TLS certificate name of the node, if any.
     pub tls_name: Option<String>,
     /// The advertised host name or IP address.
     pub host: String,
@@ -441,7 +473,7 @@ impl Endpoint {
         }
     }
 
-    /// The advertised address as a [`Host`] carrying the advertised TLS name.
+    /// The advertised address as a [`Host`] with the advertised TLS name.
     #[must_use]
     pub fn to_host(&self) -> Host {
         Host {
@@ -468,14 +500,19 @@ impl fmt::Display for Endpoint {
 pub enum TranslationMissMode {
     /// Connect to the advertised endpoint unchanged. YAML value:
     /// `pass_through`. The default. When the policy sets a translator, the
-    /// miss is logged as a warning, once for each node and advertised
-    /// address.
+    /// client logs the miss as a warning, once for each node and advertised
+    /// address. The client remembers at most 4096 of these pairs. It then
+    /// clears the record and starts again, so a cluster whose nodes change
+    /// address does not grow it without limit.
     #[default]
     PassThrough,
-    /// Do not connect to the advertised endpoint; the miss fails with
+    /// Do not connect to the advertised endpoint. The miss fails with
     /// [`ErrorKind::TranslationMiss`](crate::ErrorKind::TranslationMiss).
-    /// A missed peer is logged at warning level and retried on the next
-    /// tend. YAML value: `strict`.
+    /// The client logs a missed peer as a warning and tries it again on the
+    /// next tend. A seed is refused the same way when the translator maps none
+    /// of the addresses it advertises for itself. When no seed is left,
+    /// client construction fails with the `TranslationMiss` error, so a
+    /// strict configuration must map its seeds too. YAML value: `strict`.
     Strict,
 }
 
@@ -514,17 +551,17 @@ impl fmt::Display for TranslationMissMode {
     }
 }
 
-/// Where the refreshes of a seed candidate provider that needs periodic
-/// refresh run. See the [module documentation](self#execution-modes).
+/// Where the client runs the refreshes of a seed candidate provider that
+/// needs periodic refresh. See the [module documentation](self#execution-modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DiscoveryExecutionMode {
-    /// One background task owned by the client makes every refresh, the
-    /// first included, and publishes the seed list; the tend task only reads
-    /// it. The default. YAML value: `thread`.
+    /// One background task of the client makes every refresh, the first
+    /// included, and publishes the seed list. The tend task only reads the
+    /// list. The default. YAML value: `thread`.
     #[default]
     Thread,
-    /// No task is started: the first refresh runs in the client constructor
-    /// and later ones on the cluster tend task, each within
+    /// The client starts no task. The first refresh runs in the client
+    /// constructor and later ones run on the cluster tend task, each within
     /// [`discovery_tend_refresh_deadline`](crate::ClientPolicy::discovery_tend_refresh_deadline).
     /// The provider must return `true` from
     /// [`supports_deadline`](SeedCandidateProvider::supports_deadline).
@@ -567,30 +604,34 @@ impl fmt::Display for DiscoveryExecutionMode {
     }
 }
 
-/// How the static and the discovered seeds are combined into the seed list.
+/// How the client combines the static and the discovered seeds into the
+/// seed list.
 ///
-/// The static seeds are the hosts passed to the client constructor, the
-/// discovered seeds the hosts the provider returns. Duplicate hosts (same
-/// name and port) are removed, keeping the first occurrence. The policy
-/// orders seed attempts only; it does not change node identity. Without a
-/// configured provider, every policy yields the static seeds.
+/// The static seeds are the hosts passed to the client constructor. The
+/// discovered seeds are the hosts that the provider returns. The client
+/// removes duplicate hosts (same name and port) and keeps the first
+/// occurrence. The policy only orders the seed attempts. It does not change
+/// node identity. Without a configured provider, every policy gives the
+/// static seeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SeedMergePolicy {
     /// Static seeds first, then discovered seeds. An empty discovery result
-    /// leaves only the static seeds. For moving an existing deployment to
-    /// discovery: the static seeds stay a known-good endpoint while discovery
-    /// catches up. The default. YAML value: `merge`.
+    /// leaves only the static seeds. Use it to move an existing deployment
+    /// to discovery: the static seeds stay a known endpoint until discovery
+    /// returns hosts. The default. YAML value: `merge`.
     #[default]
     Merge,
-    /// At initialization, as [`Merge`](Self::Merge). Afterwards the discovered
-    /// seeds of each applied refresh replace the list and the static seeds are
-    /// no longer tried; an empty result keeps the previous list. For a new
+    /// At initialization, as [`Merge`](Self::Merge). After that, the
+    /// discovered seeds of each refresh replace the list, and the client no
+    /// longer tries the static seeds. An empty refresh empties the list: the
+    /// client then has no seed until a later refresh returns hosts. For a new
     /// cloud deployment where the static seeds only bootstrap the client.
     /// YAML value: `replace`.
     Replace,
-    /// Discovered seeds only; the static seeds when discovery returns none,
-    /// at initialization or on a refresh. For static seeds that are an
-    /// emergency fallback only. YAML value: `discovery_only`.
+    /// Discovered seeds only. When discovery returns none, at initialization
+    /// or on a refresh, the client uses the static seeds. Use it when the
+    /// static seeds are only an emergency fallback. YAML value:
+    /// `discovery_only`.
     DiscoveryOnly,
 }
 
@@ -667,8 +708,8 @@ impl fmt::Display for SeedMergePolicy {
     }
 }
 
-/// Applies `translator` to `advertised` and the miss mode to its answer: the
-/// host to connect to, always with the advertised TLS name.
+/// Applies `translator` to `advertised`, and the miss mode to its answer.
+/// Returns the host to connect to, always with the advertised TLS name.
 ///
 /// # Errors
 ///
@@ -805,11 +846,13 @@ pub(crate) fn translate_noting(
 // Built-in providers and translators
 // ---------------------------------------------------------------------------
 
-/// Seed candidate provider over a fixed list of hosts.
+/// A seed candidate provider over a fixed list of hosts.
 ///
-/// The default, over the hosts passed to the client constructor, when
+/// This is the default, over the hosts passed to the client constructor,
+/// when
 /// [`ClientPolicy::seed_candidate_provider`](crate::ClientPolicy::seed_candidate_provider)
-/// is not set. Called once, at construction, and never on the tend task.
+/// is not set. The client calls it once, at construction, and never on the
+/// tend task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticSeedCandidateProvider {
     hosts: Vec<Host>,
@@ -852,9 +895,10 @@ impl SeedCandidateProvider for StaticSeedCandidateProvider {
     }
 }
 
-/// Address translator mapping an advertised host name to another host name.
+/// An address translator that maps an advertised host name to another host
+/// name.
 ///
-/// The port is kept. The default, over
+/// It keeps the port. This is the default, over
 /// [`ClientPolicy::ip_map`](crate::ClientPolicy::ip_map), when
 /// [`ClientPolicy::address_translator`](crate::ClientPolicy::address_translator)
 /// is not set. YAML: `provider: static-map` with `static_map`.
@@ -864,7 +908,7 @@ pub struct StaticMapAddressTranslator {
 }
 
 impl StaticMapAddressTranslator {
-    /// Builds a translator over `ip_map`; `None` misses every endpoint.
+    /// Builds a translator over `ip_map`. `None` misses every endpoint.
     #[must_use]
     pub const fn new(ip_map: Option<HashMap<String, String>>) -> Self {
         StaticMapAddressTranslator { ip_map }
@@ -892,11 +936,11 @@ impl AddressTranslator for StaticMapAddressTranslator {
     }
 }
 
-/// Address translator returning every advertised address unchanged.
+/// An address translator that returns every advertised address unchanged.
 ///
-/// For servers that advertise a client-reachable address and port per node,
-/// as with `use_services_alternate` and `alternate-access-port`. Never
-/// misses. YAML: `provider: pass-through`.
+/// Use it when each server advertises an address and port that the client
+/// can reach, as with `use_services_alternate` and `alternate-access-port`.
+/// It never misses. YAML: `provider: pass-through`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PassThroughAddressTranslator;
 
@@ -910,16 +954,16 @@ impl AddressTranslator for PassThroughAddressTranslator {
     }
 }
 
-/// Address translator mapping an advertised `host:port` or node name to a
-/// `host:port`.
+/// An address translator that maps an advertised `host:port` or node name
+/// to a `host:port`.
 ///
-/// An IPv6 host in a key is written in brackets (`[2001:db8::1]:3000`). A
+/// Write an IPv6 host in a key in brackets (`[2001:db8::1]:3000`). A
 /// `host:port` key takes precedence over a node name key. YAML:
 /// `provider: port-map` with `port_map`.
 ///
-/// On AWS, a Network Load Balancer has at most 50 listeners, each serving one
-/// port, so a layout giving every node its own port on one endpoint reaches
-/// at most 50 nodes per endpoint.
+/// On AWS, a Network Load Balancer has at most 50 listeners, and each
+/// listener serves one port. A layout that gives every node its own port on
+/// one endpoint therefore reaches at most 50 nodes per endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMapAddressTranslator {
     endpoints: HashMap<String, Host>,
@@ -927,12 +971,12 @@ pub struct PortMapAddressTranslator {
 }
 
 impl PortMapAddressTranslator {
-    /// Builds a translator from `port_map`. Every value, and every key holding
-    /// a colon, must be a `host:port` with the port in 1 to 65535.
+    /// Builds a translator from `port_map`. Every value, and every key that
+    /// holds a colon, must be a `host:port` with the port in 1 to 65535.
     ///
     /// # Errors
     ///
-    /// An invalid entry fails with a message naming it.
+    /// An invalid entry fails with a message that names it.
     pub fn new<K, V>(port_map: impl IntoIterator<Item = (K, V)>) -> Result<Self>
     where
         K: AsRef<str>,

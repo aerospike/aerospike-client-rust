@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Latency/size histograms used by the metrics subsystem.
+//! The latency and size histograms of the metrics subsystem.
 //!
-//! All values are `u64`. A [`SyncHistogram`] is a thread-safe wrapper around the
-//! bucketed data.
+//! All values are `u64`. A [`SyncHistogram`] is a thread-safe histogram.
 //!
 //! # Bucket layout
 //!
@@ -30,10 +29,10 @@
 //! | *i*           | `m^(i-1) < v <= m^i`                  |
 //! | `columns - 1` | `v > m^(columns-2)` (overflow bucket) |
 //!
-//! Ranges are **upper-closed**: a value equal to a boundary lands in the
-//! lower bucket. With the default `shift = 1` and 7 columns that is
-//! `<=1, >1, >2, >4, >8, >16, >32`, i.e. bucket `ceil(log2 v)`. A larger shift
-//! skips powers of two (`shift = 3`: `<=1, >1, >8, >64, ...`).
+//! Ranges are **upper-closed**: a value equal to a boundary goes in the
+//! lower bucket. With the default `shift = 1` and 7 columns, the buckets are
+//! `<=1, >1, >2, >4, >8, >16, >32`, which is bucket `ceil(log2 v)`. A larger
+//! shift leaves out powers of two (`shift = 3`: `<=1, >1, >8, >64, ...`).
 
 use crate::locks::lock;
 use std::sync::Mutex;
@@ -159,16 +158,16 @@ impl HistogramInner {
     }
 }
 
-/// Thread-safe histogram of `u64` values.
+/// A thread-safe histogram of `u64` values.
 #[derive(Debug)]
 pub struct SyncHistogram {
     inner: Mutex<HistogramInner>,
 }
 
 impl SyncHistogram {
-    /// Creates a new, empty histogram with `columns` buckets whose boundaries
-    /// multiply by `2^shift` (see the module docs for the layout). A `shift`
-    /// of 0 is treated as 1 and `columns` of 0 as 1.
+    /// Creates an empty histogram with `columns` buckets whose boundaries
+    /// multiply by `2^shift`. See the module docs for the layout. A `shift`
+    /// of 0 counts as 1, and `columns` of 0 counts as 1.
     #[must_use]
     pub fn new(shift: u32, columns: usize) -> Self {
         SyncHistogram {
@@ -176,13 +175,13 @@ impl SyncHistogram {
         }
     }
 
-    /// Records a single value into the appropriate bucket.
+    /// Records one value in its bucket.
     pub fn add(&self, v: u64) {
         lock(&self.inner).add(v);
     }
 
-    /// Merges the contents of `other` into `self`. Histograms with a different
-    /// shape are ignored.
+    /// Merges the contents of `other` into `self`. A histogram with a
+    /// different shape is ignored.
     pub fn merge(&self, other: &SyncHistogram) {
         let snapshot = lock(&other.inner).clone();
         lock(&self.inner).merge(&snapshot);
@@ -196,7 +195,7 @@ impl SyncHistogram {
         }
     }
 
-    /// Returns a deep copy of this histogram and resets the original to empty.
+    /// Returns a deep copy of this histogram and empties the original.
     #[must_use]
     pub fn clone_and_reset(&self) -> SyncHistogram {
         let mut guard = lock(&self.inner);
@@ -207,58 +206,59 @@ impl SyncHistogram {
         }
     }
 
-    /// Changes the histogram's layout, resetting its contents if the layout
-    /// actually changed.
+    /// Changes the layout of the histogram. A layout that differs from the
+    /// current one empties the histogram.
     pub fn reshape(&self, shift: u32, columns: usize) {
         lock(&self.inner).reshape(shift, columns);
     }
 
-    /// Discards everything recorded so far, keeping the layout.
+    /// Discards everything recorded so far and keeps the layout.
     ///
-    /// Used when the recorded values stop being comparable with the ones
-    /// already in the buckets — a [`LatencyUnit`](crate::metrics::LatencyUnit)
-    /// change reshapes nothing but makes every existing sample meaningless.
+    /// Use it when new values cannot be compared with the values already in
+    /// the buckets. A change of
+    /// [`LatencyUnit`](crate::metrics::LatencyUnit) keeps the layout but
+    /// makes every existing sample meaningless.
     pub(crate) fn reset(&self) {
         lock(&self.inner).reset();
     }
 
-    /// Number of values recorded.
+    /// The number of values recorded.
     #[must_use]
     pub fn count(&self) -> u64 {
         lock(&self.inner).count
     }
 
-    /// Smallest value recorded (0 if empty).
+    /// The smallest value recorded (0 if empty).
     #[must_use]
     pub fn min(&self) -> u64 {
         lock(&self.inner).min
     }
 
-    /// Largest value recorded (0 if empty).
+    /// The largest value recorded (0 if empty).
     #[must_use]
     pub fn max(&self) -> u64 {
         lock(&self.inner).max
     }
 
-    /// Sum of all recorded values.
+    /// The sum of all recorded values.
     #[must_use]
     pub fn sum(&self) -> f64 {
         lock(&self.inner).sum
     }
 
-    /// Snapshot of the bucket counts.
+    /// A snapshot of the bucket counts.
     #[must_use]
     pub fn buckets(&self) -> Vec<u64> {
         lock(&self.inner).buckets.clone()
     }
 
-    /// The boundary spacing exponent this histogram was built with.
+    /// The exponent of the boundary spacing of this histogram.
     #[must_use]
     pub fn shift(&self) -> u32 {
         lock(&self.inner).shift
     }
 
-    /// Mean of all recorded values (0 if empty).
+    /// The mean of all recorded values (0 if empty).
     #[must_use]
     pub fn average(&self) -> f64 {
         let g = lock(&self.inner);

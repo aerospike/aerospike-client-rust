@@ -19,67 +19,67 @@ use std::result::Result as StdResult;
 #[cfg(feature = "serialization")]
 use serde::Serialize;
 
-/// Database operation error codes. The error codes are defined in the server-side file proto.h.
+/// Database operation error codes. The server defines them in its file `proto.h`.
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ResultCode {
-    /// `OperationType` was successful.
+    /// The operation was successful.
     Ok,
 
     /// Unknown server failure.
     ServerError,
 
-    /// On retrieving, touching or replacing a record that doesn't exist.
+    /// A read, a touch or a replace of a record that does not exist.
     KeyNotFoundError,
 
-    /// On modifying a record with unexpected generation.
+    /// A write to a record whose generation is not the expected one.
     GenerationError,
 
-    /// Bad parameter(s) were passed in database operation call.
+    /// The call of a database operation had one or more bad parameters.
     ParameterError,
 
-    /// On create-only (write unique) operations on a record that already exists.
+    /// A create-only (write unique) operation on a record that already exists.
     KeyExistsError,
 
-    /// On create-only (write unique) operations on a bin that already exists.
+    /// A create-only (write unique) operation on a bin that already exists.
     BinExistsError,
 
-    /// Expected cluster Id was not received.
+    /// The server did not get the cluster id that it expected.
     ClusterKeyMismatch,
 
-    /// Server has run out of memory.
+    /// The server has no memory left.
     ServerMemError,
 
-    /// Client or server has timed out.
+    /// The client or the server timed out.
     Timeout,
 
-    /// Operation not allowed in current configuration.
+    /// The current configuration does not allow the operation.
     AlwaysForbidden,
 
-    /// Partition is unavailable.
+    /// The partition is unavailable.
     PartitionUnavailable,
 
-    /// Operation type is not supported with configured bin type (single-bin or multi-bin).
+    /// The configured bin type (single-bin or multi-bin) does not support the operation type.
     BinTypeError,
 
-    /// Record size exceeds limit.
+    /// The record size exceeds the limit.
     RecordTooBig,
 
     /// Too many concurrent operations on the same record.
     KeyBusy,
 
-    /// Scan aborted by server.
+    /// The server aborted the scan.
     ScanAbort,
 
-    /// Unsupported Server Feature (e.g. Scan + Udf)
+    /// The server does not support the feature (for example a scan with a UDF).
     UnsupportedFeature,
 
-    /// Specified bin name does not exist in record.
+    /// The record has no bin of the given name.
     BinNotFound,
 
-    /// The storage device is overloaded; the server rejected the command
-    /// (retried by the client like a timeout).
+    /// The storage device is overloaded, and the server rejected the
+    /// command. The client retries it like a timeout.
     DeviceOverload,
 
     /// Key type mismatch.
@@ -88,132 +88,134 @@ pub enum ResultCode {
     /// Invalid namespace.
     InvalidNamespace,
 
-    /// Bin name length greater than 15 characters, or too many unique bin names.
+    /// The bin name is longer than 15 characters, or there are too many unique bin names.
     BinNameTooLong,
 
-    /// `OperationType` not allowed at this time.
+    /// The operation is not allowed at this time.
     FailForbidden,
 
-    /// Returned by Map put and `put_items` operations when policy is REPLACE but key was not found.
+    /// A map put or `put_items` operation with a REPLACE policy did not find the key.
     ElementNotFound,
 
-    /// Returned by Map put and `put_items` operations when policy is `CREATE_ONLY` but key already
-    /// exists.
+    /// A map put or `put_items` operation with a `CREATE_ONLY` policy found that the key
+    /// already exists.
     ElementExists,
 
-    /// Enterprise-only feature not supported by the community edition.
+    /// The community edition does not support this enterprise-only feature.
     EnterpriseOnly,
 
-    /// The operation cannot be applied to the current bin value on the server.
+    /// The server cannot apply the operation to the current bin value.
     OpNotApplicable,
 
-    /// The command was not performed because the filter was false.
+    /// The server did not run the command, because the filter was false.
     FilteredOut,
 
-    /// Write command loses conflict to XDR.
+    /// The write command lost a conflict to XDR.
     LostConflict,
 
     /// A string in the request is not valid UTF-8. Server 8.2.0+.
     InvalidEncoding,
 
-    /// Write can't complete until XDR finishes shipping.
+    /// The write cannot complete until XDR finishes shipping.
     XdrKeyBusy,
 
-    /// Transaction record blocked by another transaction.
+    /// Another transaction blocks the record.
     MrtBlocked,
 
-    /// Expected transaction version mismatch.
+    /// The record version is not the one that the transaction expected.
     MrtVersionMismatch,
 
-    /// Transaction expired.
+    /// The transaction expired.
     MrtExpired,
 
-    /// Transaction write command limit (4096) exceeded.
+    /// The transaction exceeded its limit of 4096 write commands.
     MrtTooManyWrites,
 
-    /// Transaction was already committed.
+    /// The transaction was already committed.
     MrtCommitted,
 
-    /// Transaction was already aborted.
+    /// The transaction was already aborted.
     MrtAborted,
 
-    /// Record already locked by this transaction.
+    /// This transaction already locked the record.
     MrtAlreadyLocked,
 
-    /// Transaction monitor record already exists.
+    /// The transaction monitor record already exists.
     MrtMonitorExists,
 
-    /// There are no more records left for query.
+    /// The query has no more records.
     QueryEnd,
 
-    /// Security type not supported by connected server.
+    /// The connected server does not support security.
     SecurityNotSupported,
 
-    /// Administration command is invalid.
+    /// Security is not enabled on the connected server.
     SecurityNotEnabled,
 
-    /// Administration field is invalid.
+    /// The connected server does not support the security scheme.
     SecuritySchemeNotSupported,
 
-    /// Administration command is invalid.
+    /// The administration command is invalid.
     InvalidCommand,
 
-    /// Administration field is invalid.
+    /// The administration field is invalid.
     InvalidField,
 
-    /// Security protocol not followed.
+    /// The security protocol was not followed.
     IllegalState,
 
-    /// User name is invalid.
+    /// The user name is invalid.
     InvalidUser,
 
-    /// User was previously created.
+    /// The user already exists.
     UserAlreadyExists,
 
-    /// Password is invalid.
+    /// The password is invalid.
     InvalidPassword,
 
-    /// Security credential is invalid.
+    /// The password has expired.
     ExpiredPassword,
 
-    /// Forbidden password (e.g. recently used)
+    /// The password is forbidden (for example, it was used recently).
     ForbiddenPassword,
 
-    /// Security credential is invalid.
+    /// The security credential is invalid.
     InvalidCredential,
 
-    /// Login session expired.
+    /// The login session expired.
     ExpiredSession,
 
-    /// Role name is invalid.
+    /// The role name is invalid.
     InvalidRole,
 
-    /// Role already exists.
+    /// The role already exists.
     RoleAlreadyExists,
 
-    /// Privilege is invalid.
+    /// The privilege is invalid.
     InvalidPrivilege,
 
-    /// Invalid IP address allowlist (`INVALID_WHITELIST` in the server and the Java/Go clients).
+    /// The IP address allowlist is invalid (`INVALID_WHITELIST` in the server
+    /// and the Java/Go clients).
     InvalidAllowlist,
 
-    /// Quotas not enabled on server.
+    /// Quotas are not enabled on the server.
     QuotasNotEnabled,
 
-    /// Invalid quota value.
+    /// The quota value is invalid.
     InvalidQuota,
 
-    /// User must be authentication before performing database operations.
+    /// The user must authenticate before a database operation.
     NotAuthenticated,
 
-    /// User does not posses the required role to perform the database operation.
+    /// The user does not have the role that the database operation requires.
     RoleViolation,
 
-    /// Command not allowed because the sender IP address is not allowlisted
-    /// (`NOT_WHITELISTED` in the server and the Java/Go clients).
+    /// The command is not allowed, because the IP address of the sender is
+    /// not on the allowlist (`NOT_WHITELISTED` in the server and the Java/Go
+    /// clients).
     NotAllowlisted,
 
-    /// Quota exceeded.
+    /// The quota is exceeded.
     QuotaExceeded,
 
     /// An external login was sent to a server that has no LDAP configured.
@@ -229,65 +231,65 @@ pub enum ResultCode {
     /// login.
     LdapAuthentication,
 
-    /// The server's query to the LDAP server failed.
+    /// The query of the server to the LDAP server failed.
     LdapQuery,
 
-    /// A user defined function returned an error code.
+    /// A user-defined function (UDF) returned an error code.
     UdfBadResponse,
 
-    /// Batch functionality has been disabled.
+    /// Batch functionality is disabled.
     BatchDisabled,
 
-    /// Batch max requests have been exceeded.
+    /// The batch exceeded the maximum number of requests.
     BatchMaxRequestsExceeded,
 
     /// All batch queues are full.
     BatchQueuesFull,
 
-    /// Invalid `GeoJSON` on insert/update
+    /// The `GeoJSON` of an insert or update is invalid.
     InvalidGeojson,
 
-    /// Secondary index already exists (`INDEX_FOUND` in the server and Go,
+    /// The secondary index already exists (`INDEX_FOUND` in the server and Go,
     /// `INDEX_ALREADY_EXISTS` in Java).
     IndexFound,
 
-    /// Requested secondary index does not exist.
+    /// The requested secondary index does not exist.
     IndexNotFound,
 
-    /// Secondary index memory space exceeded.
+    /// The secondary index exceeded its memory space.
     IndexOom,
 
-    /// Secondary index not available.
+    /// The secondary index is not available.
     IndexNotReadable,
 
     /// Generic secondary index error.
     IndexGeneric,
 
-    /// Index name maximum length exceeded.
+    /// The index name exceeds the maximum length.
     IndexNameMaxLen,
 
-    /// Maximum number of indicies exceeded.
+    /// The maximum number of indexes is exceeded.
     IndexMaxCount,
 
-    /// Secondary index query aborted.
+    /// The secondary index query was aborted.
     QueryAborted,
 
-    /// Secondary index queue full.
+    /// The secondary index query queue is full.
     QueryQueueFull,
 
-    /// Secondary index query timed out on server.
+    /// The secondary index query timed out on the server.
     QueryTimeout,
 
     /// Generic query error.
     QueryGeneric,
 
-    /// Query `NetIo` error on server
+    /// A query `NetIo` error on the server.
     QueryNetioErr,
 
-    /// Duplicate `TaskId` sent for the statement
+    /// The statement was sent with a duplicate `TaskId`.
     QueryDuplicate,
 
-    /// Unknown server result code
+    /// A server result code that this client does not know.
     Unknown(u8),
 }
 
@@ -385,7 +387,7 @@ impl ResultCode {
         }
     }
 
-    /// Convert a result code into an string.
+    /// Converts a result code into a string.
     pub fn into_string(self) -> String {
         match self {
             ResultCode::Ok => String::from("ok"),
@@ -496,7 +498,7 @@ impl ResultCode {
 }
 
 impl From<ResultCode> for u8 {
-    /// Wire value of the result code (inverse of `ResultCode::from(u8)`).
+    /// The wire value of the result code (the inverse of `ResultCode::from(u8)`).
     fn from(rc: ResultCode) -> u8 {
         match rc {
             ResultCode::Ok => 0,
@@ -608,18 +610,20 @@ impl fmt::Display for ResultCode {
     }
 }
 
-/// Client-side error codes: the negative values a failure that never reached
-/// the server reports through [`Error::result_code`](crate::errors::Error::result_code).
+/// Client-side error codes: the negative values that a failure generated on
+/// the client reports through
+/// [`Error::result_code`](crate::errors::Error::result_code).
 ///
-/// Server failures carry a [`ResultCode`] (non-negative wire
-/// value); failures generated on the client carry one of these, so downstream
-/// bindings can map every [`Error`](crate::errors::Error) to a number via
-/// [`Error::result_code`](crate::errors::Error::result_code) and to a typed
-/// code via
+/// A server failure carries a [`ResultCode`] (a wire value of 0 or more). A
+/// failure that the client generates carries one of these codes. A language
+/// binding can thus map every [`Error`](crate::errors::Error) to a number
+/// with [`Error::result_code`](crate::errors::Error::result_code), and to a
+/// typed code with
 /// [`Error::client_result_code`](crate::errors::Error::client_result_code).
 ///
-/// Note: client-side *timeouts* use the server `TIMEOUT` (9) code and
-/// therefore do not appear here.
+/// Four client-side failures use a server code and are not in this list: a
+/// timeout at the deadline (`TIMEOUT`, 9), an invalid argument
+/// (`PARAMETER_ERROR`, 4), an invalid namespace (20) and a UDF failure (100).
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -641,49 +645,52 @@ pub enum ClientResultCode {
     /// `translation_on_miss` is `Strict`.
     TranslationMiss,
 
-    /// Transaction has already been aborted.
+    /// The transaction was already aborted. Reserved: this client does not
+    /// produce it.
     TxnAlreadyAborted,
 
-    /// Transaction has already been committed.
+    /// The transaction was already committed. Reserved: this client does
+    /// not produce it.
     TxnAlreadyCommitted,
 
-    /// Transaction failed.
+    /// The transaction failed.
     TxnFailed,
 
-    /// One or more keys failed in a batch. Reserved; not produced by this
-    /// client: per-key outcomes live on the rows of the caller's
-    /// [`BatchOperation`](crate::BatchOperation)s, and a batch that fails
-    /// returns the failure that ended it.
+    /// One or more keys failed in a batch. Reserved: this client does not
+    /// produce it. The outcome of each key is on the rows of the
+    /// [`BatchOperation`](crate::BatchOperation)s of the caller, and a batch
+    /// that fails returns the failure that ended it.
     BatchFailed,
 
-    /// No response received from server.
+    /// A node ended its answer to a batch with no row for a key.
     NoResponse,
 
-    /// Max errors limit reached (per-node circuit breaker).
+    /// The node reached its maximum error rate (the circuit breaker of the node).
     MaxErrorRate,
 
-    /// Max retries limit reached.
+    /// The command used all its retries.
     MaxRetriesExceeded,
 
     /// Client serialization error.
     SerializeError,
 
-    /// Asynchronous delay queue is full. Reserved; not produced by this client.
+    /// The asynchronous delay queue is full. Reserved: this client does not produce it.
     AsyncQueueFull,
 
-    /// Server is not accepting requests (connection failure).
+    /// The server does not accept requests (a connection failure).
     ServerNotAvailable,
 
-    /// Max. number of connections per node would be exceeded.
+    /// The node has no ready connection, or it already has its maximum number of connections.
     NoMoreConnections,
 
-    /// Query was terminated prematurely.
+    /// A query ended early. Reserved: this client does not produce it. A
+    /// query that ends early has `ScanTerminated`.
     QueryTerminated,
 
-    /// Scan was terminated prematurely.
+    /// A scan or query record stream ended early.
     ScanTerminated,
 
-    /// Chosen node is not currently active.
+    /// The chosen node is not active.
     InvalidNodeError,
 
     /// Client parse error.
@@ -692,7 +699,7 @@ pub enum ClientResultCode {
     /// Generic client error.
     ClientError,
 
-    /// Unknown client error code.
+    /// A client error code that this client does not know.
     Unknown(i32),
 }
 
@@ -724,7 +731,7 @@ impl ClientResultCode {
         }
     }
 
-    /// Convert a client result code into a string.
+    /// Converts a client result code into a string.
     pub fn into_string(self) -> String {
         match self {
             ClientResultCode::AlternateAddressMissing => String::from("Alternate address missing"),
@@ -765,7 +772,7 @@ impl From<i32> for ClientResultCode {
 }
 
 impl From<ClientResultCode> for i32 {
-    /// Numeric value (inverse of `ClientResultCode::from(i32)`).
+    /// The numeric value (the inverse of `ClientResultCode::from(i32)`).
     fn from(rc: ClientResultCode) -> i32 {
         match rc {
             ClientResultCode::AlternateAddressMissing => -28,

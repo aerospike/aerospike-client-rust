@@ -38,7 +38,7 @@ use super::{SeedCandidateContext, SeedCandidateProvider, AWS_TAGS_PROVIDER};
 use crate::errors::{Error, Result};
 use crate::net::Host;
 
-/// Instance field returned as the seed address.
+/// The instance field that the provider returns as the seed address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AddressField {
     /// The primary private IPv4 address (`privateIpAddress`). The default.
@@ -94,9 +94,10 @@ impl FromStr for AddressField {
     }
 }
 
-/// Default port set on every host.
+/// The default port of every host.
 pub const DEFAULT_PORT: u16 = 3000;
-/// Default total time for one refresh, the first included, in milliseconds.
+/// The default total time for one refresh, the first included, in
+/// milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u32 = 5000;
 
 const API_VERSION: &str = "2016-11-15";
@@ -104,26 +105,27 @@ const STATE_FILTER: &str = "instance-state-name";
 const FORM: &str = "application/x-www-form-urlencoded; charset=utf-8";
 const SERVICE: &str = "ec2";
 
-/// Seed candidate provider that returns one host per running EC2 instance
-/// matching a set of filters, usually a tag.
+/// A seed candidate provider that returns one host for each running EC2
+/// instance that matches a set of filters, usually a tag.
 ///
-/// The instances are listed through the EC2 `DescribeInstances` API. For a
-/// self-managed Aerospike cluster on EC2 whose nodes carry a known tag.
-/// YAML: `provider: aws-tags` with the `aws` block.
+/// The provider lists the instances through the EC2 `DescribeInstances`
+/// API. Use it for a self-managed Aerospike cluster on EC2 whose nodes
+/// carry a known tag. YAML: `provider: aws-tags` with the `aws` block.
 ///
 /// Each refresh sends one SigV4-signed EC2 Query API `DescribeInstances`
 /// request (API version 2016-11-15) with the filters plus
 /// `instance-state-name=running`, and follows `NextToken` pagination. It
-/// returns one host per instance with a non-empty
+/// returns one host for each instance with a non-empty
 /// [`address_field`](Builder::address_field), with
-/// [`port`](Builder::port) and [`tls_name`](Builder::tls_name), deduplicated
-/// and sorted by address. An instance without that field is skipped and the
-/// count is logged at debug level. Any API, credential or timeout failure is
-/// an error carrying the AWS error code and request id when there is one, so
-/// the client keeps the previous seed list. No access key secret, session
-/// token, web identity token or signature is logged or put in a message.
+/// [`port`](Builder::port) and [`tls_name`](Builder::tls_name). The hosts
+/// have no duplicates and are sorted by address. The provider skips an
+/// instance without that field and logs the count at debug level. An API,
+/// credential or timeout failure is an error with the AWS error code and
+/// request id when there is one, so the client keeps the previous seed
+/// list. The provider never logs an access key secret, session token, web
+/// identity token or signature, and never puts one in a message.
 ///
-/// Minimum IAM policy of the credentials the provider uses:
+/// The minimum IAM policy of the credentials that the provider uses:
 ///
 /// ```json
 /// {
@@ -135,8 +137,8 @@ const SERVICE: &str = "ec2";
 /// ```
 ///
 /// Credentials: [`credentials_hook`](Builder::credentials_hook), when set,
-/// replaces the chain below. Otherwise the first source found, in this order,
-/// is used:
+/// replaces the chain below. Otherwise the provider uses the first source
+/// that it finds, in this order:
 ///
 /// 1. [`credentials`](Builder::credentials) keys;
 /// 2. environment variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
@@ -154,25 +156,28 @@ const SERVICE: &str = "ec2";
 ///    role credentials), unless `AWS_EC2_METADATA_DISABLED` is `true`.
 ///
 /// SSO, `credential_process`, `role_arn` profiles and cross-account roles are
-/// not in the chain; use the hook. The chain resolves once, at the first
-/// refresh; later refreshes reuse the source that answered. Credentials are
-/// cached with their expiry and reloaded on the refreshing task when they are
-/// within five minutes of expiry, never on a timer.
+/// not in the chain: use the hook for them. The chain resolves once, at the
+/// first refresh, and later refreshes use the source that answered. The
+/// provider caches credentials with their expiry. It loads them again on
+/// the task that refreshes, when they are within five minutes of expiry,
+/// and never on a timer.
 ///
 /// Execution mode: the provider needs periodic refresh and runs in
 /// [`DiscoveryExecutionMode::Thread`](crate::discovery::DiscoveryExecutionMode::Thread)
-/// only, on the client's discovery task: a cold EC2 call takes several
-/// hundred milliseconds, more than a tend can give. Client construction
-/// fails in tend mode, and when [`timeout`](Builder::timeout) exceeds
+/// only, on the discovery task of the client. A cold EC2 call takes several
+/// hundred milliseconds, which is more than a tend can give. Client
+/// construction fails in tend mode, and when [`timeout`](Builder::timeout)
+/// exceeds
 /// [`ClientPolicy::discovery_refresh_timeout`](crate::ClientPolicy::discovery_refresh_timeout).
-/// Every connect and read of one refresh, credentials included, is bounded
-/// by the time left of the timeout, at client construction and on every
-/// later refresh. The endpoint host name is
-/// resolved by the system resolver, which the provider cannot bound. The
-/// provider starts no task of its own and uses no HTTP proxy.
+/// The time left of the timeout bounds every connect and read of one
+/// refresh, credentials included, at client construction and on every later
+/// refresh. The system resolver resolves the endpoint host name, and the
+/// provider cannot bound that step. The provider starts no task of its own
+/// and uses no HTTP proxy.
 ///
-/// The provider sees only the instances of the credentials' own account, so
-/// it serves self-managed clusters on EC2, not Aerospike Cloud.
+/// The provider sees only the instances of the account that owns the
+/// credentials. It therefore serves self-managed clusters on EC2, not
+/// Aerospike Cloud.
 ///
 /// ```rust,edition2021
 /// use aerospike::discovery::aws::{AddressField, AwsEc2TagSeedCandidateProvider};
@@ -248,25 +253,25 @@ impl AwsEc2TagSeedCandidateProvider {
         &self.filters
     }
 
-    /// The instance field returned as the seed address.
+    /// The instance field that the provider returns as the seed address.
     #[must_use]
     pub const fn address_field(&self) -> AddressField {
         self.address_field
     }
 
-    /// The port set on every host.
+    /// The port of every host.
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
     }
 
-    /// The TLS name set on every host.
+    /// The TLS name of every host.
     #[must_use]
     pub fn tls_name(&self) -> Option<&str> {
         self.tls_name.as_deref()
     }
 
-    /// Total time in milliseconds for one refresh, the first included,
+    /// The total time in milliseconds for one refresh, the first included,
     /// credentials included.
     #[must_use]
     pub const fn timeout(&self) -> u32 {
@@ -359,9 +364,9 @@ impl AwsEc2TagSeedCandidateProvider {
 
 #[async_trait::async_trait]
 impl SeedCandidateProvider for AwsEc2TagSeedCandidateProvider {
-    /// Lists the running instances matching the filters and returns one host
-    /// per instance. Every call, the first at client initialization
-    /// included, is bounded by [`timeout`](Self::timeout).
+    /// Lists the running instances that match the filters and returns one
+    /// host for each instance. [`timeout`](Self::timeout) bounds every call,
+    /// the first at client initialization included.
     async fn refresh_seed_candidates(&self, _ctx: &SeedCandidateContext) -> Result<Vec<Host>> {
         let budget = self.timeout;
         let deadline = Instant::now() + Duration::from_millis(u64::from(budget));
@@ -421,10 +426,9 @@ impl SeedCandidateProvider for AwsEc2TagSeedCandidateProvider {
         true
     }
 
-    /// `false`: all I/O of one refresh is bounded by
-    /// [`timeout`](Self::timeout), but an EC2 call does not fit a tend
-    /// deadline. The
-    /// provider runs in thread mode only.
+    /// `false`: [`timeout`](Self::timeout) bounds all I/O of one refresh,
+    /// but an EC2 call does not fit a tend deadline. The provider runs in
+    /// thread mode only.
     fn supports_deadline(&self) -> bool {
         false
     }
@@ -438,8 +442,8 @@ impl SeedCandidateProvider for AwsEc2TagSeedCandidateProvider {
     }
 }
 
-/// Builder for [`AwsEc2TagSeedCandidateProvider`]. Values are validated by
-/// [`build`](Self::build).
+/// A builder for [`AwsEc2TagSeedCandidateProvider`]. [`build`](Self::build)
+/// validates the values.
 #[derive(Clone, Default)]
 pub struct Builder {
     region: Option<String>,
@@ -471,19 +475,20 @@ impl fmt::Debug for Builder {
 }
 
 impl Builder {
-    /// AWS region of the instances and of the EC2 and STS endpoints, such as
-    /// `us-east-1`. Required.
+    /// The AWS region of the instances and of the EC2 and STS endpoints, such
+    /// as `us-east-1`. Required.
     #[must_use]
     pub fn region(mut self, region: impl Into<String>) -> Self {
         self.region = Some(region.into());
         self
     }
 
-    /// Adds a `DescribeInstances` filter, passed to EC2 as given: `tag:<key>`
-    /// or any other EC2 filter name. An instance matches when it matches one
-    /// of the values of every filter. Adding a name again replaces its
-    /// values. `instance-state-name=running` is always added and cannot be
-    /// set. At least one filter is required.
+    /// Adds a `DescribeInstances` filter, which the provider passes to EC2 as
+    /// given: `tag:<key>` or any other EC2 filter name. An instance matches
+    /// when it matches one of the values of every filter. A name added again
+    /// replaces its values. The provider always adds
+    /// `instance-state-name=running`, and the caller cannot set it. At least
+    /// one filter is required.
     #[must_use]
     pub fn filter<I, S>(mut self, name: impl Into<String>, values: I) -> Self
     where
@@ -510,7 +515,7 @@ impl Builder {
         self.filter(format!("tag:{key}"), values)
     }
 
-    /// Instance field returned as the seed address. Default:
+    /// The instance field to return as the seed address. Default:
     /// [`AddressField::PrivateIp`].
     #[must_use]
     pub const fn address_field(mut self, address_field: AddressField) -> Self {
@@ -518,25 +523,25 @@ impl Builder {
         self
     }
 
-    /// Port set on every host. Default: [`DEFAULT_PORT`].
+    /// The port of every host. Default: [`DEFAULT_PORT`].
     #[must_use]
     pub const fn port(mut self, port: u16) -> Self {
         self.port = Some(port);
         self
     }
 
-    /// TLS name set on every host. Default: none, in which case the TLS name
-    /// is defaulted as for configured seeds.
+    /// The TLS name of every host. Default: none, and each host then gets
+    /// the same default TLS name as a configured seed.
     #[must_use]
     pub fn tls_name(mut self, tls_name: impl Into<String>) -> Self {
         self.tls_name = Some(tls_name.into());
         self
     }
 
-    /// Total time in milliseconds for one refresh, credentials and every
+    /// The total time in milliseconds for one refresh, credentials and every
     /// page included, at client construction and on every later refresh.
     /// Must be greater than zero and must not exceed the discovery refresh
-    /// timeout, which is checked at client construction. Default:
+    /// timeout. Client construction checks that limit. Default:
     /// [`DEFAULT_TIMEOUT_MS`].
     #[must_use]
     pub const fn timeout(mut self, timeout_ms: u32) -> Self {
@@ -544,7 +549,7 @@ impl Builder {
         self
     }
 
-    /// EC2 endpoint URL, such as a VPC interface endpoint. Default: the
+    /// The EC2 endpoint URL, such as a VPC interface endpoint. Default: the
     /// regional endpoint `https://ec2.<region>.amazonaws.com`.
     #[must_use]
     pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
@@ -552,16 +557,16 @@ impl Builder {
         self
     }
 
-    /// Static credentials, the first source of the credential chain. Cannot
-    /// be combined with [`credentials_hook`](Self::credentials_hook).
+    /// Static credentials, the first source of the credential chain. Do not
+    /// combine with [`credentials_hook`](Self::credentials_hook).
     #[must_use]
     pub fn credentials(mut self, credentials: Credentials) -> Self {
         self.credentials = Some(credentials);
         self
     }
 
-    /// A credentials hook that replaces the built-in credential chain. Cannot
-    /// be combined with [`credentials`](Self::credentials).
+    /// A credentials hook that replaces the built-in credential chain. Do not
+    /// combine with [`credentials`](Self::credentials).
     #[must_use]
     pub fn credentials_hook(mut self, hook: CredentialsHook) -> Self {
         self.credentials_hook = Some(hook);
@@ -578,7 +583,7 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// An invalid setting fails with a message naming it.
+    /// An invalid setting fails with a message that names it.
     pub fn build(self) -> Result<AwsEc2TagSeedCandidateProvider> {
         let region = self.region.unwrap_or_default();
         if !valid_region(&region) {

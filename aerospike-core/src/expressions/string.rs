@@ -14,36 +14,37 @@
 
 //! String filter expressions.
 //!
-//! Produce [`Expression`] nodes that read or
-//! transform string values inside another expression. Mirrors the operations
-//! exposed by [`crate::operations::string`], but composes inside expressions
-//! instead of being sent as standalone operate ops.
+//! These builders make [`Expression`] nodes that read or transform a string
+//! value inside another expression. They mirror the operations of
+//! [`crate::operations::string`], but they work inside an expression and are
+//! not separate operate ops.
 //!
-//! Each builder takes a source [`Expression`] that yields the string to
-//! operate on. `src` comes **first** — after `policy` where there is one — and
-//! the operands follow it. That matches the order the
-//! [`crate::operations::string`] builders take their bin name in, rather than
-//! the bin-last order of the list, map and bitwise expression builders, whose
-//! trailing [`CdtContext`](crate::operations::cdt_context::CdtContext) these do
-//! not take.
+//! Each builder takes a source [`Expression`] that gives the string. `src`
+//! comes first, after `policy` where there is one, and the operands follow
+//! it. The [`crate::operations::string`] builders take their bin name in the
+//! same place. The list, map and bitwise expression builders take the bin
+//! last, with a trailing
+//! [`CdtContext`](crate::operations::cdt_context::CdtContext) that these
+//! builders do not take.
 //!
 //! Common sources:
-//! - [`crate::expressions::string_bin`] — read a string bin.
-//! - [`crate::expressions::string_val`] — a string literal.
-//! - Another `expressions::string` expression — chains read/transform ops.
+//! - [`crate::expressions::string_bin`]: reads a string bin.
+//! - [`crate::expressions::string_val`]: a string literal.
+//! - Another `expressions::string` expression: chains read and transform ops.
 //!
-//! Modify-style expressions (e.g. [`upper`], [`replace`]) return the
-//! **modified string value**; they do not mutate the underlying bin.
+//! A modify expression (for example [`upper`] or [`replace`]) returns the
+//! modified string value. It does not change the bin.
 //!
-//! Index orientation is left-to-right with codepoint addressing. Negative
-//! indexes count from the end of the string (-1 = last codepoint).
-//! Out-of-bounds indexes are clamped; no error is returned.
+//! Indexes count codepoints from left to right. A negative index counts
+//! from the end of the string (-1 is the last codepoint). The server clamps
+//! an index that is out of bounds and returns no error.
 //!
-//! Unlike [`crate::operations::string`], these builders do **not** accept a
-//! [`crate::operations::cdt_context::CdtContext`]. To apply a string
-//! expression to a value nested inside a list or map, compose with
+//! These builders do not take a
+//! [`crate::operations::cdt_context::CdtContext`], which the builders of
+//! [`crate::operations::string`] do. To apply a string expression to a value
+//! inside a list or map, first extract the value with
 //! [`crate::expressions::lists::get_by_index`] or
-//! [`crate::expressions::maps::get_by_key`] to extract the leaf first.
+//! [`crate::expressions::maps::get_by_key`].
 //!
 //! Requires Aerospike Server version 8.2.0 or later.
 
@@ -119,11 +120,10 @@ pub fn substr(src: Expression, start: Expression) -> Expression {
 }
 
 /// Expression that returns the substring of `src` in the half-open codepoint
-/// range `[start, end)` — `start` inclusive, `end` exclusive.
+/// range `[start, end)`: `start` inclusive, `end` exclusive.
 ///
-/// Negative
-/// indexes count from the end. If, after negative-index normalization,
-/// `start >= end`, the result is the empty string.
+/// Negative indexes count from the end. If `start >= end` after the server
+/// resolves negative indexes, the result is the empty string.
 #[must_use]
 pub fn substr_range(src: Expression, start: Expression, end: Expression) -> Expression {
     add_read(
@@ -272,15 +272,15 @@ pub fn to_blob(src: Expression) -> Expression {
     add_read(src, ExpType::Blob, vec![sub(TO_BLOB)])
 }
 
-/// Expression that splits `src` by Unicode codepoint — each codepoint becomes
-/// its own list element.
+/// Expression that splits `src` by Unicode codepoint: each codepoint becomes
+/// one list element.
 #[must_use]
 pub fn split(src: Expression) -> Expression {
     add_read(src, ExpType::List, vec![sub(SPLIT)])
 }
 
-/// Expression that splits `src` by the `separator` substring. If the
-/// separator is absent, the result is a singleton list containing the whole
+/// Expression that splits `src` by the `separator` substring. If `src` does
+/// not contain the separator, the result is a list of one item: the whole
 /// source.
 #[must_use]
 pub fn split_by_separator(src: Expression, separator: Expression) -> Expression {
@@ -312,7 +312,7 @@ pub fn regex_compare(src: Expression, pattern: Expression) -> Expression {
 }
 
 /// Expression that tests whether `pattern` matches `src` under the supplied
-/// [`StringRegexFlags`]. Flags can be combined with bitwise OR.
+/// [`StringRegexFlags`]. Combine flags with `|`.
 #[must_use]
 pub fn regex_compare_with_flags(
     src: Expression,
@@ -389,8 +389,8 @@ pub fn concat(policy: &StringPolicy, src: Expression, values: Expression) -> Exp
 }
 
 /// Expression that appends `value` to the end of `src` and returns the
-/// resulting string. Unicode/DBCS-aware counterpart to the legacy byte-level
-/// append; does not modify the underlying bin.
+/// resulting string. The Unicode-aware and DBCS-aware counterpart of the
+/// older byte-level append. Does not modify the underlying bin.
 #[must_use]
 pub fn append(policy: &StringPolicy, src: Expression, value: Expression) -> Expression {
     add_modify(
@@ -404,8 +404,10 @@ pub fn append(policy: &StringPolicy, src: Expression, value: Expression) -> Expr
 }
 
 /// Expression that prepends `value` to the start of `src` and returns the
-/// resulting string. Unicode/DBCS-aware counterpart to the legacy byte-level
-/// prepend; does not modify the underlying bin.
+/// resulting string.
+///
+/// The Unicode-aware and DBCS-aware counterpart of the older byte-level
+/// prepend. Does not modify the underlying bin.
 #[must_use]
 pub fn prepend(policy: &StringPolicy, src: Expression, value: Expression) -> Expression {
     add_modify(
@@ -422,12 +424,12 @@ pub fn prepend(policy: &StringPolicy, src: Expression, value: Expression) -> Exp
 /// through the end, returning the truncated string. Does not modify the
 /// underlying bin.
 ///
-/// **This form carries no write flags, and cannot.** The server reads the snip
-/// arguments by position — `start`, `end`, then flags — so a two-argument
-/// payload of `[start, flags]` would land the flags in the `end` slot and
-/// silently snip the empty range `[start, 0)`. `policy` is accepted for
-/// signature parity with the other modify expressions and is ignored; use
-/// [`snip`] when the write flags have to be honored.
+/// This form sends no write flags, and it cannot. The server reads the snip
+/// arguments by position: `start`, `end`, then flags. A two-argument payload
+/// of `[start, flags]` would put the flags in the `end` slot, and the server
+/// would snip the empty range `[start, 0)`. The builder takes `policy` to
+/// match the other modify expressions and ignores it. Use [`snip`] when the
+/// write flags must apply.
 #[must_use]
 pub fn snip_from(_policy: &StringPolicy, src: Expression, start: Expression) -> Expression {
     add_modify(
@@ -635,9 +637,9 @@ pub fn repeat(policy: &StringPolicy, src: Expression, count: Expression) -> Expr
 /// with `replacement` and returns the resulting string. Pass
 /// [`StringRegexFlags::GLOBAL`] to replace every match.
 ///
-/// **Both flag arguments are positional, and the regex flags come first** — see
-/// [`crate::operations::string::regex_replace`] for why that matters and which
-/// write flags this op accepts.
+/// Both flag arguments are positional, and the regex flags come first. See
+/// [`crate::operations::string::regex_replace`] for the reason and for the
+/// write flags that this op accepts.
 #[must_use]
 pub fn regex_replace(
     policy: &StringPolicy,
@@ -665,9 +667,9 @@ pub fn regex_replace(
 /// may be any expression yielding an integer, float, string, or blob value.
 /// Returns an error for any other source type.
 ///
-/// Unlike the other builders in this module, `to_string` is not a CALL
-/// sub-op — it is the dedicated unary `TO_STRING` expression (opcode 99),
-/// packed as `[99, src]` like the `to_int`/`to_float` conversions.
+/// `to_string` is not a CALL sub-op, as the other builders of this module
+/// are. It is the unary `TO_STRING` expression (opcode 99). The client packs
+/// it as `[99, src]`, like the `to_int` and `to_float` conversions.
 #[must_use]
 pub fn to_string(src: Expression) -> Expression {
     Expression {

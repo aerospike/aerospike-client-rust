@@ -12,18 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! String operations. Build operations to be passed to the client's `operate()`
-//! call for inspecting and modifying string bins.
+//! String bin operations, for the client's `operate()` method. They read and change string bins.
 //!
-//! Index orientation is left-to-right with codepoint addressing. Negative
-//! indexes count from the end of the string (-1 = last codepoint). Out-of-bounds
-//! indexes are clamped to the valid range; no error is returned.
+//! An index counts codepoints from the left. A negative index counts from the end of the string (-1
+//! is the last codepoint). The server clamps an index that is out of bounds to the valid range and
+//! returns no error.
 //!
-//! String operations require Aerospike Server version 8.2.0 or later. A non-empty
-//! [`CdtContext`] argument navigates into a string nested inside a list or map
-//! bin; with an empty context, the operation targets the bin itself. The leaf
-//! that the context resolves to must already be an Aerospike string —
-//! operations on non-string leaves return `BIN_TYPE_ERROR`.
+//! String operations require Aerospike Server version 8.2.0 or later. A [`CdtContext`], set with
+//! [`Operation::context`], selects a string nested in a list or map bin. Without a context, the
+//! operation applies to the bin. The item that the context selects must be a string. An operation
+//! on an item of another type returns `BIN_TYPE_ERROR`.
 
 use crate::commands::buffer::Buffer;
 use crate::msgpack::encoder::{pack_array_begin, pack_integer, pack_value};
@@ -71,28 +69,25 @@ const STR_OP_REGEX_REPLACE: u8 = 66;
 const STR_OP_APPEND: u8 = 67;
 const STR_OP_PREPEND: u8 = 68;
 
-/// Numeric type filter used by [`is_numeric_typed`]. Combine with the
-/// `is_numeric` sub-op to restrict validation to integers or floats.
+/// Numeric type filter for [`is_numeric_typed`]. It limits the check to integers or to floats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringNumericType {
-    /// Match either an integer or a floating-point number — the union of
-    /// [`Int`](StringNumericType::Int) and [`Float`](StringNumericType::Float),
-    /// so it inherits `Float`'s fractional-digit requirement: `"1e5"` is a
-    /// valid `double` to `strtod` but matches neither branch, and is therefore
-    /// **not** numeric under `Any`.
+    /// Match an integer or a floating-point number: the union of
+    /// [`Int`](StringNumericType::Int) and [`Float`](StringNumericType::Float).
+    /// The fractional-digit rule of `Float` applies. `"1e5"` is a valid
+    /// `double` for `strtod`, but it matches neither branch and is not
+    /// numeric under `Any`.
     Any = 0,
-    /// Match only integers, i.e. what fits an `i64`.
+    /// Match only integers that fit an `i64`.
     Int = 1,
-    /// Match only floating-point numbers. **Stricter than "parses as a
-    /// float":** the string must contain a `.` followed by at least one digit,
-    /// so `"5"` and `"5."` are both false here while `"5"` is true under
-    /// [`Int`](StringNumericType::Int).
+    /// Match only floating-point numbers. This is stricter than a float parse. The string must
+    /// contain a `.` followed by one digit or more. `"5"` and `"5."` are false here, and `"5"` is
+    /// true under [`Int`](StringNumericType::Int).
     Float = 2,
 }
 
 crate::flags::bit_flags! {
-    /// Regex behavior flags for [`regex_compare_with_flags`] and [`regex_replace`].
-    /// Combine with `|`.
+    /// Regex flags for [`regex_compare_with_flags`] and [`regex_replace`]. Combine with `|`.
     pub struct StringRegexFlags(i64);
     /// Default ICU regex flags (no options).
     const DEFAULT = 0;
@@ -102,70 +97,62 @@ crate::flags::bit_flags! {
     const MULTILINE = 1 << 1;
     /// `.` matches any character including line terminators.
     const DOT_ALL = 1 << 2;
-    /// Only `\n` is treated as a line terminator (Unix-style line endings).
+    /// Only `\n` is a line terminator (Unix line endings).
     const UNIX_LINES = 1 << 3;
-    /// Replace every match. Only meaningful for regex replace operations.
+    /// Replace every match. Applies to regex replace operations only.
     const GLOBAL = 1 << 4;
 }
 
 crate::flags::bit_flags! {
-    /// Write semantics for string modify operations. Combine with `|`.
+    /// Write flags for string modify operations. Combine with `|`.
     pub struct StringWriteFlags(i64);
     /// Allow create or update.
     const DEFAULT = 0;
 
-    /// Apply the operation only if the bin does not already exist. A live bin
-    /// fails with `BIN_EXISTS_ERROR`.
+    /// Apply the operation only if the bin does not exist. An existing bin fails with
+    /// `BIN_EXISTS_ERROR`.
     ///
-    /// Only the additive operations that can create a bin from an empty string
-    /// accept this flag: [`insert`], [`overwrite`], [`concat()`], [`concat_list`],
-    /// [`append`], [`prepend`], [`pad_start`], [`pad_end`] and [`repeat`], plus
-    /// their expression equivalents. Every other string modify operation
-    /// rejects it with `PARAMETER_ERROR`.
+    /// Only the operations that can create a bin from an empty string accept this flag: [`insert`],
+    /// [`overwrite`], [`concat()`], [`concat_list`], [`append`], [`prepend`], [`pad_start`],
+    /// [`pad_end`] and [`repeat`], and their expression equivalents. Each other string modify
+    /// operation rejects it with `PARAMETER_ERROR`.
     ///
-    /// It is also invalid combined with [`UPDATE_ONLY`](StringWriteFlags::UPDATE_ONLY),
-    /// and invalid on an operation carrying a [`CdtContext`]: both are
-    /// `PARAMETER_ERROR`. The server resolves all three of these while parsing
-    /// arguments, so [`NO_FAIL`](StringWriteFlags::NO_FAIL) does not suppress
-    /// them.
+    /// The flag is also invalid together with [`UPDATE_ONLY`](StringWriteFlags::UPDATE_ONLY), and
+    /// invalid on an operation that has a [`CdtContext`]. Both give `PARAMETER_ERROR`. The server
+    /// checks all three rules while it parses the arguments, so
+    /// [`NO_FAIL`](StringWriteFlags::NO_FAIL) does not suppress them.
     const CREATE_ONLY = 1;
 
-    /// Apply the operation only to an existing bin, disabling bin creation. An
-    /// absent bin is a no-op rather than a create. Valid on every string modify
-    /// operation. Cannot be combined with
-    /// [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY).
+    /// Apply the operation only to an existing bin. The server does not create a bin. On an absent
+    /// bin the operation does nothing. Valid on every string modify operation. Do not combine it
+    /// with [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY).
     const UPDATE_ONLY = 2;
 
-    /// Suppress the failure if the operation cannot be applied, leaving the bin
-    /// unchanged. The bin — and the value a modify expression evaluates to —
-    /// keeps the unmodified source string.
+    /// Suppress the failure when the server cannot apply the operation. The bin does not change.
+    /// The bin, and the value of a modify expression, keep the source string.
     ///
-    /// It covers argument and size validation, the operation itself, and a
-    /// [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY) conflict on a live bin. It
-    /// does not cover a malformed argument list, a non-string bin, invalid UTF-8
-    /// in either the source or the result, or the
-    /// [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY) validations described
-    /// above.
+    /// The flag covers argument and size validation, the operation, and a
+    /// [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY) conflict on an existing bin. It does not
+    /// cover a malformed argument list, a bin that is not a string, invalid UTF-8 in the source or
+    /// the result, or the [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY) checks above.
     ///
-    /// An absent bin is not a failure and does not depend on this flag: the
-    /// create-capable operations listed under
-    /// [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY) create it, every other
-    /// operation is a no-op.
+    /// An absent bin is not a failure and does not depend on this flag. The operations listed under
+    /// [`CREATE_ONLY`](StringWriteFlags::CREATE_ONLY) create the bin. Each other operation does
+    /// nothing.
     const NO_FAIL = 4;
 }
 
-/// Per-operation policy carrying [`StringWriteFlags`].
+/// Policy of one string modify operation. It holds the [`StringWriteFlags`].
 ///
-/// Passed inline to each
-/// modify builder; it is not part of the client's dynamic configuration.
-/// Mirrors how [`BitPolicy`](crate::operations::bitwise::BitPolicy) is scoped.
+/// Pass it to each modify builder. It is not part of the dynamic configuration of the client, the
+/// same as [`BitPolicy`](crate::operations::bitwise::BitPolicy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StringPolicy {
     flags: i64,
 }
 
 impl StringPolicy {
-    /// Construct a new policy with the supplied write flags.
+    /// Creates a policy with the given write flags.
     pub const fn new(flags: StringWriteFlags) -> Self {
         StringPolicy {
             flags: flags.bits(),
@@ -273,10 +260,9 @@ fn pack_string_op(
 
 /// `strlen` operation.
 ///
-/// The server returns the number of Unicode codepoints in
-/// the string bin as an `i64`. This is the codepoint count — not the grapheme
-/// cluster count and not the UTF-8 byte length. Use [`byte_length`] for the
-/// byte length.
+/// The server returns the number of Unicode codepoints in the string bin as an `i64`. This is not
+/// the grapheme cluster count and not the UTF-8 byte length. Use [`byte_length`] for the byte
+/// length.
 #[must_use]
 pub fn strlen(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_STRLEN, bin, vec![])
@@ -289,12 +275,11 @@ pub fn substr_from(bin: impl Into<String>, start: i64) -> Operation {
     read_op(STR_OP_SUBSTR, bin, vec![Value::Int(start)])
 }
 
-/// `substr` operation that reads codepoints in the half-open range
-/// `[start, end)` — `start` inclusive, `end` exclusive.
+/// `substr` operation that reads codepoints in the half-open range `[start, end)`: `start`
+/// inclusive, `end` exclusive.
 ///
-/// Negative indexes
-/// count from the end. If, after negative-index normalization,
-/// `start >= end`, the result is the empty string.
+/// Negative indexes count from the end. If `start >= end` after the server resolves negative
+/// indexes, the result is the empty string.
 #[must_use]
 pub fn substr(bin: impl Into<String>, start: i64, end: i64) -> Operation {
     read_op(STR_OP_SUBSTR, bin, vec![Value::Int(start), Value::Int(end)])
@@ -336,8 +321,8 @@ pub fn contains(bin: impl Into<String>, needle: impl Into<String>) -> Operation 
 /// `startsWith` operation. Returns true if the bin begins with `prefix`,
 /// false otherwise.
 ///
-/// Matching is Unicode canonical, not byte-exact: a prefix stored in a
-/// different normalization form than the bin still matches.
+/// The match is Unicode canonical, not byte-exact. A prefix in a different normalization form than
+/// the bin matches.
 #[must_use]
 pub fn starts_with(bin: impl Into<String>, prefix: impl Into<String>) -> Operation {
     read_op(STR_OP_STARTS_WITH, bin, vec![Value::String(prefix.into())])
@@ -346,30 +331,29 @@ pub fn starts_with(bin: impl Into<String>, prefix: impl Into<String>) -> Operati
 /// `endsWith` operation. Returns true if the bin ends with `suffix`,
 /// false otherwise.
 ///
-/// Matching is Unicode canonical, not byte-exact: a suffix stored in a
-/// different normalization form than the bin still matches.
+/// The match is Unicode canonical, not byte-exact. A suffix in a different normalization form than
+/// the bin matches.
 #[must_use]
 pub fn ends_with(bin: impl Into<String>, suffix: impl Into<String>) -> Operation {
     read_op(STR_OP_ENDS_WITH, bin, vec![Value::String(suffix.into())])
 }
 
-/// `toInteger` operation. The server parses the string as an `i64`. Returns
-/// `PARAMETER_ERROR` if the bin cannot be parsed as an integer.
+/// `toInteger` operation. The server parses the string as an `i64`. A string that is
+/// not an integer fails with [`ResultCode::OpNotApplicable`](crate::ResultCode::OpNotApplicable).
 #[must_use]
 pub fn to_integer(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_TO_INTEGER, bin, vec![])
 }
 
-/// `toDouble` operation. The server parses the string as a 64-bit float.
-/// Returns `PARAMETER_ERROR` if the bin cannot be parsed as a double.
+/// `toDouble` operation. The server parses the string as a 64-bit float. A string
+/// that is not a number fails with [`ResultCode::OpNotApplicable`](crate::ResultCode::OpNotApplicable).
 #[must_use]
 pub fn to_double(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_TO_DOUBLE, bin, vec![])
 }
 
-/// `byteLength` operation. Returns the number of UTF-8 bytes in the string
-/// (`i64`). Differs from [`strlen`] for non-ASCII content where one codepoint
-/// can encode to multiple bytes.
+/// `byteLength` operation. Returns the number of UTF-8 bytes in the string (`i64`). This differs
+/// from [`strlen`] for non-ASCII content, where one codepoint can be more than one byte.
 #[must_use]
 pub fn byte_length(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_BYTE_LENGTH, bin, vec![])
@@ -382,8 +366,8 @@ pub fn is_numeric(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_IS_NUMERIC, bin, vec![])
 }
 
-/// `isNumeric` operation that filters by [`StringNumericType`] (e.g. restrict
-/// to integer-only or float-only validation).
+/// `isNumeric` operation with a [`StringNumericType`] filter, which limits the check to integers or
+/// to floats.
 #[must_use]
 pub fn is_numeric_typed(bin: impl Into<String>, numeric_type: StringNumericType) -> Operation {
     read_op(
@@ -413,16 +397,15 @@ pub fn to_blob(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_TO_BLOB, bin, vec![])
 }
 
-/// `split` operation that splits by Unicode codepoint — each codepoint becomes
-/// its own element of the returned list.
+/// `split` operation that splits by Unicode codepoint. Each codepoint becomes one element of the
+/// returned list.
 #[must_use]
 pub fn split(bin: impl Into<String>) -> Operation {
     read_op(STR_OP_SPLIT, bin, vec![])
 }
 
-/// `split` operation that splits the bin by the `separator` substring. If the
-/// separator is absent the result is a singleton list containing the whole
-/// string.
+/// `split` operation that splits the bin by the `separator` substring. If the string does not
+/// contain the separator, the result is a list of one item: the whole string.
 #[must_use]
 pub fn split_by_separator(bin: impl Into<String>, separator: impl Into<String>) -> Operation {
     read_op(STR_OP_SPLIT, bin, vec![Value::String(separator.into())])
@@ -442,8 +425,8 @@ pub fn regex_compare(bin: impl Into<String>, pattern: impl Into<String>) -> Oper
     read_op(STR_OP_REGEX_COMPARE, bin, vec![Value::String(pattern.into())])
 }
 
-/// `regexCompare` operation that honors [`StringRegexFlags`] (e.g.
-/// `CASE_INSENSITIVE`). Flag values may be combined with bitwise OR.
+/// `regexCompare` operation with [`StringRegexFlags`], for example `CASE_INSENSITIVE`. Combine
+/// flags with `|`.
 #[must_use]
 pub fn regex_compare_with_flags(
     bin: impl Into<String>,
@@ -476,9 +459,8 @@ pub fn insert(policy: &StringPolicy, bin: impl Into<String>, index: i64, value: 
     )
 }
 
-/// `overwrite` operation that overwrites codepoints starting at codepoint
-/// `index` with `value`. The result may grow beyond the original length when
-/// `value` extends past the end.
+/// `overwrite` operation that overwrites codepoints starting at codepoint `index` with `value`. The
+/// result can be longer than the original string when `value` goes past the end.
 #[must_use]
 pub fn overwrite(policy: &StringPolicy, bin: impl Into<String>, index: i64, value: impl Into<String>) -> Operation {
     modify_op(
@@ -518,10 +500,8 @@ pub fn concat_list(policy: &StringPolicy, bin: impl Into<String>, values: &[&str
 
 /// `append` operation that appends `value` to the end of the bin.
 ///
-/// Unlike the
-/// legacy byte-level [`crate::operations::append`], this operation is
-/// Unicode/DBCS-aware and shares the consistent [`StringPolicy`] / CTX
-/// interface of the rest of the string module.
+/// The byte-level [`crate::operations::append`] is different. This operation knows Unicode and uses
+/// the [`StringPolicy`] and context interface of the string module.
 #[must_use]
 pub fn append(policy: &StringPolicy, bin: impl Into<String>, value: impl Into<String>) -> Operation {
     modify_op(
@@ -533,10 +513,8 @@ pub fn append(policy: &StringPolicy, bin: impl Into<String>, value: impl Into<St
 
 /// `prepend` operation that prepends `value` to the start of the bin.
 ///
-/// Unlike
-/// the legacy byte-level [`crate::operations::prepend`], this operation is
-/// Unicode/DBCS-aware and shares the consistent [`StringPolicy`] / CTX
-/// interface of the rest of the string module.
+/// The byte-level [`crate::operations::prepend`] is different. This operation knows Unicode and
+/// uses the [`StringPolicy`] and context interface of the string module.
 #[must_use]
 pub fn prepend(policy: &StringPolicy, bin: impl Into<String>, value: impl Into<String>) -> Operation {
     modify_op(
@@ -546,16 +524,14 @@ pub fn prepend(policy: &StringPolicy, bin: impl Into<String>, value: impl Into<S
     )
 }
 
-/// `snip` operation that removes codepoints starting at codepoint `start`
-/// through the end of the string, truncating the bin. `snip_from("hello world", 5)`
-/// leaves `"hello"`.
+/// `snip` operation that removes codepoints starting at codepoint `start` through the end of the
+/// string, which truncates the bin. `snip_from("hello world", 5)` leaves `"hello"`.
 ///
-/// **This form carries no write flags, and cannot.** The server reads the snip
-/// arguments by position — `start`, `end`, then flags — so a two-argument
-/// payload of `[start, flags]` would land the flags in the `end` slot and
-/// silently snip the empty range `[start, 0)`. `policy` is accepted for
-/// signature parity with the other modify builders and is ignored; use [`snip`]
-/// when the write flags have to be honored.
+/// This form sends no write flags. The server reads the snip arguments by
+/// position: `start`, `end`, then flags. A payload of `[start, flags]` would
+/// put the flags in the `end` position. The function ignores `policy`, which
+/// is there to match the other modify builders. Use [`snip`] when the write
+/// flags must apply.
 #[must_use]
 pub fn snip_from(_policy: &StringPolicy, bin: impl Into<String>, start: i64) -> Operation {
     modify_op(STR_OP_SNIP, bin, vec![Value::Int(start)])
@@ -612,15 +588,15 @@ pub fn lower(policy: &StringPolicy, bin: impl Into<String>) -> Operation {
     modify_op(STR_OP_LOWER, bin, vec![Value::Int(policy.flags)])
 }
 
-/// `caseFold` operation that applies a locale-independent case fold
-/// (lowercase) to the bin. Useful for normalized comparison keys.
+/// `caseFold` operation that applies a case fold (lowercase) to the bin. The fold does not depend
+/// on a locale. Use it for normalized comparison keys.
 #[must_use]
 pub fn case_fold(policy: &StringPolicy, bin: impl Into<String>) -> Operation {
     modify_op(STR_OP_CASE_FOLD, bin, vec![Value::Int(policy.flags)])
 }
 
-/// `normalizeNFC` operation that normalizes the bin to Unicode NFC form.
-/// Already-normalized strings are unchanged.
+/// `normalizeNFC` operation that normalizes the bin to Unicode NFC form. A string that is already
+/// in NFC form does not change.
 #[must_use]
 pub fn normalize_nfc(policy: &StringPolicy, bin: impl Into<String>) -> Operation {
     modify_op(STR_OP_NORMALIZE_NFC, bin, vec![Value::Int(policy.flags)])
@@ -644,9 +620,8 @@ pub fn trim(policy: &StringPolicy, bin: impl Into<String>) -> Operation {
     modify_op(STR_OP_TRIM, bin, vec![Value::Int(policy.flags)])
 }
 
-/// `padStart` operation that prepends `pad_string` repeatedly until the bin
-/// reaches `target_length` codepoints. No-op when the bin is already at or
-/// above the target length.
+/// `padStart` operation that prepends `pad_string` repeatedly until the bin reaches `target_length`
+/// codepoints. The operation does nothing when the bin already has the target length or more.
 #[must_use]
 pub fn pad_start(
     policy: &StringPolicy,
@@ -665,9 +640,8 @@ pub fn pad_start(
     )
 }
 
-/// `padEnd` operation that appends `pad_string` repeatedly until the bin
-/// reaches `target_length` codepoints. No-op when the bin is already at or
-/// above the target length.
+/// `padEnd` operation that appends `pad_string` repeatedly until the bin reaches `target_length`
+/// codepoints. The operation does nothing when the bin already has the target length or more.
 #[must_use]
 pub fn pad_end(
     policy: &StringPolicy,
@@ -686,8 +660,7 @@ pub fn pad_end(
     )
 }
 
-/// `repeat` operation that repeats the bin contents `count` times. `count`
-/// must be non-negative.
+/// `repeat` operation that repeats the bin contents `count` times. `count` must not be negative.
 #[must_use]
 pub fn repeat(policy: &StringPolicy, bin: impl Into<String>, count: i64) -> Operation {
     modify_op(
@@ -697,15 +670,14 @@ pub fn repeat(policy: &StringPolicy, bin: impl Into<String>, count: i64) -> Oper
     )
 }
 
-/// `regexReplace` operation that replaces the first match of `pattern` with
-/// `replacement`. Pass [`StringRegexFlags::GLOBAL`] to replace every match.
-/// Flag values may be combined with bitwise OR.
+/// `regexReplace` operation that replaces the first match of `pattern` with `replacement`. Pass
+/// [`StringRegexFlags::GLOBAL`] to replace every match. Combine flags with `|`.
 ///
-/// **Both flag arguments are positional, and the regex flags come first.**
+/// On the wire, the regex flags come before the write flags.
 ///
-/// This op accepts [`StringWriteFlags::UPDATE_ONLY`] and
-/// [`StringWriteFlags::NO_FAIL`]; it is not create-capable, so
-/// [`StringWriteFlags::CREATE_ONLY`] is refused with `PARAMETER_ERROR`.
+/// This operation accepts [`StringWriteFlags::UPDATE_ONLY`] and [`StringWriteFlags::NO_FAIL`]. It
+/// cannot create a bin, so the server refuses [`StringWriteFlags::CREATE_ONLY`] with
+/// `PARAMETER_ERROR`.
 #[must_use]
 pub fn regex_replace(
     policy: &StringPolicy,
@@ -729,22 +701,17 @@ pub fn regex_replace(
 // Type conversion
 // -----------------------------------------------------------------
 
-/// `toString` operation that converts an integer, float, string, or blob bin
-/// to its string representation. Returns `BIN_TYPE_ERROR` for any other bin
-/// type.
+/// `toString` operation that converts an integer, float, string, or blob bin to its string
+/// representation. The server returns `BIN_TYPE_ERROR` for a bin of another type.
 ///
-/// Unlike the other builders in this module, `to_string` does not accept a
-/// [`CdtContext`]. The other string operations are sent as `STRING_READ` /
-/// `STRING_MODIFY` wire ops carrying a msgpack payload (with the optional CTX
-/// envelope). `to_string` is a separate top-level wire op (`TO_STRING`,
-/// code 19) that carries no payload at all — the bin is referenced solely by
-/// the operation header, and the server-side handler never inspects an op
-/// payload.
+/// `to_string` does not take a [`CdtContext`], which the other builders in this module do. The
+/// client sends the other string operations as `STRING_READ` and `STRING_MODIFY` wire operations
+/// with a msgpack payload, which can hold a context. `to_string` is a separate top-level wire
+/// operation (`TO_STRING`, code 19) with no payload. Only the operation header names the bin.
 ///
-/// To convert a value nested inside a list or map, extract the leaf with
-/// [`crate::operations::lists::get_by_index`] or
-/// [`crate::operations::maps::get_by_key`] (using the appropriate
-/// [`CdtContext`]) and convert it client-side.
+/// To convert a value nested in a list or map, read the item with
+/// [`crate::operations::lists::get_by_index`] or [`crate::operations::maps::get_by_key`] and a
+/// [`CdtContext`]. Then convert it on the client.
 #[must_use]
 pub fn to_string(bin: impl Into<String>) -> Operation {
     Operation {

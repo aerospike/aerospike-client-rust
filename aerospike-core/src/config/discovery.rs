@@ -43,8 +43,8 @@ use crate::policy::ClientPolicy;
 const DISCOVERY: &str = "static.client.discovery";
 const TRANSLATION: &str = "static.client.translation";
 
-/// A value as the YAML loader read it: the options handed to a registered
-/// factory.
+/// A value as the YAML loader read it. A registered factory gets its options
+/// as these values.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum ConfigValue {
@@ -158,8 +158,8 @@ pub type AddressTranslatorFactory =
 /// The named factories a YAML file can select.
 ///
 /// `static.client.discovery.provider` and
-/// `static.client.translation.provider` name them. Lives on the
-/// [`ClientPolicy`]; see
+/// `static.client.translation.provider` name them. The [`ClientPolicy`]
+/// holds the registry. See
 /// [`ClientPolicy::register_seed_candidate_provider`].
 #[derive(Clone, Default)]
 pub struct DiscoveryRegistry {
@@ -295,8 +295,8 @@ impl<T> Setting<T> {
 
 /// What a validated [`ClientDiscoveryConfig`] sets on the policy.
 ///
-/// Built before anything is applied, so an invalid setting leaves the policy
-/// untouched.
+/// The client builds it before it applies a setting, so an invalid setting
+/// does not change the policy.
 #[derive(Debug, Default)]
 pub struct Resolved {
     ip_map: Option<HashMap<String, String>>,
@@ -358,11 +358,11 @@ impl Resolved {
 }
 
 impl ClientDiscoveryConfig {
-    /// Validates every key against `policy` (its registrations) and builds
-    /// the providers and translators the file selects. With `build` false the
-    /// factories and built-in providers are not constructed, only checked:
-    /// for a reload, which keeps the instances the client was constructed
-    /// with.
+    /// Validates every key against the registrations of `policy`, and builds
+    /// the providers and translators that the file selects. When `build` is
+    /// false, the function only checks the settings and builds nothing. A
+    /// reload uses this, because the client keeps the instances that it was
+    /// built with.
     ///
     /// # Errors
     ///

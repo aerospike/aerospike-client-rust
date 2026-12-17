@@ -21,21 +21,21 @@ use std::vec::IntoIter;
 use crate::errors::{Error, Result};
 use crate::net::parser::Parser;
 
-/// Host name/port of database server.
+/// The host name and port of a database server.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub struct Host {
-    /// Host name or IP address of database server.
+    /// The host name or IP address of the database server.
     pub name: String,
 
-    /// TLS certificate name used for secure connections.
+    /// The TLS certificate name that the client expects from the server.
     pub tls_name: Option<String>,
 
-    /// Port of database server.
+    /// The port of the database server.
     pub port: u16,
 }
 
 impl Host {
-    /// Creates a new host instance given a hostname/IP and a port number.
+    /// Creates a host from a host name or IP address and a port.
     pub fn new(name: &str, port: u16) -> Self {
         Host {
             name: name.to_string(),
@@ -44,7 +44,8 @@ impl Host {
         }
     }
 
-    /// Creates a new tls host instance given a hostname/IP and a port number.
+    /// Creates a host with a TLS name. An empty or blank `tls_name` gives a
+    /// host without one.
     pub fn new_tls(name: &str, tls_name: &str, port: u16) -> Self {
         let tls_name = match tls_name.trim().len() {
             0 => None,
@@ -58,7 +59,7 @@ impl Host {
         }
     }
 
-    /// Returns a string representation of the host's address.
+    /// Returns the address as `name:port`.
     pub fn address(&self) -> String {
         format!("{}:{}", self.name, self.port)
     }
@@ -77,13 +78,18 @@ impl fmt::Display for Host {
     }
 }
 
-/// A trait for objects which can be converted to one or more `Host` values.
+/// A value that converts to one or more [`Host`] values.
+///
+/// A string is a list of hosts with commas between them. Each host is
+/// `name`, `name:port`, `name:tls_name` or `name:tls_name:port`. An IPv6
+/// address goes in square brackets. The default port is 3000.
 pub trait ToHosts {
-    /// Converts this object into a list of `Host`s.
+    /// Converts this value into a list of hosts.
     ///
     /// # Errors
     ///
-    /// Any errors encountered during conversion will be returned as an `Err`.
+    /// A string that is not a valid hosts list gives an error that names
+    /// the list.
     fn to_hosts(&self) -> Result<Vec<Host>>;
 }
 

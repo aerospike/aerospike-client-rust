@@ -58,8 +58,8 @@ pub fn init_with_min_hash(
     )
 }
 
-/// Creates expression that adds list values to a HLL set and returns HLL set.
-/// The function assumes HLL bin already exists.
+/// Creates expression that adds list values to a HLL set and returns the HLL set.
+/// The HLL bin must already exist.
 /// ```
 /// use aerospike::operations::hll::HllPolicy;
 /// use aerospike::Value;
@@ -75,8 +75,8 @@ pub fn add(policy: HllPolicy, list: Expression, bin: Expression) -> Expression {
     add_with_index_and_min_hash(policy, list, int_val(-1), int_val(-1), bin)
 }
 
-/// Creates expression that adds values to a HLL set and returns HLL set.
-/// If HLL bin does not exist, use `indexBitCount` to create HLL bin.
+/// Creates expression that adds values to a HLL set and returns the HLL set.
+/// If the HLL bin does not exist, the server creates it with `index_bit_count`.
 /// ```
 /// use aerospike::operations::hll::HllPolicy;
 /// use aerospike::Value;
@@ -97,8 +97,8 @@ pub fn add_with_index(
     add_with_index_and_min_hash(policy, list, index_bit_count, int_val(-1), bin)
 }
 
-/// Creates expression that adds values to a HLL set and returns HLL set. If HLL bin does not
-/// exist, use `indexBitCount` and `minHashBitCount` to create HLL set.
+/// Creates expression that adds values to a HLL set and returns the HLL set. If the HLL bin does
+/// not exist, the server creates it with `index_bit_count` and `min_hash_count`.
 /// ```
 /// use aerospike::expressions::{gt, list_val, int_val, hll_bin};
 /// use aerospike::operations::hll::HllPolicy;
@@ -148,7 +148,7 @@ pub fn get_count(bin: Expression) -> Expression {
     )
 }
 
-/// Creates expression that returns a HLL object that is the union of all specified HLL objects
+/// Creates expression that returns a HLL object: the union of all the HLL objects
 /// in the list with the HLL bin.
 ///
 /// ```
@@ -174,7 +174,7 @@ pub fn get_union(list: Expression, bin: Expression) -> Expression {
     )
 }
 
-/// Creates expression that returns estimated number of elements that would be contained by
+/// Creates expression that returns the estimated number of elements in
 /// the union of these HLL objects.
 ///
 /// ```
@@ -200,19 +200,19 @@ pub fn get_union_count(list: Expression, bin: Expression) -> Expression {
     )
 }
 
-/// Creates expression that returns estimated number of elements that would be contained by
+/// Creates expression that returns the estimated number of elements in
 /// the intersection of these HLL objects.
 ///
 /// ```
 /// use aerospike::expressions::{hll_bin, blob_val};
-/// use aerospike::expressions::hll::get_union_count;
+/// use aerospike::expressions::hll::get_intersect_count;
 ///
 /// // Intersect count of HLL bins "a" and "b"
-/// let _ = get_union_count(hll_bin("a".to_string()), hll_bin("b".to_string()));
+/// let _ = get_intersect_count(hll_bin("a".to_string()), hll_bin("b".to_string()));
 ///
 /// // Intersect count of local HLL list with bin "b"
 /// let blob: Vec<u8> = vec![];
-/// let _ = get_union_count(hll_bin("b".to_string()), blob_val(blob));
+/// let _ = get_intersect_count(hll_bin("b".to_string()), blob_val(blob));
 /// ```
 #[must_use]
 pub fn get_intersect_count(list: Expression, bin: Expression) -> Expression {
@@ -247,8 +247,8 @@ pub fn get_similarity(list: Expression, bin: Expression) -> Expression {
     )
 }
 
-/// Creates expression that returns `indexBitCount` and `minHashBitCount` used to create HLL bin
-/// in a list of longs. `list[0]` is `indexBitCount` and `list[1]` is `minHashBitCount`.
+/// Creates expression that returns the index bit count and the minhash bit count of the HLL bin
+/// as a list of integers. `list[0]` is the index bit count and `list[1]` is the minhash bit count.
 ///
 /// ```
 /// use aerospike::expressions::{ExpType, lt, int_val, hll_bin};

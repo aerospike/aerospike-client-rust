@@ -20,11 +20,11 @@ use aerospike_core::Result;
 
 use crate::client::block_on;
 
-/// A running callback query started by
-/// [`Client::query_foreach`](crate::Client::query_foreach). It wraps the
-/// asynchronous handle: [`wait`](Self::wait) blocks until the query ends,
-/// [`cancel`](Self::cancel) stops it, and dropping the handle detaches,
-/// leaving the query running.
+/// A callback query that
+/// [`Client::query_foreach`](crate::Client::query_foreach) started. It wraps
+/// the asynchronous handle. [`wait`](Self::wait) blocks until the query ends,
+/// and [`cancel`](Self::cancel) stops it. A dropped handle leaves the query
+/// running.
 #[derive(Debug)]
 pub struct QueryHandle(aerospike_core::QueryHandle);
 
@@ -33,8 +33,8 @@ impl QueryHandle {
         QueryHandle(inner)
     }
 
-    /// Stops the query. Records already handed to the callback are not
-    /// affected; the callback is not invoked again.
+    /// Stops the query. A call of the callback that runs at that moment
+    /// runs to its end. The records that the callback already has stay valid.
     pub fn cancel(&self) {
         self.0.cancel();
     }
@@ -44,22 +44,23 @@ impl QueryHandle {
         self.0.is_active()
     }
 
-    /// Blocks until the query ends and reports its terminal error, if any.
-    /// The handle stays usable afterwards, for
+    /// Blocks until the query ends, and returns the error that ended it, if
+    /// any. A query that the callback stopped by a `false` return ends with
+    /// `Ok`. The handle stays usable after the call, for
     /// [`partition_filter`](Self::partition_filter) in particular.
     pub fn wait(&mut self) -> Result<()> {
         block_on(self.0.wait())
     }
 
-    /// The cursor to resume the query from once it has stopped, or `None`
-    /// while it is still running. See the asynchronous
-    /// [`QueryHandle::partition_filter`](aerospike_core::QueryHandle::partition_filter)
-    /// for the exactly-once resume semantics.
+    /// The cursor to resume the query from after it has stopped, or `None`
+    /// while it runs. A query that resumes from the cursor loses no record
+    /// and gives no record twice. See the asynchronous
+    /// [`QueryHandle::partition_filter`](aerospike_core::QueryHandle::partition_filter).
     pub fn partition_filter(&self) -> Option<PartitionFilter> {
         self.0.partition_filter()
     }
 
-    /// The asynchronous handle, for use with your own runtime.
+    /// The asynchronous handle, for use on a runtime of the caller.
     pub fn into_inner(self) -> aerospike_core::QueryHandle {
         self.0
     }

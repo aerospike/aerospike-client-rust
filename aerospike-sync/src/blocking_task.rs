@@ -22,11 +22,11 @@ use aerospike_core::Result;
 
 use crate::client::block_on;
 
-/// A server-side task started by the blocking [`Client`](crate::Client): an
+/// A server task that the blocking [`Client`](crate::Client) started: an
 /// index build or drop, a UDF registration or removal, or a background query
 /// job. It wraps the asynchronous task type and waits on it with blocking
-/// calls; [`into_inner`](Self::into_inner) hands the asynchronous task back
-/// for use on your own runtime.
+/// calls. [`into_inner`](Self::into_inner) returns the asynchronous task for
+/// use on a runtime of the caller.
 #[derive(Debug, Clone)]
 pub struct Task<T: AsyncTask>(T);
 
@@ -35,13 +35,15 @@ impl<T: AsyncTask + Send + Sync> Task<T> {
         Task(inner)
     }
 
-    /// The task's current status on the server.
+    /// The current status of the task on the server.
     pub fn query_status(&self) -> Result<Status> {
         block_on(self.0.query_status())
     }
 
-    /// Polls the server until the task completes or fails, or until `timeout`
-    /// elapses; `None` waits indefinitely.
+    /// Polls the server until the task completes or fails. With a `timeout`,
+    /// the call fails with a timeout error when that time has passed. `None`
+    /// waits with no limit. A task that the server does not know fails with
+    /// a bad-response error.
     pub fn wait_till_complete(&self, timeout: Option<Duration>) -> Result<Status> {
         block_on(self.0.wait_till_complete(timeout))
     }
@@ -51,7 +53,7 @@ impl<T: AsyncTask + Send + Sync> Task<T> {
         &self.0
     }
 
-    /// The asynchronous task, for use with your own runtime.
+    /// The asynchronous task, for use on a runtime of the caller.
     pub fn into_inner(self) -> T {
         self.0
     }

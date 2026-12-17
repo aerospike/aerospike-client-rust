@@ -17,31 +17,44 @@ use crate::errors::{Error, Result};
 use aerospike_rt::sleep;
 use aerospike_rt::time::{Duration, Instant};
 
-/// Status of task
+/// Status of a long-running task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// long running task not found
+    /// The server does not know the task.
     NotFound,
-    /// long running task in progress
+    /// The task runs.
     InProgress,
-    /// long running task completed
+    /// The task is complete on every node.
     Complete,
 }
 
 static POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// `Task` is sealed: the client creates every task, callers only wait on them.
+/// `Task` is sealed: the client creates every task, and the caller only
+/// waits for it.
 pub mod sealed {
     pub trait Sealed {}
 }
 
-/// Base task interface
+/// A long-running server task that the caller can poll or wait for.
 #[async_trait::async_trait]
 pub trait Task: sealed::Sealed {
-    /// interface for query specific task status
+    /// Asks every node for the status of the task.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the client has no node, or when a node does not answer.
     async fn query_status(&self) -> Result<Status>;
 
-    /// Wait until query status is complete, an error occurs, or the timeout has elapsed.
+    /// Waits until the task is complete. It polls
+    /// [`query_status`](Self::query_status) once a second, and sleeps before
+    /// the first poll. `None` for `timeout` waits without limit.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the error of a poll, with `BadResponse` when the status
+    /// is [`Status::NotFound`], and with a timeout error when `timeout`
+    /// passes first.
     async fn wait_till_complete(&self, timeout: Option<Duration>) -> Result<Status> {
         let now = Instant::now();
         let timeout_elapsed = |deadline| now.elapsed() + POLL_INTERVAL > deadline;

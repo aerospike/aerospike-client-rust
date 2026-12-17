@@ -40,12 +40,12 @@ use serde::ser::{SerializeMap, SerializeSeq};
 #[cfg(feature = "serialization")]
 use serde::{Serialize, Serializer};
 
-/// Container for floating point bin values stored in the Aerospike database.
+/// A floating-point bin value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FloatValue {
-    /// Container for single precision float values.
+    /// A single-precision float, as its bits.
     F32(u32),
-    /// Container for double precision float values.
+    /// A double-precision float, as its bits.
     F64(u64),
 }
 
@@ -152,29 +152,30 @@ impl fmt::Display for FloatValue {
     }
 }
 
-/// Container for bin values stored in the Aerospike database.
+/// A bin value.
 ///
 /// # Ordering
 ///
-/// [`Value`] implements a total order that matches the server's
-/// canonical value ordering (verified empirically against server 8.1
-/// via the list [`sort`](crate::operations::lists::sort) operation and
-/// K-ordered map key placement). Types rank
-/// `Nil < Bool < Int < String < List < Map < Bytes < Float < GeoJSON`;
-/// see the [`Ord`] impl for the within-type rules. Sorting a
-/// `Vec<Value>` client-side therefore produces the same order the
-/// server uses for list sort, ranks, and K-ordered map keys.
+/// [`Value`] has a total order that matches the canonical value order of
+/// the server. The order was tested against server 8.1 with the list
+/// [`sort`](crate::operations::lists::sort) operation and with K-ordered
+/// map keys. Types rank
+/// `Nil < Bool < Int < String < List < Map < Bytes < Float < GeoJSON`.
+/// The [`Ord`] impl gives the rules inside one type. A `Vec<Value>` that
+/// the client sorts has the order that the server uses for list sort,
+/// ranks and K-ordered map keys.
 ///
 /// # Map variants
 ///
-/// Three variants represent maps, differing only in the client-side
-/// collection (and the wire order flag for [`Value::SortedMap`]):
-/// [`Value::HashMap`] (unordered), [`Value::OrderedMap`]
-/// (insertion-ordered), and [`Value::SortedMap`] (key-sorted,
-/// K-ordered on the server). The variants compare equal by *content*
-/// ([`PartialEq`]), every map-taking API accepts all three (see
-/// [`MapLike`](crate::MapLike)), and maps returned by the server decode
-/// as `OrderedMap` preserving the exact pair order the server sent.
+/// Three variants hold a map: [`Value::HashMap`] (unordered),
+/// [`Value::OrderedMap`] (insertion order) and [`Value::SortedMap`]
+/// (sorted by key, K-ordered on the server). They differ in the
+/// client-side collection, and `SortedMap` also sets the order flag on
+/// the wire. The variants compare equal by *content* ([`PartialEq`]).
+/// Every API that takes a map accepts all three (see
+/// [`MapLike`](crate::MapLike)). A K-ordered map from the server decodes
+/// as `SortedMap`. Any other map decodes as `OrderedMap`, in the pair
+/// order that the server sent.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Value {
@@ -184,15 +185,14 @@ pub enum Value {
     /// Boolean value.
     Bool(bool),
 
-    /// Integer value. All integers are represented as 64-bit numerics in Aerospike.
+    /// Integer value. Aerospike stores every integer as a 64-bit number.
     Int(i64),
 
-    /// Floating point value. All floating point values are stored in 64-bit IEEE-754 format in
-    /// Aerospike. Aerospike server v3.6.0 and later support double data type.
+    /// Floating-point value. Aerospike stores every float in the 64-bit IEEE 754 format.
     ///
-    /// In the server's canonical value ordering, floats are a separate
-    /// type ranked AFTER byte blobs: `Int(2)` and `Float(2.0)` never
-    /// interleave when sorted.
+    /// In the canonical value order of the server, floats are a separate
+    /// type that ranks AFTER byte blobs. A sort never mixes `Int(2)` and
+    /// `Float(2.0)`.
     Float(FloatValue),
 
     /// String value.
@@ -201,114 +201,117 @@ pub enum Value {
     /// Byte array value.
     Blob(Vec<u8>),
 
-    /// List data type is an ordered collection of values. Lists can contain values of any
-    /// supported data type. List data order is maintained on writes and reads.
+    /// A list: an ordered collection of values of any supported data type.
+    /// Writes and reads keep the order of the elements.
     ///
-    /// In the server's canonical value ordering (list sort, ranks),
-    /// lists compare element-wise with a shorter prefix ordering first
-    /// (`[] < [0,9] < [1] < [1,2]`) — the same order `Vec<Value>`'s
-    /// `Ord` produces.
+    /// In the canonical value order of the server (list sort, ranks),
+    /// lists compare element by element, and a shorter prefix comes first
+    /// (`[] < [0,9] < [1] < [1,2]`). The `Ord` of `Vec<Value>` gives the
+    /// same order.
     List(Vec<Value>),
 
-    /// Returned in cases where the server executes multiple operations for the same bin.
-    /// This value is only sent from the server to the client, and can't be sent from the
-    /// client to the server.
+    /// The results of two or more operations that the server ran on the same bin.
+    /// Only the server sends this value. The client cannot send it to the server.
     MultiResult(Vec<Value>),
 
     /// Unordered map: a collection of key-value pairs with no defined
-    /// entry order. Each key can only appear once; values can be any
-    /// supported data type. Map keys can only be of type String, Bytes
-    /// or Integer (keys sort `Int < String < Blob` on the server), and
-    /// this is enforced by the client and server.
+    /// entry order. Each key appears one time. A value can be any
+    /// supported data type. A key is a string, a blob or an integer
+    /// (keys sort `Int < String < Blob` on the server). The client and
+    /// the server both enforce this.
     ///
-    /// Written to the wire as an unordered map in arbitrary pair order.
-    /// The server never returns this variant — maps decode as
-    /// [`Value::OrderedMap`] (or [`Value::SortedMap`] for K-ordered
-    /// returns) — but it compares content-equal with both.
+    /// The client writes it as an unordered map, with the pairs in no
+    /// fixed order. The server never returns this variant: a map decodes
+    /// as [`Value::OrderedMap`], or as [`Value::SortedMap`] when it is
+    /// K-ordered. This variant compares equal by content with both.
     HashMap(HashMap<Value, Value>),
 
-    /// Insertion-ordered map: entries keep the order in which they were
-    /// inserted. Each key can only appear once; values can be any
-    /// supported data type. Map keys can only be of type String, Bytes
-    /// or Integer, and this is enforced by the client and server.
+    /// Insertion-ordered map: the entries keep the order in which the
+    /// caller inserted them. Each key appears one time. A value can be
+    /// any supported data type. A key is a string, a blob or an integer.
+    /// The client and the server both enforce this.
     ///
-    /// The server has no insertion-ordered map type: on the wire this is
-    /// an *unordered* map whose pairs are written in insertion order
-    /// (deterministic encoding). This is also the variant every
-    /// server-returned non-K-ordered map decodes into, preserving the
-    /// exact pair order the server sent. Note that the server (verified
-    /// on 8.1) returns map entries in canonical key order regardless of
-    /// creation path — plain bin writes AND CDT maps created with an
-    /// explicitly unordered [`MapOrder`](crate::operations::MapOrder)
-    /// alike — so a written insertion order never survives a
-    /// round-trip; an unordered map merely comes back without the
-    /// K-ordered wire flag (this variant instead of
-    /// [`Value::SortedMap`]).
+    /// The server has no insertion-ordered map type. On the wire this is
+    /// an *unordered* map, and the client writes the pairs in insertion
+    /// order, so the encoding is deterministic. Each map from the server
+    /// that is not K-ordered decodes as this variant, in the pair order
+    /// that the server sent.
+    ///
+    /// The server (tested on 8.1) returns map entries in canonical key
+    /// order. This applies to a plain bin write and to a CDT map with an
+    /// unordered [`MapOrder`](crate::operations::MapOrder). Thus the
+    /// insertion order of a written map does not come back from the
+    /// server. An unordered map comes back without the K-ordered wire
+    /// flag, as this variant and not as [`Value::SortedMap`].
     OrderedMap(IndexMap<Value, Value>),
 
-    /// Key-sorted map (K-ordered on the server): entries are sorted by
-    /// key in the server's canonical key order. Each key can only appear
-    /// once; values can be any supported data type. Map keys can only be
-    /// of type String, Bytes or Integer, and this is enforced by the
-    /// client and server.
+    /// Key-sorted map (K-ordered on the server): the entries are sorted
+    /// by key, in the canonical key order of the server. Each key
+    /// appears one time. A value can be any supported data type. A key
+    /// is a string, a blob or an integer. The client and the server both
+    /// enforce this.
     ///
-    /// Written to the wire with the K-ordered flag; K-ordered map
-    /// returns from the server decode as this variant.
+    /// The client writes it with the K-ordered flag. A K-ordered map
+    /// from the server decodes as this variant.
     ///
-    /// K-ordered maps are the comparable form for whole-map filter
-    /// expressions (server 6.3+): a K-ordered bin can be compared
-    /// against a `SortedMap` literal with `eq`/`lt`/etc., following the
-    /// canonical map order (length first, then entry-wise). Unordered
-    /// operands on either side are not comparable before server
-    /// AER-6930 (8.1.2.3).
+    /// A filter expression that compares a full map needs K-ordered
+    /// maps (server 6.3+). It can compare a K-ordered bin with a
+    /// `SortedMap` literal with `eq`, `lt` and the other comparisons, in
+    /// the canonical map order (length first, then entry by entry).
+    /// Before server 8.1.2.3 (AER-6930), an unordered operand on either
+    /// side is not comparable.
     SortedMap(BTreeMap<Value, Value>),
 
-    /// Result of any map operation in which the server returns a
-    /// map in an order the caller asked to keep (see
+    /// The result of a map operation for which the server returns the
+    /// pairs in an order that the caller asked to keep (see
     /// [`MapReturnType`](crate::operations::maps::MapReturnType)).
     KeyValueList(Vec<(Value, Value)>),
 
-    /// `GeoJSON` data type are JSON formatted strings to encode geo-spatial information.
+    /// A `GeoJSON` value: a JSON string that encodes geospatial data.
     GeoJson(String),
 
-    /// HLL value
+    /// A `HyperLogLog` (HLL) value, as its bytes.
     Hll(Vec<u8>),
 
-    /// A `VECTOR` particle; see [`Vector`](crate::Vector).
+    /// A `VECTOR` particle. See [`Vector`](crate::Vector).
     Vector(Vector),
 
-    /// Infinity Value
+    /// The infinity value: it ranks after every other value. It is valid
+    /// only as a bound in a CDT operation or an expression, not as a bin
+    /// value or a record key.
     Infinity,
 
-    /// Infinity Value
+    /// The wildcard value: it matches any value in a CDT operation or an
+    /// expression. It is not valid as a bin value or a record key.
     Wildcard,
 
-    /// Unknown Value signifies values whose wire particle type this client
-    /// does not interpret (e.g. the legacy language-specific serialization
-    /// blobs written by older clients). Carries the raw
-    /// particle-type code and the raw payload bytes, uninterpreted.
+    /// A value whose wire particle type this client does not interpret,
+    /// such as the language-specific serialization blobs that older
+    /// clients wrote. It holds the particle-type code and the payload
+    /// bytes, both as the server sent them.
     ///
-    /// It can be written back **only as a whole bin value** (`put`, or a
-    /// bin-level `operate` write): the client sends the payload verbatim
-    /// under its original particle-type code, so a record copied through
-    /// this client round-trips foreign bins untouched. The server still
-    /// validates the code and rejects one it does not know.
+    /// The client can write it back **only as a full bin value** (`put`,
+    /// or a bin-level `operate` write). The client sends the payload
+    /// unchanged with its original particle-type code. Thus a record
+    /// that this client copies keeps such bins unchanged. The server
+    /// still checks the code and refuses one that it does not know.
     ///
-    /// Everywhere else it is rejected, because the client cannot interpret
-    /// the bytes: inside lists/maps/CDT arguments (packing fails), as a
-    /// record key ([`Key::new`](crate::Key::new) fails), in query
-    /// [`Filter`](crate::query::Filter)s (the filter-value conversion
-    /// panics, like other non-indexable types), and in expression literals
-    /// (packing the expression fails).
+    /// The client refuses it in all other places, because it cannot
+    /// interpret the bytes:
+    ///
+    /// - in a list, a map or a CDT argument, packing fails
+    /// - as a record key, [`Key::new`](crate::Key::new) fails
+    /// - in a query [`Filter`](crate::query::Filter), the conversion to a
+    ///   filter value panics, as for the other types that have no index
+    /// - in an expression literal, packing the expression fails
     Unknown(u8, Vec<u8>),
 }
 
 /// The three map variants ([`Value::HashMap`], [`Value::OrderedMap`],
-/// [`Value::SortedMap`]) compare equal by *content*, regardless of which
-/// collection carries them — the server may return any representation
-/// (unordered wire maps decode as `OrderedMap` to preserve return
-/// order), and two maps with the same entries are the same map. All
-/// other variants compare structurally, like the previous derived impl.
+/// [`Value::SortedMap`]) compare equal by *content*, whichever collection
+/// holds them: two maps with the same entries are the same map. An
+/// unordered map from the server decodes as `OrderedMap`, to keep the
+/// order of the reply. All other variants compare by structure.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         fn entries_eq<'a, A>(len: usize, entries: A, other: &Value) -> bool
@@ -360,12 +363,13 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
-/// Every value hashes, so any `Value` can sit in a `HashSet` or key a
-/// `HashMap` on the client; whether the server accepts it as a map key is
-/// checked when the map is encoded ([`Value::is_valid_map_key`]).
+/// Every value hashes, so a `Value` can be an element of a `HashSet` or a
+/// key of a `HashMap` on the client. The client checks whether the server
+/// accepts it as a map key when it encodes the map
+/// ([`Value::is_valid_map_key`]).
 ///
-/// Consistent with [`PartialEq`]: the three map variants compare by content
-/// regardless of variant, so maps contribute only their length.
+/// The hash agrees with [`PartialEq`]: the three map variants compare by
+/// content, so a map adds only its length to the hash.
 #[allow(clippy::derived_hash_with_manual_eq)]
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -442,14 +446,15 @@ impl Hash for Value {
 }
 
 impl Value {
-    /// Returns true if this value is the empty value (nil).
+    /// Returns `true` if this value is nil, the empty value.
     pub const fn is_nil(&self) -> bool {
         matches!(*self, Value::Nil)
     }
 
-    /// Whether the server accepts this value as a map key: integers, strings
-    /// and blobs. A map with any other key type is rejected with
-    /// `InvalidArgument` when it is encoded, before anything is sent.
+    /// Tells whether the server accepts this value as a map key: an integer,
+    /// a string or a blob. The client refuses a map with any other key type
+    /// with `InvalidArgument` when it encodes the map, before it sends
+    /// anything.
     #[must_use]
     pub const fn is_valid_map_key(&self) -> bool {
         matches!(*self, Value::Int(_) | Value::String(_) | Value::Blob(_))
@@ -676,20 +681,20 @@ impl Value {
     }
 }
 
-/// Total ordering matching the server's canonical value ordering,
-/// verified empirically against server 8.1 via the list `sort`
-/// operation and K-ordered map key placement:
+/// A total order that matches the canonical value order of the server.
+/// The order was tested against server 8.1 with the list `sort`
+/// operation and with K-ordered map keys:
 ///
-/// - types rank `Nil < Bool < Int < String < List < Map < Bytes <
-///   Float < GeoJSON` (floats are a separate type AFTER bytes — the
-///   server does not interleave `2` and `2.0`);
-/// - bools order `false < true`; ints and floats numerically; strings,
-///   blobs and `GeoJSON` bytewise;
-/// - lists compare element-wise, a shorter prefix ordering first
-///   (`[] < [0,9] < [1] < [1,2]`);
-/// - maps compare by LENGTH first, then entry-wise over key-ordered
-///   pairs (`{} < {a:1} < {b:0} < {a:1,b:2}`), identically for all
-///   three map variants.
+/// - Types rank `Nil < Bool < Int < String < List < Map < Bytes <
+///   Float < GeoJSON`. Floats are a separate type AFTER bytes: the
+///   server does not mix `2` and `2.0`.
+/// - Bools order `false < true`. Ints and floats order by number.
+///   Strings, blobs and `GeoJSON` order byte by byte.
+/// - Lists compare element by element, and a shorter prefix comes first
+///   (`[] < [0,9] < [1] < [1,2]`).
+/// - Maps compare by LENGTH first, then entry by entry over the pairs in
+///   key order (`{} < {a:1} < {b:0} < {a:1,b:2}`). The three map
+///   variants compare the same way.
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
         /// Map entries in key order, for any map variant.
@@ -1247,7 +1252,7 @@ fn particle_value(ptype: u8, buf: &mut Buffer, len: usize) -> Result<Value> {
     }
 }
 
-/// Constructs a new Value from one of the supported native data types.
+/// Makes a `Value` from one of the supported native data types.
 #[macro_export]
 macro_rules! as_val {
     ($val:expr) => {{
@@ -1255,7 +1260,7 @@ macro_rules! as_val {
     }};
 }
 
-/// Constructs a new `GeoJSON` Value from one of the supported native data types.
+/// Makes a `GeoJSON` `Value` from one of the supported native data types.
 #[macro_export]
 macro_rules! as_geo {
     ($val:expr) => {{
@@ -1263,7 +1268,7 @@ macro_rules! as_geo {
     }};
 }
 
-/// Constructs a new Blob Value from one of the supported native data types.
+/// Makes a blob `Value` from one of the supported native data types.
 #[macro_export]
 macro_rules! as_blob {
     ($val:expr) => {{
@@ -1271,7 +1276,7 @@ macro_rules! as_blob {
     }};
 }
 
-/// Constructs a new List Value from a list of one or more native data types.
+/// Makes a list `Value` from one or more native data types.
 ///
 /// # Examples
 ///
@@ -1303,7 +1308,7 @@ macro_rules! as_list {
     };
 }
 
-/// Constructs a vector of Values from a list of one or more native data types.
+/// Makes a `Vec<Value>` from one or more native data types.
 ///
 /// # Examples
 ///
@@ -1337,7 +1342,7 @@ macro_rules! as_values {
     };
 }
 
-/// Constructs a Map Value from a list of key/value pairs.
+/// Makes a map `Value` (the unordered `HashMap` variant) from key/value pairs.
 ///
 /// # Examples
 ///
@@ -1369,8 +1374,8 @@ macro_rules! as_map {
     };
 }
 
-/// Constructs an `OrderedMap` Value (entries keep their insertion order)
-/// from a list of key/value pairs.
+/// Makes an `OrderedMap` `Value` from key/value pairs. The entries keep
+/// their insertion order.
 ///
 /// # Examples
 ///
@@ -1402,8 +1407,8 @@ macro_rules! as_ord_map {
     };
 }
 
-/// Constructs a `SortedMap` Value (entries sorted by key, K-ordered on the
-/// server) from a list of key/value pairs.
+/// Makes a `SortedMap` `Value` from key/value pairs. The entries are sorted
+/// by key, and the map is K-ordered on the server.
 ///
 /// # Examples
 ///
@@ -1535,9 +1540,9 @@ impl Serialize for Value {
     }
 }
 
-/// One of the three map collection types accepted by every map-taking API:
-/// unordered [`HashMap`], insertion-ordered [`IndexMap`], or key-sorted
-/// [`BTreeMap`].
+/// One of the three map collection types that every API that takes a map
+/// accepts: unordered [`HashMap`], insertion-ordered [`IndexMap`] or
+/// key-sorted [`BTreeMap`].
 pub enum MapCollection<K: Eq, V> {
     /// Unordered map ([`Value::HashMap`]).
     Hash(HashMap<K, V>),
@@ -1547,10 +1552,10 @@ pub enum MapCollection<K: Eq, V> {
     Sorted(BTreeMap<K, V>),
 }
 
-/// Allows a `HashMap`, `IndexMap` or `BTreeMap` to be passed as the map
-/// argument to any map-taking method.
+/// Lets a caller pass a `HashMap`, an `IndexMap` or a `BTreeMap` as the
+/// map argument of any method that takes a map.
 pub trait MapLike<K: Eq, V>: map_like_sealed::Sealed {
-    /// Convert into the map-collection sum type.
+    /// Converts the map into a [`MapCollection`].
     fn into_map(self) -> MapCollection<K, V>;
 }
 

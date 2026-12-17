@@ -27,12 +27,12 @@ use ripemd::Ripemd160;
 use serde::Serialize;
 /// Unique record identifier.
 ///
-/// Records can be identified using a specified namespace, an optional set name and a user defined
-/// key which must be unique within a set. Records can also be identified by namespace/digest,
-/// which is the combination used on the server.
+/// A namespace, an optional set name and a user key identify a record. The
+/// user key must be unique within its set. A namespace and a digest also
+/// identify a record, and the server uses that pair.
 ///
-/// The digest is derived from the set name and the user key when the key is
-/// built, so the parts are read through accessors and cannot drift apart.
+/// The constructor computes the digest from the set name and the user key.
+/// The parts are private and read through accessors, so they always agree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub struct Key {
@@ -49,7 +49,7 @@ impl Key {
         &self.namespace
     }
 
-    /// The set name; empty when the key has no set.
+    /// The set name. Empty when the key has no set.
     #[must_use]
     pub fn set_name(&self) -> &str {
         &self.set_name
@@ -61,7 +61,7 @@ impl Key {
         self.user_key.as_ref()
     }
 
-    /// The 20-byte digest the server addresses the record by.
+    /// The 20-byte digest by which the server addresses the record.
     #[must_use]
     pub const fn digest(&self) -> [u8; 20] {
         self.digest
@@ -69,12 +69,12 @@ impl Key {
 }
 
 impl Key {
-    /// Construct a new key given a namespace, a set name and a user key value.
+    /// Constructs a key from a namespace, a set name and a user key value.
     ///
     /// # Errors
     ///
-    /// Only integers, strings and blobs (`Vec<u8>`) can be used as user keys;
-    /// any other value type is rejected with `InvalidArgument`.
+    /// A user key is an integer, a string or a blob (`Vec<u8>`). Any other
+    /// value type fails with `InvalidArgument`.
     pub fn new(
         namespace: impl Into<String>,
         set_name: impl Into<String>,
@@ -91,11 +91,12 @@ impl Key {
         Ok(key)
     }
 
-    /// Construct a key from a digest the caller already has, for example one
-    /// read back from a record or stored elsewhere. The server addresses
-    /// records by digest only, so the digest is taken as given and not
-    /// validated; an empty `set_name` means no set, and `user_key` is sent to
-    /// the server only when a write policy asks for it.
+    /// Constructs a key from a digest that the caller already has, for
+    /// example one read from a record or stored elsewhere. The server
+    /// addresses records by digest only, so the client uses the digest as
+    /// given and does not validate it. An empty `set_name` means no set. The
+    /// client sends `user_key` to the server only when a write policy asks
+    /// for it.
     #[must_use]
     pub fn with_digest(
         namespace: impl Into<String>,
@@ -129,14 +130,14 @@ impl Key {
         self.user_key.is_some()
     }
 
-    /// Returns the partitionId of the key.
+    /// Returns the partition id of the key.
     pub const fn partition_id(&self) -> usize {
         partition_of(&self.digest)
     }
 }
 
-/// The partition a digest belongs to: its first two bytes as a
-/// little-endian number, of which the server keeps the low 12 bits.
+/// The partition of a digest: its first two bytes as a little-endian
+/// number, of which the server keeps the low 12 bits.
 pub const fn partition_of(digest: &[u8; 20]) -> usize {
     u16::from_le_bytes([digest[0], digest[1]]) as usize & (node::PARTITIONS - 1)
 }
@@ -158,12 +159,12 @@ impl fmt::Display for Key {
     }
 }
 
-/// Construct a new key given a namespace, a set name and a user key.
+/// Constructs a key from a namespace, a set name and a user key.
 ///
 /// # Panics
 ///
-/// Only integers, strings and blobs (`Vec<u8>`) can be used as user keys. The macro will
-/// panic if any other value type is passed.
+/// A user key is an integer, a string or a blob (`Vec<u8>`). The macro
+/// panics for any other value type.
 #[macro_export]
 macro_rules! as_key {
     ($ns:expr, $set:expr, $val:expr) => {{

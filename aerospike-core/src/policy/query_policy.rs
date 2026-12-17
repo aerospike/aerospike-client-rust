@@ -19,69 +19,96 @@ use crate::policy::BasePolicyConfig;
 use crate::policy::{BasePolicy, Policy, PolicyLike, QueryDuration, StreamPolicy};
 use aerospike_rt::time::{Duration, Instant};
 
-/// `QueryPolicy` encapsulates parameters for query operations.
+/// `QueryPolicy` holds the settings of queries and scans.
+///
+/// Its defaults differ from `BasePolicy::default()` in two fields:
+/// `total_timeout` is 0 (no limit) and `max_retries` is 5.
+///
+/// # Retries
+///
+/// A query or scan runs in rounds. When a round fails on some partitions,
+/// another round asks the next replica for those partitions only.
+/// [`max_retries`](BasePolicy#structfield.max_retries) is the number of rounds after
+/// the first. These failures of a node start another round: a timeout, a
+/// node that the client cannot reach, `INDEX_NOTFOUND`, `INDEX_NOTREADABLE`
+/// and `PARTITION_UNAVAILABLE`. Any other error of a node ends the query
+/// with that error, and its cursor is not done. A Top-K query ends at the
+/// first error of a node.
+///
+/// The client refuses [`Replica::Random`](crate::policy::Replica::Random)
+/// for a query or scan, with an invalid-argument error, before it asks a
+/// node. The server answers a query only from the node that owns the
+/// partition.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 pub struct QueryPolicy {
-    /// Base policy instance
+    /// The settings that every command policy has.
     #[cfg_attr(feature = "dynamic-config", config(flatten))]
     pub base_policy: BasePolicy,
 
-    /// Maximum number of concurrent requests to server nodes at any point in time. If there are 16
-    /// nodes in the cluster and `max_concurrent_nodes` is 8, then queries will be made to 8 nodes
-    /// in parallel. When a query completes, a new query will be issued until all 16 nodes have
-    /// been queried. Default (0) is to issue requests to all server nodes in parallel.
+    /// The maximum number of nodes that the client asks at the same time.
+    /// For example, with 16 nodes in the cluster and `max_concurrent_nodes`
+    /// 8, the client asks 8 nodes at the same time. When one node completes,
+    /// the client asks the next, until it has asked all 16.
+    ///
+    /// Default: 0 (the client asks all the nodes at the same time)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub max_concurrent_nodes: usize,
 
-    /// Number of records to return to the client. This number is divided by the
-    /// number of nodes involved in the query. The actual number of records returned
-    /// may be less than `max_records` if node record counts are small and unbalanced across
-    /// nodes.
+    /// The number of records that the query returns. The client divides this
+    /// number by the number of nodes of the query. The query can return less
+    /// than `max_records` when the nodes have few records and the counts are
+    /// not equal between the nodes.
     ///
-    /// This field is supported on server versions >= 4.9.
+    /// Server 4.9 or later.
     ///
-    /// Default: 0 (do not limit record count)
+    /// Default: 0 (no limit on the record count)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub max_records: u64,
 
-    /// Number of records to place in queue before blocking. Records received from multiple server
-    /// nodes will be placed in a queue. A separate thread consumes these records in parallel. If
-    /// the queue is full, the producer threads will block until records are consumed.
+    /// The number of records that the queue of the query holds. The client
+    /// puts the records of all the nodes in one queue, and the caller reads
+    /// them from it. When the queue is full, the tasks that read from the
+    /// nodes wait until the caller reads records.
+    ///
+    /// Default: 1024
     pub record_queue_size: usize,
 
-    /// Limits returned records per second (rps) rate for each server node.
-    /// It does not apply rps limit if `records_per_second` is zero (default).
-    //
-    /// `records_per_second` is supported in all primary and secondary index
-    /// queries in server versions 6.0+. For background queries, `records_per_second`
-    /// is bounded by the server config `background-query-max-rps`.
+    /// The maximum number of records per second (rps) that each node
+    /// returns. Zero means no limit.
+    ///
+    /// Server 6.0 or later supports `records_per_second` in all primary and
+    /// secondary index queries. For a background query, the server
+    /// configuration `background-query-max-rps` bounds the value.
+    ///
+    /// Default: 0
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub records_per_second: u32,
 
-    /// Expected query duration. The server treats the query in different ways depending on the expected duration.
-    /// This field is ignored for aggregation queries, background queries and server versions < 6.0.
+    /// The expected duration of the query. The server handles a query in
+    /// different ways for different durations. Aggregation queries,
+    /// background queries and servers before 6.0 ignore this field.
     ///
     /// Default: `QueryDuration::Long`
     pub expected_duration: QueryDuration,
 
-    /// Indicates if bin data is retrieved. If false, only record digests (and user keys
-    /// if stored on the server) are retrieved.
+    /// Whether the query returns bin data. If `false`, the query returns
+    /// only the record digests, and the user keys that the server stores.
     ///
-    /// `false` suppresses every bin the query would return, including the
-    /// results of operations attached with
+    /// `false` removes every bin that the query returns. This includes the
+    /// results of the operations set with
     /// [`Statement::set_operations`](crate::Statement::set_operations): the
-    /// operations are still sent, matching records are still returned, and
-    /// every one of them arrives with no bins. It is also incompatible with Top-K
-    /// ([`Statement::set_top_k`](crate::Statement::set_top_k)), which ranks
-    /// records by a returned bin and is refused up front.
+    /// client still sends the operations and the query still returns the
+    /// records, but each record has no bins. The client refuses `false` for
+    /// a Top-K query ([`Statement::set_top_k`](crate::Statement::set_top_k))
+    /// before it asks a node, because Top-K ranks records by a returned bin.
     ///
     /// Default: `true`
     pub include_bin_data: bool,
 }
 
 impl QueryPolicy {
-    /// Creates a new query policy instance with default parameters.
+    /// Creates a query policy with the default settings.
     pub fn new() -> Self {
         QueryPolicy::default()
     }

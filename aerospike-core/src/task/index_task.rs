@@ -19,7 +19,7 @@ use crate::task::{Status, Task};
 use crate::AdminPolicy;
 use std::sync::Arc;
 
-/// Struct for querying index creation status
+/// Task that reports whether the server has built an index.
 #[derive(Debug, Clone)]
 pub struct IndexTask {
     cluster: Arc<Cluster>,
@@ -94,7 +94,7 @@ impl super::task::sealed::Sealed for IndexTask {}
 
 #[async_trait::async_trait]
 impl Task for IndexTask {
-    /// Query the status of index creation across all nodes
+    /// Asks every node whether it has built the index.
     async fn query_status(&self) -> Result<Status> {
         let nodes = self.cluster.nodes();
 

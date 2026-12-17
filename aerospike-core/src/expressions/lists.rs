@@ -145,7 +145,7 @@ pub fn clear(bin: Expression, ctx: &[CdtContext]) -> Expression {
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that sorts list according to sortFlags.
+/// Creates expression that sorts list as `sort_flags`.
 #[must_use]
 pub fn sort(sort_flags: ListSortFlags, bin: Expression, ctx: &[CdtContext]) -> Expression {
     let args = vec![
@@ -190,10 +190,12 @@ pub fn remove_by_value_list(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that removes list items identified by value range (valueBegin inclusive, valueEnd exclusive).
+/// Creates expression that removes list items identified by value range (`value_begin` inclusive,
+/// `value_end` exclusive).
 ///
-/// If valueBegin is null, the range is less than valueEnd. If valueEnd is null, the range is
-/// greater than equal to valueBegin.
+/// If `value_begin` is `None`, the range is less than `value_end`. If `value_end` is `None`, the
+/// range is
+/// greater than or equal to `value_begin`.
 #[must_use]
 pub fn remove_by_value_range(
     return_type: ListReturnType,
@@ -248,7 +250,8 @@ pub fn remove_by_value_relative_rank_range(
     add_write(bin, ctx, args)
 }
 
-/// Creates expression that removes list items nearest to value and greater by relative rank with a count limit.
+/// Creates expression that removes list items nearest to value and greater by relative rank with a
+/// count limit.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -446,7 +449,7 @@ pub fn join_by_separator(separator: Expression, bin: Expression, ctx: &[CdtConte
 }
 
 /// Creates expression that selects list items identified by value and returns selected
-/// data specified by returnType.
+/// data specified by `return_type`.
 ///
 /// ```
 /// // List bin "a" contains at least one item == "abc"
@@ -476,7 +479,7 @@ pub fn get_by_value(
 }
 
 /// Creates expression that selects list items identified by value range and returns selected data
-/// specified by returnType.
+/// specified by `return_type`.
 ///
 /// ```
 /// // List bin "a" items >= 10 && items < 20
@@ -512,7 +515,7 @@ pub fn get_by_value_range(
 }
 
 /// Creates expression that selects list items identified by values and returns selected data
-/// specified by returnType.
+/// specified by `return_type`.
 #[must_use]
 pub fn get_by_value_list(
     return_type: ListReturnType,
@@ -531,7 +534,7 @@ pub fn get_by_value_list(
 }
 
 /// Creates expression that selects list items nearest to value and greater by relative rank
-/// and returns selected data specified by returnType.
+/// and returns selected data specified by `return_type`.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -562,8 +565,9 @@ pub fn get_by_value_relative_rank_range(
     add_read(bin, get_value_type(return_type), args)
 }
 
-/// Creates expression that selects list items nearest to value and greater by relative rank with a count limit
-/// and returns selected data specified by returnType.
+/// Creates expression that selects list items nearest to value and greater by relative rank with a
+/// count limit
+/// and returns selected data specified by `return_type`.
 ///
 /// Examples for ordered list \[0, 4, 5, 9, 11, 15\]:
 /// ```text
@@ -597,7 +601,7 @@ pub fn get_by_value_relative_rank_range_count(
 }
 
 /// Creates expression that selects list item identified by index and returns
-/// selected data specified by returnType.
+/// selected data specified by `return_type`.
 ///
 /// ```
 /// // a[3] == 5
@@ -628,7 +632,7 @@ pub fn get_by_index(
 }
 
 /// Creates expression that selects list items starting at specified index to the end of list
-/// and returns selected data specified by returnType .
+/// and returns selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_index_range(
     return_type: ListReturnType,
@@ -647,7 +651,7 @@ pub fn get_by_index_range(
 }
 
 /// Creates expression that selects "count" list items starting at specified index
-/// and returns selected data specified by returnType.
+/// and returns selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_index_range_count(
     return_type: ListReturnType,
@@ -668,7 +672,7 @@ pub fn get_by_index_range_count(
 }
 
 /// Creates expression that selects list item identified by rank and returns selected
-/// data specified by returnType.
+/// data specified by `return_type`.
 ///
 /// ```
 /// // Player with lowest score.
@@ -696,7 +700,7 @@ pub fn get_by_rank(
 }
 
 /// Creates expression that selects list items starting at specified rank to the last ranked item
-/// and returns selected data specified by returnType.
+/// and returns selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_rank_range(
     return_type: ListReturnType,
@@ -715,7 +719,7 @@ pub fn get_by_rank_range(
 }
 
 /// Creates expression that selects "count" list items starting at specified rank and returns
-/// selected data specified by returnType.
+/// selected data specified by `return_type`.
 #[must_use]
 pub fn get_by_rank_range_count(
     return_type: ListReturnType,

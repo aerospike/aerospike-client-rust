@@ -19,25 +19,27 @@ use crate::expressions::Expression;
 use crate::operations::CdtContext;
 use crate::{CollectionIndexType, Value};
 
-/// Marker trait for types valid in equality and contains filters.
+/// Marker trait for the types that an equality or contains filter accepts.
 ///
 /// Supported types: integers (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `isize`,
-/// `usize`), strings (`String`, `&str`), and blobs (`Vec<u8>`, `&[u8]`).
+/// `usize`), strings (`String`, `&str`) and blobs (`Vec<u8>`, `&[u8]`). A [`Value`] also works:
+/// the filter panics when it is not an integer, a string or a blob.
 pub trait EqFilterValue: sealed::Sealed {
     /// Converts this value into a `Value` for use in a filter.
     fn into_filter_value(self) -> Value;
 }
 
-/// The filter value traits are sealed: the server accepts exactly the types
-/// implemented here, so there is nothing a downstream impl could add.
+/// The filter value traits are sealed. The server accepts exactly the types
+/// implemented here, so an impl in other code could add nothing.
 mod sealed {
     pub trait Sealed {}
 }
 
-/// Marker trait for types valid in range filters.
+/// Marker trait for the types that a range filter accepts.
 ///
-/// Only integer types are supported: `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`,
-/// `isize`, `usize`.
+/// Supported types: the integers `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `isize`
+/// and `usize`. A [`Value`] also works: the filter panics when it is not an integer, a string
+/// or a blob.
 pub trait RangeFilterValue: sealed::Sealed {
     /// Converts this value into a `Value` for use in a range filter.
     fn into_filter_value(self) -> Value;
@@ -144,22 +146,21 @@ fn geo_circle_json(lng: f64, lat: f64, radius: f64) -> Value {
     ))
 }
 
-/// Query filter definition. Currently, only one filter is allowed in a Statement, and must be on a
-/// bin which has a secondary index defined.
+/// A query filter. A `Statement` takes one filter, and the filter must use a secondary index.
 ///
-/// Filter instances should be created using the associated methods on this type, such as
-/// [`Filter::equal`], [`Filter::range`], [`Filter::contains`], etc.
+/// Create a filter with the constructors of this type, such as [`Filter::equal`],
+/// [`Filter::range`] and [`Filter::contains`].
 ///
 /// # Expression-based secondary index
 ///
-/// When querying against an expression-based secondary index (created via
+/// To query an expression-based secondary index (created with
 /// [`Client::create_index_using_expression`](crate::Client::create_index_using_expression)),
-/// attach the same [`Expression`] to the filter using the [`Filter::expression`] builder.
-/// This tells the server which index to use for the lookup.
+/// attach the same [`Expression`] to the filter with the [`Filter::expression`] builder.
+/// The expression tells the server which index to use.
 ///
-/// **Note:** This is different from
-/// [`BasePolicy::filter_expression`](crate::policy::BasePolicy::filter_expression), which is
-/// a post-filter applied to records *after* the index lookup.
+/// This is different from
+/// [`BasePolicy::filter_expression`](crate::policy::BasePolicy::filter_expression), which
+/// the server applies to the records *after* the index lookup.
 ///
 /// ```rust,no_run
 /// # use aerospike_core::query::Filter;
@@ -171,9 +172,9 @@ fn geo_circle_json(lng: f64, lat: f64, radius: f64) -> Value {
 ///
 /// # CDT Context
 ///
-/// For secondary indexes on elements within a CDT (Collection Data Type), a
-/// [`CdtContext`] can be attached to any filter using the [`Filter::context`] builder method.
-/// The context specifies the path to the element within the nested CDT structure.
+/// For a secondary index on an element inside a CDT (Collection Data Type), attach a
+/// [`CdtContext`] to the filter with the [`Filter::context`] builder. The context gives the
+/// path to the element in the nested CDT.
 ///
 /// ```rust,no_run
 /// # use aerospike_core::query::Filter;
@@ -183,7 +184,7 @@ fn geo_circle_json(lng: f64, lat: f64, radius: f64) -> Value {
 ///     .context(vec![ctx_list_index(0)]);
 /// ```
 ///
-/// Both builders can be combined:
+/// A filter can use both builders:
 ///
 /// ```rust,no_run
 /// # use aerospike_core::query::Filter;
@@ -305,9 +306,9 @@ impl Filter {
     // Equality filters
     // ========================================================================
 
-    /// Creates an equality filter for queries.
+    /// Creates an equality filter.
     ///
-    /// Supports integer, string, and blob values (compile-time validated).
+    /// The value is an integer, a string or a blob. The compiler checks the type.
     ///
     /// # Examples
     /// ```
@@ -327,7 +328,7 @@ impl Filter {
         )
     }
 
-    /// Creates an equality filter for query targeting a specific secondary index by name.
+    /// Creates an equality filter that names the secondary index to use.
     pub fn equal_by_index(index_name: impl Into<String>, value: impl EqFilterValue) -> Self {
         let val = value.into_filter_value();
         Filter::new_by_index(
@@ -343,8 +344,7 @@ impl Filter {
     // Range filters
     // ========================================================================
 
-    /// Creates a range filter for queries. Only integer values are supported (compile-time
-    /// validated).
+    /// Creates a range filter. The bounds are integers. The compiler checks the type.
     ///
     /// # Examples
     /// ```
@@ -363,7 +363,7 @@ impl Filter {
         )
     }
 
-    /// Creates a range filter for query targeting a specific secondary index by name.
+    /// Creates a range filter that names the secondary index to use.
     pub fn range_by_index(
         index_name: impl Into<String>,
         begin: impl RangeFilterValue,
@@ -384,9 +384,9 @@ impl Filter {
     // Contains filters
     // ========================================================================
 
-    /// Creates a contains filter for queries on a collection index.
+    /// Creates a contains filter for a collection index.
     ///
-    /// Supports integer, string, and blob values (compile-time validated).
+    /// The value is an integer, a string or a blob. The compiler checks the type.
     ///
     /// # Examples
     /// ```
@@ -399,8 +399,7 @@ impl Filter {
         Filter::new(bin_name, cit, bound_particle_type(&val), val.clone(), val)
     }
 
-    /// Creates a contains filter for query on a collection index targeting a specific secondary
-    /// index by name.
+    /// Creates a contains filter for a collection index, and names the secondary index to use.
     pub fn contains_by_index(
         index_name: impl Into<String>,
         value: impl EqFilterValue,
@@ -414,8 +413,8 @@ impl Filter {
     // Contains range filters
     // ========================================================================
 
-    /// Creates a contains range filter for queries on a collection index. Only integer values
-    /// are supported (compile-time validated).
+    /// Creates a contains range filter for a collection index. The bounds are integers. The
+    /// compiler checks the type.
     ///
     /// # Examples
     /// ```
@@ -434,8 +433,8 @@ impl Filter {
         Filter::new(bin_name, cit, bound_particle_type(&begin), begin, end)
     }
 
-    /// Creates a contains range filter for query on a collection index targeting a specific
-    /// secondary index by name.
+    /// Creates a contains range filter for a collection index, and names the secondary index
+    /// to use.
     pub fn contains_range_by_index(
         index_name: impl Into<String>,
         begin: impl RangeFilterValue,
@@ -451,7 +450,7 @@ impl Filter {
     // Geo "within region" filters
     // ========================================================================
 
-    /// Creates a geo-spatial "points within region" filter for queries.
+    /// Creates a geospatial "points within region" filter.
     ///
     /// For a collection index, chain [`collection_type`](Self::collection_type).
     pub fn geo_within_region(bin_name: impl Into<String>, region: &str) -> Self {
@@ -465,8 +464,8 @@ impl Filter {
         )
     }
 
-    /// Creates a geo-spatial "points within region" filter targeting a specific secondary index
-    /// by name.
+    /// Creates a geospatial "points within region" filter that names the secondary index to
+    /// use.
     pub fn geo_within_region_by_index(index_name: impl Into<String>, region: &str) -> Self {
         let region = Value::String(region.to_owned());
         Filter::new_by_index(
@@ -482,7 +481,7 @@ impl Filter {
     // Geo "within radius" filters
     // ========================================================================
 
-    /// Creates a geo-spatial "points within radius" filter for queries.
+    /// Creates a geospatial "points within radius" filter.
     ///
     /// For a collection index, chain [`collection_type`](Self::collection_type).
     pub fn geo_within_radius(bin_name: impl Into<String>, lng: f64, lat: f64, radius: f64) -> Self {
@@ -496,8 +495,8 @@ impl Filter {
         )
     }
 
-    /// Creates a geo-spatial "points within radius" filter targeting a specific secondary index
-    /// by name.
+    /// Creates a geospatial "points within radius" filter that names the secondary index to
+    /// use.
     pub fn geo_within_radius_by_index(index_name: impl Into<String>, lng: f64, lat: f64, radius: f64) -> Self {
         let geo_json = geo_circle_json(lng, lat, radius);
         Filter::new_by_index(
@@ -513,7 +512,7 @@ impl Filter {
     // Geo "regions containing point" filters
     // ========================================================================
 
-    /// Creates a geo-spatial "regions containing point" filter for queries.
+    /// Creates a geospatial "regions containing point" filter.
     ///
     /// For a collection index, chain [`collection_type`](Self::collection_type).
     pub fn geo_contains(bin_name: impl Into<String>, point: &str) -> Self {
@@ -527,8 +526,8 @@ impl Filter {
         )
     }
 
-    /// Creates a geo-spatial "regions containing point" filter targeting a specific secondary
-    /// index by name.
+    /// Creates a geospatial "regions containing point" filter that names the secondary index
+    /// to use.
     pub fn geo_contains_by_index(index_name: impl Into<String>, point: &str) -> Self {
         let point = Value::String(point.to_owned());
         Filter::new_by_index(
@@ -544,9 +543,9 @@ impl Filter {
     // Builder methods
     // ========================================================================
 
-    /// Queries a collection index: the bin holds a list or map and the
-    /// secondary index was created with the given [`CollectionIndexType`].
-    /// Without it a filter targets an index on the bin's own value.
+    /// Makes the filter query a collection index: the bin holds a list or a
+    /// map, and the secondary index has the given [`CollectionIndexType`].
+    /// Without this call, a filter uses an index on the value of the bin.
     ///
     /// # Examples
     /// ```
@@ -561,16 +560,16 @@ impl Filter {
         self
     }
 
-    /// Specifies which **expression-based secondary index** to use for this query filter.
+    /// Selects the **expression-based secondary index** that this filter uses.
     ///
-    /// The expression must match the one used when the index was created via
+    /// The expression must match the one that created the index with
     /// [`Client::create_index_using_expression`](crate::Client::create_index_using_expression).
-    /// The server uses this to locate the correct secondary index.
+    /// The server uses it to find the secondary index.
     ///
     /// This is different from [`BasePolicy::filter_expression`](crate::policy::BasePolicy::filter_expression),
-    /// which is a **post-filter** applied to records after the index lookup.
+    /// which the server applies to the records after the index lookup.
     ///
-    /// Returns `self` for method chaining.
+    /// Returns `self`, so calls can chain.
     ///
     /// # Examples
     /// ```rust,no_run
@@ -588,10 +587,10 @@ impl Filter {
         self
     }
 
-    /// Sets the CDT context for this filter, specifying the path to an element within a nested
-    /// CDT structure. This is used for secondary indexes on elements within a CDT.
+    /// Sets the CDT context of this filter: the path to an element in a nested CDT. Use it for
+    /// a secondary index on an element inside a CDT.
     ///
-    /// Returns `self` for method chaining.
+    /// Returns `self`, so calls can chain.
     ///
     /// # Examples
     /// ```rust,no_run

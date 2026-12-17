@@ -10,7 +10,7 @@
 // License for the specific language governing permissions and limitations under
 // the License.
 
-//! Multi-Record Transaction (MRT) support.
+//! Multi-record transactions (MRT).
 
 use crate::locks::{lock, read, write};
 use crate::txn_rules::{Phase, Refusal};
@@ -62,47 +62,48 @@ fn create_txn_id() -> i64 {
 /// Transaction state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnState {
-    /// Transaction is open and accepting commands.
+    /// The transaction is open and accepts commands.
     Open,
-    /// Transaction has been verified (record versions checked).
+    /// The commit verified the transaction: it checked the record versions.
     Verified,
-    /// Transaction has been committed.
+    /// The transaction is committed.
     Committed,
-    /// Transaction has been aborted.
+    /// The transaction is aborted.
     Aborted,
-    /// A commit attempt failed with an **in-doubt** outcome: the request to
-    /// mark the transaction roll-forward may or may not have reached the
-    /// server, which may therefore still be rolling the transaction forward.
+    /// A commit failed with an **in-doubt** outcome. The request that marks
+    /// the transaction for roll forward possibly reached the server, so
+    /// the server possibly rolls the transaction forward.
     ///
-    /// From here [`Client::abort`](crate::Client::abort) is refused (a
-    /// rollback could discard writes the server is committing) and
-    /// [`Client::commit`](crate::Client::commit) may be retried; a retry is
-    /// the only way to resolve the transaction from the client side. A clean,
-    /// not-in-doubt commit failure never enters this state — it stays
-    /// [`Verified`](Self::Verified) and abortable.
+    /// In this state the client refuses [`Client::abort`](crate::Client::abort),
+    /// because a rollback could discard writes that the server commits.
+    /// The caller can call [`Client::commit`](crate::Client::commit) again,
+    /// and that is the only way for the client to settle the transaction.
+    /// A commit failure that is not in doubt never gives this state: the
+    /// transaction stays [`Verified`](Self::Verified), and the caller can
+    /// abort it.
     CommitFailed,
 }
 
-/// Message carried by the error [`Client::abort`](crate::Client::abort)
+/// Message of the error that [`Client::abort`](crate::Client::abort)
 /// returns for a transaction in [`TxnState::CommitFailed`].
 pub const COMMIT_FAILED_ABORT_MESSAGE: &str =
     "Abort not allowed because a commit already failed on this transaction with an in-doubt outcome";
 
-/// Message of the error [`Client::commit`](crate::Client::commit) and
+/// Message of the error that [`Client::commit`](crate::Client::commit) and
 /// [`Client::abort`](crate::Client::abort) return while a command of the
-/// transaction is still running.
+/// transaction still runs.
 ///
-/// A command whose future was dropped is not running. The node tasks of a
-/// dropped `Concurrency::Parallel` batch stop a moment after the drop, and
-/// the commit and the abort wait for them: they are refused with this
-/// message only when a task has not stopped within the total timeout of the
-/// roll policy (one second when that is 0).
+/// A command whose future the caller dropped does not run. The node tasks
+/// of a dropped `Concurrency::Parallel` batch stop a moment after the drop,
+/// and the commit and the abort wait for them. The client refuses the call
+/// with this message only when a task has not stopped within the total
+/// timeout of the roll policy (one second when that timeout is 0).
 pub const COMMANDS_RUNNING_MESSAGE: &str =
     "Commit or abort not allowed while commands of this transaction are still running";
 
-/// Message of the error [`Client::commit`](crate::Client::commit) and
+/// Message of the error that [`Client::commit`](crate::Client::commit) and
 /// [`Client::abort`](crate::Client::abort) return while another commit or
-/// abort of the transaction is running.
+/// abort of the transaction runs.
 pub const END_RUNNING_MESSAGE: &str = "A commit or an abort of this transaction is already running";
 
 fn command_refused(refusal: Refusal) -> Error {
@@ -230,13 +231,15 @@ pub enum CommitStatus {
     Ok,
     /// Already committed.
     AlreadyCommitted,
-    /// Transaction client roll forward abandoned. Server will eventually commit.
+    /// The client abandoned the roll forward. The server commits the
+    /// transaction later.
     ///
-    /// `Client::commit` no longer returns this variant: it fails with
-    /// [`CommitErrorType::RollForwardAbandoned`] so the underlying cause is
-    /// not dropped. Kept so existing matches on this enum continue to compile.
+    /// `Client::commit` does not return this variant. It fails with
+    /// [`CommitErrorType::RollForwardAbandoned`], so that the error keeps
+    /// its cause. The variant stays so that existing matches on this enum
+    /// compile.
     RollForwardAbandoned,
-    /// Transaction has been rolled forward, but client close was abandoned.
+    /// The client rolled the transaction forward, but abandoned the close.
     CloseAbandoned,
 }
 
@@ -247,30 +250,34 @@ pub enum AbortStatus {
     Ok,
     /// Already aborted.
     AlreadyAborted,
-    /// Transaction client roll back abandoned. Server will eventually abort.
+    /// The client abandoned the roll back. The server aborts the transaction
+    /// later.
     RollBackAbandoned,
-    /// Transaction has been rolled back, but client close was abandoned.
+    /// The client rolled the transaction back, but abandoned the close.
     CloseAbandoned,
-    /// Abort was refused because a commit already failed on this transaction
-    /// with an in-doubt outcome ([`TxnState::CommitFailed`]); see
-    /// [`COMMIT_FAILED_ABORT_MESSAGE`]. [`Client::abort`](crate::Client::abort)
-    /// reports this as an error with `ClientResultCode::TxnFailed`; the
-    /// variant exists for API parity with the other Aerospike clients.
+    /// The client refused the abort, because a commit of this transaction
+    /// already failed with an in-doubt outcome ([`TxnState::CommitFailed`]).
+    /// See [`COMMIT_FAILED_ABORT_MESSAGE`].
+    /// [`Client::abort`](crate::Client::abort) reports this as an error with
+    /// `ClientResultCode::TxnFailed`. The variant exists for parity with the
+    /// other Aerospike clients.
     CommitFailed,
 }
 
 /// Transaction commit error status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitErrorType {
-    /// Transaction verify failed. Transaction aborted.
+    /// The verify failed, and the client aborted the transaction.
     VerifyFail,
-    /// Transaction verify failed. Transaction aborted. Client close abandoned.
+    /// The verify failed. The client aborted the transaction, but abandoned
+    /// the close.
     VerifyFailCloseAbandoned,
-    /// Transaction verify failed. Client abort abandoned.
+    /// The verify failed, and the client abandoned the abort.
     VerifyFailAbortAbandoned,
-    /// Transaction client mark roll forward abandoned.
+    /// The client abandoned the mark for roll forward.
     MarkRollForwardAbandoned,
-    /// Transaction client roll forward abandoned. Writes are not yet visible.
+    /// The client abandoned the roll forward. The writes are not visible
+    /// yet.
     RollForwardAbandoned,
 }
 
@@ -302,16 +309,31 @@ impl std::fmt::Display for CommitErrorType {
 /// reported for it, if any.
 type TxnRead = (Key, Option<u64>);
 
-/// Multi-Record Transaction.
+/// A multi-record transaction.
 ///
-/// Each command in the transaction must use the same namespace.
+/// Every command in the transaction must use the same namespace.
 ///
-/// A command of a transaction whose future is dropped before its answer (a
-/// timeout or a `select!` around the call) may have written: the
-/// transaction counts the write as one in doubt, and the commit or the
-/// abort settles it with the others.
-/// The default client transaction timeout is zero, meaning use the server
-/// configuration `transaction-duration` as the timeout (default 10 seconds).
+/// The caller can drop the future of a command before its answer (a
+/// timeout or a `select!` around the call). The server possibly applied the
+/// write of that command. The transaction counts the write as in doubt, and
+/// the commit or the abort settles it with the other writes.
+///
+/// A read that finds no record is also a read of the transaction. So is a
+/// write that the server refuses for what the record is (create-only on a
+/// record that exists, update-only on one that does not, a generation that
+/// does not match). The commit verifies each of them, so it fails when
+/// another client created or changed that record.
+///
+/// Call [`Client::commit`](crate::Client::commit) or
+/// [`Client::abort`](crate::Client::abort) after the commands of the
+/// transaction are complete. While a command of the transaction runs, or
+/// while another commit or abort of it runs, both fail with
+/// `ClientResultCode::TxnFailed` and send nothing. A command made while a
+/// commit or an abort runs fails too.
+///
+/// The default transaction timeout of the client is zero. With zero, the
+/// server uses its `transaction-duration` configuration as the timeout
+/// (default 10 seconds).
 pub struct Txn {
     id: i64,
     reads: RwLock<HashMap<[u8; 20], TxnRead>>,
@@ -369,7 +391,7 @@ impl PartialEq for Txn {
 impl Eq for Txn {}
 
 impl Txn {
-    /// Create a new transaction with a random transaction ID.
+    /// Creates a transaction with a random transaction id.
     pub fn new() -> Self {
         Self {
             id: create_txn_id(),
@@ -387,7 +409,7 @@ impl Txn {
         }
     }
 
-    /// Create a new transaction with specified read/write capacities.
+    /// Creates a transaction with room for this many reads and writes.
     pub fn with_capacity(reads_capacity: usize, writes_capacity: usize) -> Self {
         let reads_capacity = reads_capacity.max(16);
         let writes_capacity = writes_capacity.max(16);
@@ -408,12 +430,12 @@ impl Txn {
         }
     }
 
-    /// Return the transaction ID.
+    /// Returns the transaction id.
     pub const fn id(&self) -> i64 {
         self.id
     }
 
-    /// Return the transaction state.
+    /// Returns the transaction state.
     pub fn state(&self) -> TxnState {
         lock(&self.phase).state
     }
@@ -501,19 +523,19 @@ impl Txn {
         }
     }
 
-    /// Get record version for a given key.
+    /// Returns the record version that the transaction read for `key`.
     pub fn get_read_version(&self, key: &Key) -> Option<u64> {
         let reads = read(&self.reads);
         reads.get(&key.digest).and_then(|(_, v)| *v)
     }
 
-    /// Check if a read exists for the given key.
+    /// Whether the transaction has a read for `key`.
     pub fn read_exists_for_key(&self, key: &Key) -> bool {
         let reads = read(&self.reads);
         reads.contains_key(&key.digest)
     }
 
-    /// Get all read keys and their versions.
+    /// Returns every read key with its version.
     pub fn get_reads(&self) -> Vec<(Key, Option<u64>)> {
         let reads = read(&self.reads);
         reads.values().cloned().collect()
@@ -539,19 +561,19 @@ impl Txn {
         write(&self.reads).remove(&key.digest);
     }
 
-    /// Get all write keys.
+    /// Returns every write key.
     pub fn get_writes(&self) -> Vec<Key> {
         let writes = read(&self.writes);
         writes.values().cloned().collect()
     }
 
-    /// Check if a write exists for the given key.
+    /// Whether the transaction has a write for `key`.
     pub fn write_exists_for_key(&self, key: &Key) -> bool {
         let writes = read(&self.writes);
         writes.contains_key(&key.digest)
     }
 
-    /// Return transaction namespace.
+    /// Returns the namespace of the transaction, when a command has set it.
     pub fn namespace(&self) -> Option<String> {
         read(&self.namespace).clone()
     }
@@ -564,7 +586,7 @@ impl Txn {
         Ok(running)
     }
 
-    /// Verify that the transaction state allows future commands.
+    /// Checks that the transaction state allows another command.
     pub fn verify_command(&self) -> Result<()> {
         let phase = *lock(&self.phase);
         phase.enter_command().map(|_| ()).map_err(command_refused)
@@ -586,17 +608,17 @@ impl Txn {
         }
     }
 
-    /// Get transaction timeout.
+    /// Returns the transaction timeout.
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(u64::from(self.timeout))
     }
 
-    /// Returns the transaction with its timeout set. A `Txn` is shared as
-    /// `Arc<Txn>` once commands run under it, so the timeout is chosen here,
-    /// at construction: `Arc::new(Txn::new().with_timeout(t))`. Zero (the
-    /// default) means the server's `transaction-duration` applies.
-    /// The timeout is sent in whole seconds, and one of more than
-    /// `u32::MAX` seconds is sent as `u32::MAX`.
+    /// Returns the transaction with its timeout set. Commands share a `Txn`
+    /// as `Arc<Txn>`, so set the timeout here, at construction:
+    /// `Arc::new(Txn::new().with_timeout(t))`. With zero (the default), the
+    /// `transaction-duration` of the server applies. The client sends the
+    /// timeout in whole seconds, and sends a timeout of more than `u32::MAX`
+    /// seconds as `u32::MAX`.
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = whole_seconds(timeout);
@@ -620,7 +642,7 @@ impl Txn {
         self.timeout
     }
 
-    /// Get transaction in-doubt status.
+    /// Whether the outcome of the transaction is in doubt.
     pub fn in_doubt(&self) -> bool {
         self.in_doubt.load(Ordering::Relaxed)
     }
@@ -631,8 +653,10 @@ impl Txn {
         self.in_doubt.store(in_doubt, Ordering::Relaxed);
     }
 
-    /// Return whether any write in this transaction is currently in-doubt
-    /// (meaning it may or may not have reached the server due to a timeout).
+    /// Whether a write of this transaction is in doubt: the client sent it
+    /// and got no answer (a timeout, a closed connection or a dropped
+    /// future), so the write possibly reached the server. This includes a
+    /// write of the roll of a commit or an abort.
     pub fn write_in_doubt(&self) -> bool {
         self.write_in_doubt.load(Ordering::Relaxed)
     }
@@ -661,7 +685,7 @@ impl Txn {
         self.monitor_in_doubt.store(true, Ordering::Relaxed);
     }
 
-    /// Does transaction monitor record exist.
+    /// Whether the monitor record of the transaction exists.
     pub fn monitor_exists(&self) -> bool {
         self.deadline.load(Ordering::Relaxed) != 0
     }

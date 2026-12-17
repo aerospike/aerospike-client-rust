@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Policy attributes used for user administration commands.
+/// The settings of the user administration commands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AdminPolicy {
-    /// User administration command socket timeout in milliseconds.
+    /// Socket timeout of a user administration command, in milliseconds.
+    /// `0`, the default, means 3000 ms.
     pub timeout: u32,
 }
 

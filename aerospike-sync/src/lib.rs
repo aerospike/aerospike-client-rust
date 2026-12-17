@@ -15,18 +15,22 @@
 
 //! A blocking Aerospike client.
 //!
-//! Same API as [`aerospike_core`], with the `async` taken off: every method
-//! here drives the asynchronous client to completion, so callers need no
-//! runtime of their own and no `.await`.
+//! This crate has the same API as [`aerospike_core`], without the `async`.
+//! Every method runs the asynchronous client to completion, so the caller
+//! needs no runtime and no `.await`.
 //!
-//! The runtime underneath follows the `rt-tokio` / `rt-async-std` feature.
-//! With Tokio this crate owns a dedicated runtime and may be called from
-//! inside a caller's Tokio runtime as well as from plain threads. The one
-//! place it may not be called from is a `LocalSet` driven by a multi-thread
-//! runtime: Tokio does not let that thread be blocked in place, and the call
-//! panics. Make the call from `tokio::task::spawn_blocking` there. With
-//! async-std it blocks on async-std's global executor, which must not be
-//! done from inside an async-std task. TLS requires `rt-tokio`.
+//! The `rt-tokio` or `rt-async-std` feature selects the runtime that the
+//! crate uses.
+//!
+//! - With Tokio, this crate owns a dedicated runtime. Call it from a plain
+//!   thread or from inside a Tokio runtime of the caller. Do not call it
+//!   from a `LocalSet` on a multi-thread runtime: Tokio cannot block that
+//!   thread in place, and the call panics. Make the call from
+//!   `tokio::task::spawn_blocking` there.
+//! - With async-std, the crate blocks on the global executor of async-std.
+//!   Do not call it from inside an async-std task.
+//!
+//! TLS requires `rt-tokio`.
 //!
 //! ```no_run
 //! use aerospike_sync::{as_bin, as_key, Bins, Client, ClientPolicy, ReadPolicy, WritePolicy};
@@ -42,12 +46,13 @@
 //! # }
 //! ```
 //!
-//! Everything other than [`Client`] — policies, values, operations,
-//! expressions, errors — is re-exported from [`aerospike_core`] unchanged, so
-//! the two clients share one set of types and one set of docs.
+//! This crate defines [`Client`], [`Task`] and [`QueryHandle`]. It
+//! re-exports everything else (policies, values, operations, expressions,
+//! errors) from [`aerospike_core`] unchanged. The two clients therefore share
+//! one set of types and one set of docs.
 //!
-//! Select this client through the facade crate's `sync` feature; `async` and
-//! `sync` are mutually exclusive there.
+//! Select this client with the `sync` feature of the `aerospike` facade
+//! crate. The `async` and `sync` features are mutually exclusive there.
 #![warn(missing_docs)]
 // The blocking wrappers mirror the async client's signatures argument for argument.
 #![allow(clippy::too_many_arguments)]

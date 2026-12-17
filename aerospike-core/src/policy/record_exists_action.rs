@@ -14,30 +14,30 @@
 // the License.
 //
 
-/// `RecordExistsAction` determines how to handle record writes based on record generation.
+/// `RecordExistsAction` says what a write does when the record exists
+/// already, and when it does not.
 #[derive(Debug, PartialEq, Eq, Clone, Default, Copy)]
 pub enum RecordExistsAction {
-    /// Update means: Create or update record.
-    /// Merge write command bins with existing bins.
+    /// Create or update the record. The server merges the bins of the write
+    /// with the bins that exist.
     #[default]
     Update = 0,
 
-    /// `UpdateOnly` means: Update record only. Fail if record does not exist.
-    /// Merge write command bins with existing bins.
+    /// Update the record only. The write fails if the record does not exist.
+    /// The server merges the bins of the write with the bins that exist.
     UpdateOnly,
 
-    /// Replace means: Create or replace record.
-    /// Delete existing bins not referenced by write command bins.
-    /// Supported by Aerospike 2 server versions >= 2.7.5 and
-    /// Aerospike 3 server versions >= 3.1.6.
+    /// Create or replace the record. The server deletes the bins that the
+    /// write does not name. Aerospike 2 server 2.7.5 or later, and
+    /// Aerospike 3 server 3.1.6 or later.
     Replace,
 
-    /// `ReplaceOnly` means: Replace record only. Fail if record does not exist.
-    /// Delete existing bins not referenced by write command bins.
-    /// Supported by Aerospike 2 server versions >= 2.7.5 and
-    /// Aerospike 3 server versions >= 3.1.6.
+    /// Replace the record only. The write fails if the record does not
+    /// exist. The server deletes the bins that the write does not name.
+    /// Aerospike 2 server 2.7.5 or later, and Aerospike 3 server 3.1.6 or
+    /// later.
     ReplaceOnly,
 
-    /// `CreateOnly` means: Create only. Fail if record exists.
+    /// Create the record only. The write fails if the record exists.
     CreateOnly,
 }

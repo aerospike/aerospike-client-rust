@@ -25,10 +25,10 @@
 //! 6       variable      data          Contiguous little-endian elements.
 //! ```
 //!
-//! A vector has at least one element, and a floating-point element is finite:
-//! the constructors refuse NaN and infinities, and the decoder refuses an
-//! unknown version, a zero dimension count and a length that does not match
-//! the header exactly.
+//! A vector has at least one element, and a floating-point element is finite.
+//! The constructors refuse NaN and infinities. The decoder refuses an unknown
+//! version, a zero dimension count and a length that does not match the
+//! header exactly.
 //!
 use std::cmp::Ordering;
 use std::convert::TryInto;
@@ -217,7 +217,7 @@ impl VectorData {
     }
 
     /// The first element that is an infinity or a NaN, as its index and its
-    /// printed form; `None` when every element is finite. Integers always are.
+    /// printed form. `None` when every element is finite. Integers always are.
     fn first_non_finite(&self) -> Option<(usize, String)> {
         match self {
             VectorData::Float16(d) => d
@@ -239,7 +239,15 @@ impl VectorData {
 
 /// A dense numeric vector.
 ///
-/// Converts into [`Value`](crate::Value) and can be written directly to a bin:
+/// A vector has at least one element, and a floating-point element is
+/// finite. The constructors refuse NaN and infinities. Vectors need server
+/// 8.2.1. The client refuses a single-record or batch command that carries a
+/// vector, with an
+/// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument) error,
+/// when a node of the cluster runs an older server. The client decodes only
+/// vector format version 1, with a length that matches the header exactly.
+///
+/// A vector converts into a [`Value`](crate::Value), so a bin can hold it directly:
 ///
 /// ```
 /// use aerospike::{Vector, as_bin};
@@ -261,7 +269,7 @@ impl Vector {
     ///
     /// # Panics
     ///
-    /// When the data is empty, too long, or holds an infinity or a NaN; see
+    /// When the data is empty, too long, or holds an infinity or a NaN. See
     /// [`Self::try_float16`].
     pub fn float16(data: Vec<u16>) -> Self {
         Self::try_float16(data).expect("invalid vector data")
@@ -273,7 +281,7 @@ impl Vector {
     /// # Panics
     ///
     /// When the data is empty, too long, or holds an element that does not
-    /// round to a finite `float16`; see [`Self::try_float16_from_f32`].
+    /// round to a finite `float16`. See [`Self::try_float16_from_f32`].
     pub fn float16_from_f32(data: &[f32]) -> Self {
         Self::try_float16_from_f32(data).expect("invalid vector data")
     }
@@ -282,7 +290,7 @@ impl Vector {
     ///
     /// # Panics
     ///
-    /// When the data is empty or too long; see [`Self::try_int32`].
+    /// When the data is empty or too long. See [`Self::try_int32`].
     pub fn int32(data: Vec<i32>) -> Self {
         Self::try_int32(data).expect("invalid vector data")
     }
@@ -291,7 +299,7 @@ impl Vector {
     ///
     /// # Panics
     ///
-    /// When the data is empty, too long, or holds an infinity or a NaN; see
+    /// When the data is empty, too long, or holds an infinity or a NaN. See
     /// [`Self::try_float32`].
     pub fn float32(data: Vec<f32>) -> Self {
         Self::try_float32(data).expect("invalid vector data")
@@ -301,7 +309,7 @@ impl Vector {
     ///
     /// # Panics
     ///
-    /// When the data is empty, too long, or holds an infinity or a NaN; see
+    /// When the data is empty, too long, or holds an infinity or a NaN. See
     /// [`Self::try_float64`].
     pub fn float64(data: Vec<f64>) -> Self {
         Self::try_float64(data).expect("invalid vector data")
@@ -418,7 +426,7 @@ impl Vector {
         self.data.dimensions()
     }
 
-    /// The elements of a `float16` vector as `f32`, an exact conversion;
+    /// The elements of a `float16` vector as `f32`, an exact conversion.
     /// `None` for any other element type.
     pub fn float16_as_f32(&self) -> Option<Vec<f32>> {
         match &*self.data {
@@ -465,10 +473,10 @@ impl Vector {
         self.wire_size()
     }
 
-    /// Returns the complete little-endian vector wire value, including its
-    /// 6-byte header: the form the server stores, vector-distance expressions
-    /// consume and client-side Lua receives. [`from_wire_bytes`](Self::from_wire_bytes)
-    /// is the inverse.
+    /// Returns the full little-endian wire value of the vector, with its
+    /// 6-byte header. The server stores this form, vector-distance expressions
+    /// read it and client-side Lua receives it.
+    /// [`from_wire_bytes`](Self::from_wire_bytes) is the inverse.
     #[must_use]
     // Resizing a fresh, unbounded buffer to a validated size cannot fail, so
     // the `expect` below is not a panic the caller can reach.
@@ -567,16 +575,17 @@ impl Vector {
         })
     }
 
-    /// Decodes a complete vector wire value: the 6-byte header followed by
-    /// the little-endian elements, as the server stores it and as client-side
+    /// Decodes a full vector wire value: the 6-byte header, then the
+    /// little-endian elements. The server stores this form and client-side
     /// Lua receives it.
     ///
     /// # Errors
     ///
-    /// Rejects an unknown format version, an unknown element type, a zero or
-    /// oversized dimension count, and a length that does not match the header
-    /// exactly, each as [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument):
-    /// the bytes are the caller's, not a server reply.
+    /// Refuses an unknown format version, an unknown element type, a
+    /// dimension count of zero or above the limit, and a length that does not
+    /// match the header exactly. Each is an
+    /// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument)
+    /// error, because the bytes come from the caller and not from a server reply.
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self> {
         let mut buf = Buffer::new(usize::MAX);
         buf.resize_buffer(bytes.len())?;
@@ -606,8 +615,8 @@ impl PartialEq for VectorData {
 
 impl Eq for VectorData {}
 
-/// Total order by element-type code, then element-wise (shorter prefix first),
-/// floats via [`f32::total_cmp`]/[`f64::total_cmp`].
+/// A total order: by element-type code, then element by element (a shorter
+/// prefix first). Floats compare with [`f32::total_cmp`] and [`f64::total_cmp`].
 impl Ord for VectorData {
     fn cmp(&self, other: &Self) -> Ordering {
         fn cmp_by<T, F>(a: &[T], b: &[T], mut f: F) -> Ordering

@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-node statistics gathered by the metrics subsystem.
+//! The statistics of each node.
 //!
-//! [`NodeMetrics`] is the live, concurrently-updated structure held by each
-//! [`crate::cluster::Node`]. It is periodically drained into a
-//! [`NodeMetricsSnapshot`] (an owned, serializable copy) which is aggregated into
-//! the cluster-wide view.
+//! [`NodeMetrics`] is the live structure that each [`crate::cluster::Node`]
+//! holds and updates concurrently. The client drains it periodically into a
+//! [`NodeMetricsSnapshot`] (an owned copy that can be serialized), and
+//! aggregates the snapshots into the view of the cluster.
 
 use crate::locks::{read, write};
 use std::collections::HashMap;
@@ -39,13 +39,13 @@ use serde::Serializer;
 
 use super::policy::Labels;
 
-/// Number of distinct command types tracked.
+/// The number of command types that the metrics track.
 pub const COMMAND_TYPE_COUNT: usize = 12;
 
-/// Logical command category a statistic is attributed to.
+/// The command category that a statistic belongs to.
 ///
-/// The discriminants are stable (`None` = 0 .. `BatchWrite` = 11) so exported
-/// metrics line up across clients.
+/// The discriminants are stable (`None` = 0 to `BatchWrite` = 11), so that
+/// exported metrics agree between clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandType {
     /// Uncategorized.
@@ -75,13 +75,14 @@ pub enum CommandType {
 }
 
 impl CommandType {
-    /// Array slot index for this command type.
+    /// The array index of this command type.
     #[must_use]
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    /// Builds a command type from its array slot index.
+    /// Builds a command type from its array index. An unknown index gives
+    /// [`CommandType::None`].
     #[must_use]
     pub const fn from_index(i: usize) -> CommandType {
         match i {
@@ -100,7 +101,7 @@ impl CommandType {
         }
     }
 
-    /// Display name for this command type.
+    /// The display name of this command type.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -120,25 +121,26 @@ impl CommandType {
     }
 }
 
-/// Detailed per-namespace, per-command-type histograms.
+/// The detailed histograms of one namespace and command type.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub struct CommandMetric {
-    /// Time spent acquiring a connection from the pool.
+    /// The time to get a connection from the pool.
     #[cfg_attr(feature = "serialization", serde(rename = "connection_aq"))]
     pub connection_aq: SyncHistogram,
-    /// Latency of one successful RPC attempt: connection acquire start →
-    /// response parsed (includes the pool wait, the socket write and the
-    /// read/parse; excludes retry backoff and earlier failed attempts).
+    /// The latency of one successful attempt, from the start of the
+    /// connection acquire to the parsed response. It includes the pool wait,
+    /// the socket write, and the read and parse. It excludes the sleep
+    /// between retries and earlier failed attempts.
     pub latency: SyncHistogram,
-    /// Time spent parsing the response.
+    /// The time to parse the response.
     pub parsing: SyncHistogram,
-    /// Bytes actually written to the wire per RPC attempt, successful or
-    /// not (exact socket-layer count; `sum` is the total sent).
+    /// The bytes that one attempt wrote to the socket, successful or not.
+    /// The count is exact, and `sum` is the total sent.
     #[cfg_attr(feature = "serialization", serde(rename = "bytes_sent"))]
     pub bytes_sent: SyncHistogram,
-    /// Bytes actually read from the wire per RPC attempt, successful or not
-    /// (exact socket-layer count; `sum` is the total received).
+    /// The bytes that one attempt read from the socket, successful or not.
+    /// The count is exact, and `sum` is the total received.
     #[cfg_attr(feature = "serialization", serde(rename = "bytes_received"))]
     pub bytes_received: SyncHistogram,
 }
@@ -265,59 +267,60 @@ macro_rules! command_histograms {
     };
 }
 
-/// Phase at which opening a new connection failed. Breaks the
-/// `connections_failed` rollup down into the spec's `connection.open.failure`
-/// family (`metrics.md` §4.4).
+/// The phase in which the open of a new connection failed. It divides the
+/// `connections_failed` total into the `connection.open.failure` counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenFailure {
-    /// The whole open (connect + TLS + auth) exceeded the connect timeout.
+    /// The whole open (connect, TLS and login) exceeded the connect timeout.
     Timeout,
     /// The TCP connect itself failed.
     Connect,
-    /// The TLS handshake was attempted and failed (certificate, protocol).
+    /// The TLS handshake failed (certificate, protocol).
     TlsHandshake,
-    /// The socket was up but login / session authentication failed.
+    /// The socket was open, but the login or session authentication failed.
     Auth,
 }
 
-/// Why a connection was closed. Every close bumps `closed_connections`; the
-/// reason feeds the operational `connection.closed.*` counters
-/// (`metrics.md` §4.4).
+/// The reason that the client closed a connection. Every close adds one to
+/// `closed_connections`. The reason selects one of the operational
+/// `connection.closed.*` counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseReason {
-    /// Closed on an error path: a command left it unusable, a pooled socket
-    /// was found dead, or a timeout recovery gave up.
+    /// An error: a command left the connection unusable, a pooled socket
+    /// was dead, or a timeout recovery did not finish.
     Error,
-    /// Idle longer than the configured maximum socket idle time.
+    /// The connection was idle for longer than the configured idle timeout.
     Idle,
-    /// Offered back to a pool that was already at capacity.
+    /// The connection returned to a pool that was already full.
     PoolOverflow,
-    /// Its node left the cluster.
+    /// The node of the connection left the cluster.
     NodeRemoved,
 }
 
-/// Point-in-time connection-pool gauges for one node, read by walking the
-/// pool at snapshot time (`metrics.md` §3.2: no hot-path work).
+/// The connection-pool gauges of one node at one moment. The snapshot reads
+/// them from the pool, so they add no work to the command path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoolGauges {
-    /// Connections the node owns: idle in the pool, checked out by a command,
-    /// or still being opened / recovered (the pool reserves the slot first).
+    /// The connections of the node: idle in the pool, in use by a command,
+    /// opening or recovering. The pool reserves the place before it opens a
+    /// connection.
     pub total: u64,
-    /// Idle connections sitting in the pool.
+    /// The idle connections in the pool.
     pub in_pool: u64,
-    /// Connections handed to a background timeout-recovery task.
+    /// The connections that a background timeout-recovery task holds.
     pub recovering: u64,
 }
 
 impl PoolGauges {
-    /// Connections not idle in the pool: checked out, opening or recovering.
+    /// The connections that are not idle in the pool: in use, opening or
+    /// recovering.
     #[must_use]
     pub const fn in_use(&self) -> u64 {
         self.total.saturating_sub(self.in_pool)
     }
 }
 
-/// Live, concurrently-updated per-node statistics.
+/// The live statistics of one node, updated concurrently.
 #[derive(Debug)]
 pub struct NodeMetrics {
     /// The policy currently shaping this node's histograms. Behind a lock so
@@ -390,12 +393,13 @@ impl NodeMetrics {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Returns whether the Tier 1 operational group is recording on this node:
-    /// collection enabled **and** the applied policy's
-    /// [`operational`](MetricsPolicy::operational) flag set. This is the gate
-    /// for the un-sampled operational counters (connection failures, close
-    /// reasons, pool overflow/exhaustion); per-command instruments go through
-    /// `should_sample_draw` instead.
+    /// Returns whether the Tier 1 operational group records on this node:
+    /// collection is enabled **and** the
+    /// [`operational`](MetricsPolicy::operational) flag of the applied policy
+    /// is set. This flag controls the operational counters that the sampler
+    /// does not apply to (connection failures, close reasons, pool overflow
+    /// and empty pool). The sampler also applies to the per-command
+    /// instruments.
     #[must_use]
     pub fn is_operational(&self) -> bool {
         self.is_enabled() && self.operational.load(Ordering::Relaxed)
@@ -560,10 +564,10 @@ impl NodeMetrics {
         }
     }
 
-    /// Resolution elapsed times are currently recorded in.
+    /// The resolution of the recorded elapsed times.
     ///
-    /// Reflects the last policy applied by `NodeMetrics::reshape`, not the one
-    /// this node was constructed with.
+    /// It follows the last applied policy, not the policy that the node was
+    /// built with.
     #[must_use]
     pub fn latency_unit(&self) -> LatencyUnit {
         LatencyUnit::from_code(self.latency_unit.load(Ordering::Relaxed))
@@ -788,21 +792,22 @@ impl NodeMetrics {
     }
 }
 
-/// Owned, serializable snapshot of a node's statistics. Used for aggregation
-/// across tends and for the cluster-wide view returned to the user.
+/// An owned snapshot of the statistics of a node, which can be serialized.
+/// The client uses it to aggregate across tends and to build the view of
+/// the cluster for the caller.
 ///
-/// JSON field names are stable and shared across Aerospike clients.
+/// The JSON field names are stable and the same in all Aerospike clients.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub struct NodeMetricsSnapshot {
     #[cfg_attr(feature = "serialization", serde(skip))]
     policy: MetricsPolicy,
 
-    /// Unit of every time value in this snapshot's histograms, exported as
-    /// `latency-unit: "us" | "ms"`.
+    /// The unit of every time value in the histograms of this snapshot,
+    /// exported as `latency_unit: "us" | "ms"`.
     ///
-    /// Bucket counts cannot be interpreted without it, so it travels with the
-    /// data rather than being something the consumer has to know.
+    /// A reader cannot use the bucket counts without it, so it goes with the
+    /// data.
     #[cfg_attr(feature = "serialization", serde(rename = "latency_unit"))]
     pub latency_unit: LatencyUnit,
 
@@ -810,11 +815,11 @@ pub struct NodeMetricsSnapshot {
         feature = "serialization",
         serde(rename = "labels", skip_serializing_if = "labels_empty")
     )]
-    /// Labels attached to this snapshot (populated for the cluster-aggregated view).
+    /// The labels of this snapshot. Only the cluster-aggregated view has them.
     pub labels: Labels,
 
     #[cfg_attr(feature = "serialization", serde(flatten))]
-    /// Scalar counters.
+    /// The scalar counters.
     pub counters: Counters,
 
     #[cfg_attr(feature = "serialization", serde(rename = "get_metrics"))]
@@ -919,8 +924,8 @@ impl NodeMetricsSnapshot {
         ]
     }
 
-    /// Returns the per-command-type latency histogram for `ct`, or `None` for
-    /// command types without a dedicated histogram ([`CommandType::None`]).
+    /// Returns the latency histogram of command type `ct`, or `None` for a
+    /// command type without a histogram ([`CommandType::None`]).
     #[must_use]
     pub const fn command_histogram(&self, ct: CommandType) -> Option<&SyncHistogram> {
         Some(match ct {
@@ -939,8 +944,8 @@ impl NodeMetricsSnapshot {
         })
     }
 
-    /// Returns the detailed per-namespace, per-command-type metric, if any data
-    /// was recorded for that `(namespace, command type)` pair.
+    /// Returns the detailed metric of a `(namespace, command type)` pair, if
+    /// the client recorded data for it.
     #[must_use]
     pub fn detailed_metric(&self, namespace: &str, ct: CommandType) -> Option<&CommandMetric> {
         self.detailed_metrics
@@ -948,8 +953,8 @@ impl NodeMetricsSnapshot {
             .and_then(|slots| slots[ct.index()].as_ref())
     }
 
-    /// Returns the recorded count for a `(namespace, command type, result code)`
-    /// triple (0 if none recorded).
+    /// Returns the count of a `(namespace, command type, result code)`
+    /// triple (0 if none).
     #[must_use]
     pub fn result_code_count(&self, namespace: &str, ct: CommandType, rc: ResultCode) -> u64 {
         self.result_code_counts
@@ -959,23 +964,23 @@ impl NodeMetricsSnapshot {
             .unwrap_or(0)
     }
 
-    /// Namespaces that have detailed metrics recorded.
+    /// The namespaces that have detailed metrics.
     #[must_use]
     pub fn detailed_namespaces(&self) -> Vec<&str> {
         self.detailed_metrics.keys().map(String::as_str).collect()
     }
 
-    /// Sets the labels attached to this snapshot.
+    /// Sets the labels of this snapshot.
     pub fn set_labels(&mut self, labels: Labels) {
         self.labels = labels;
     }
 
-    /// Overrides the open-connections gauge (set from the node's live count).
+    /// Sets the open-connections gauge from the live count of the node.
     pub const fn set_open_connections(&mut self, open: u64) {
         self.counters.connections_open = open;
     }
 
-    /// Stamps every pool gauge from a point-in-time pool walk:
+    /// Sets every pool gauge from one reading of the pool:
     /// `open_connections` (the total), `connections_in_use`,
     /// `connections_in_pool` and `connections_recovering`.
     pub const fn set_pool_gauges(&mut self, gauges: PoolGauges) {
@@ -985,7 +990,7 @@ impl NodeMetricsSnapshot {
         self.counters.connections_recovering = gauges.recovering;
     }
 
-    /// The pool gauges this snapshot was stamped with.
+    /// The pool gauges of this snapshot.
     #[must_use]
     pub const fn pool_gauges(&self) -> PoolGauges {
         PoolGauges {
@@ -995,45 +1000,46 @@ impl NodeMetricsSnapshot {
         }
     }
 
-    /// Open-connections gauge value (total connections the node owns).
+    /// The open-connections gauge: all connections of the node.
     #[must_use]
     pub const fn open_connections(&self) -> u64 {
         self.counters.connections_open
     }
 
-    /// Connections checked out, opening or recovering (`total - in_pool`).
+    /// The connections in use, opening or recovering (`total - in_pool`).
     #[must_use]
     pub const fn connections_in_use(&self) -> u64 {
         self.counters.connections_in_use
     }
 
-    /// Idle connections sitting in the pool.
+    /// The idle connections in the pool.
     #[must_use]
     pub const fn connections_in_pool(&self) -> u64 {
         self.counters.connections_in_pool
     }
 
-    /// Connections handed to a background timeout-recovery task.
+    /// The connections that a background timeout-recovery task holds.
     #[must_use]
     pub const fn connections_recovering(&self) -> u64 {
         self.counters.connections_recovering
     }
 
-    /// Stamps the node's circuit-breaker gauge (`error_rate`): the number of
-    /// command failures counted against the node in the **current**
-    /// `error_rate_window`. Read live when the snapshot is taken.
+    /// Sets the circuit-breaker gauge of the node (`error_rate`): the number
+    /// of command failures counted for the node in the **current**
+    /// `error_rate_window`. The snapshot reads it live.
     pub const fn set_error_rate(&mut self, count: u64) {
         self.counters.error_rate = count;
     }
 
-    /// Current circuit-breaker window error count (`error_rate` gauge).
+    /// The error count of the current circuit-breaker window (the
+    /// `error_rate` gauge).
     ///
-    /// Two caveats the number carries with it: it only moves while the
-    /// breaker is on (`ClientPolicy::max_error_rate > 0`; otherwise it is a
-    /// permanent 0, which does not mean "no errors"), and the tend loop
-    /// zeroes it every `error_rate_window` tends — at the default window of 1
-    /// it is an errors-since-last-tend reading, unrelated to how often
-    /// snapshots are taken. The cluster-aggregated view is the sum over nodes.
+    /// The number changes only while the breaker is on
+    /// (`ClientPolicy::max_error_rate > 0`). Otherwise it is always 0, which
+    /// does not mean that there were no errors. The tend sets it to 0 every
+    /// `error_rate_window` tends. At the default window of 1, it is the
+    /// number of errors since the last tend, whatever the snapshot rate. The
+    /// cluster-aggregated view is the sum over the nodes.
     #[must_use]
     pub const fn error_rate(&self) -> u64 {
         self.counters.error_rate

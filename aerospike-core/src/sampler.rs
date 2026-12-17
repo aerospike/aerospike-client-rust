@@ -14,17 +14,17 @@
 
 //! Probability sampling for the metrics subsystem.
 //!
-//! A [`Sampler`] is a small `Copy` value (no trait, no dynamic dispatch) that
-//! decides, per command, whether the command is recorded. It samples when a
-//! value drawn from the per-node generator falls under `threshold` within
-//! `range`:
+//! A [`Sampler`] is a small `Copy` value that decides, for each command,
+//! whether the metrics record the command. It draws a value from the
+//! generator of the node and samples when the value, modulo `range`, is
+//! below `threshold`:
 //!
-//! - `range == threshold` → **always** sample.
-//! - `threshold == 0`     → **never** sample (nothing is recorded).
-//! - otherwise            → sample with probability `threshold / range`.
+//! - `range == threshold`: the sampler samples every command.
+//! - `threshold == 0`: the sampler samples no command.
+//! - otherwise: the sampler samples with probability `threshold / range`.
 //!
 //! The default sampler in [`MetricsPolicy`](crate::metrics::MetricsPolicy) is
-//! [`Sampler::all`], so enabling metrics records every command.
+//! [`Sampler::all`], so the metrics record every command when enabled.
 
 #[cfg(test)]
 use crate::xor_shift::XorShift;
@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A probability sampler.
 ///
-/// Samples when `rng.next_u64() % range < threshold`. Construct with
+/// Samples when `rng.next_u64() % range < threshold`. Build one with
 /// [`Sampler::new`], [`Sampler::all`], [`Sampler::never`] or
-/// [`Sampler::probability`]; the constructors keep `range >= 1` and
+/// [`Sampler::probability`]. The constructors keep `range >= 1` and
 /// `threshold <= range`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sampler {
@@ -60,8 +60,8 @@ impl Sampler {
 
     /// Creates a sampler that keeps `threshold` out of every `range` events.
     ///
-    /// `range` is forced to at least 1 and `threshold` is clamped to `range`
-    /// (so `range == threshold` samples everything).
+    /// A `range` of 0 becomes 1, and a `threshold` above `range` becomes
+    /// `range`, which samples every event.
     #[must_use]
     pub fn new(range: u64, threshold: u64) -> Self {
         let range = range.max(1);
@@ -80,9 +80,9 @@ impl Sampler {
         }
     }
 
-    /// A sampler that never samples (`threshold == 0`). With this sampler the
-    /// per-command metrics record nothing; connection/tend lifecycle counters
-    /// (gated only on metrics being enabled) still record.
+    /// A sampler that never samples (`threshold == 0`). With this sampler,
+    /// the per-command metrics record nothing. The connection and tend
+    /// counters still record, because they depend only on enabled metrics.
     #[must_use]
     pub const fn never() -> Self {
         Sampler {
@@ -91,8 +91,8 @@ impl Sampler {
         }
     }
 
-    /// Creates a sampler from a probability in `[0.0, 1.0]` (clamped), using a
-    /// fixed one-in-a-million granularity.
+    /// Creates a sampler from a probability. A value outside `[0.0, 1.0]`
+    /// becomes the nearest limit. The granularity is one in a million.
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // RANGE = 1e6 is exact in f64
     pub fn probability(p: f64) -> Self {

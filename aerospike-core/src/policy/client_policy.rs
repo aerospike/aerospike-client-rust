@@ -30,33 +30,33 @@ use crate::errors::{Error, Result};
 use tokio_rustls::rustls::ClientConfig;
 
 #[derive(Clone, PartialEq, Eq)]
-/// Determines authentication mode.
+/// The authentication mode of the client.
 pub enum AuthMode {
-    /// No Authentication will be performed
+    /// No authentication. The default.
     None,
 
-    /// Uses internal authentication only when user/password defined. Hashed password is stored
-    /// on the server. Do not send clear password. This is the default.
+    /// Internal authentication with a user name and a password. The server
+    /// stores the hashed password, and the client does not send the clear
+    /// password.
     Internal(String, String),
 
-    /// Uses external authentication (like LDAP) when user/password defined. Specific external authentication is
-    /// configured on server. If `TLSConfig` is defined, sends clear password on node login via TLS.
-    /// Will return an error if `TLSConfig` is not defined.
+    /// External authentication (LDAP, for example) with a user name and a
+    /// password. The server configuration selects the external system. The
+    /// client sends the clear password at node login, over TLS. Client
+    /// construction fails when `ClientPolicy::tls_policy` is not set.
     External(String, String),
 
-    /// Uses external authentication (like LDAP) when user/password defined. Specific external
-    /// authentication is configured on server. Sends the clear password on node login whether
-    /// or not TLS is defined. This mode should only be used for testing purposes because it is
-    /// not secure authentication.
+    /// External authentication that sends the clear password at node login
+    /// with or without TLS. This mode is not secure. Use it for tests only.
     ExternalInsecure(String, String),
 
-    /// Allows authentication and authorization based on a certificate. No user name or
-    /// password needs to be configured. Requires TLS and a client certificate.
-    /// Requires server version 5.7.0+
+    /// Authentication and authorization by the client certificate. It needs
+    /// no user name and no password. Client construction fails when
+    /// `ClientPolicy::tls_policy` is not set. Requires server version 5.7.0+.
     Pki,
 }
 
-/// Hand-written so a `{:?}` of a policy never prints a password.
+/// `Debug` never prints a password: it shows `<redacted>` in its place.
 impl std::fmt::Debug for AuthMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -79,42 +79,48 @@ impl std::fmt::Debug for AuthMode {
 
 /// TLS connection policy for TLS-enabled servers.
 ///
-/// Everything that configures the handshake itself — protocol versions,
-/// cipher suites, root certificates, client certificates, revocation — lives
-/// in the [`ClientConfig`] this wraps. The policy adds the one setting that
-/// is about *when* TLS is used rather than how:
-/// [`for_login_only`](Self::for_login_only).
+/// The [`ClientConfig`] that this policy wraps configures the handshake:
+/// protocol versions, cipher suites, root certificates, client certificates
+/// and revocation. The policy adds one setting, which decides when the
+/// client uses TLS: [`for_login_only`](Self::for_login_only).
 ///
 /// # Certificate name matching
 ///
-/// The server certificate is matched against the node's TLS name (the
-/// `tls_name` of the seed, or of the peer as the server advertised it; the
-/// address translator never changes it) as RFC 9525 prescribes, by `rustls`:
-/// an IPv4 or IPv6 literal matches only an `iPAddress` subject alternative
-/// name holding the same address; any other name matches only a `dNSName`
-/// subject alternative name, case-insensitively, where the only wildcard is a
-/// left-most label of exactly `*` matching one non-empty label. The subject
-/// CN is not an identifier, and there is no legacy fallback to it: a CN-only
-/// certificate, or an IP address present only as a `dNSName`, is rejected.
+/// `rustls` matches the server certificate against the TLS name of the
+/// node, as RFC 9525 prescribes. The TLS name is the `tls_name` of the seed,
+/// or of the peer as the server advertised it. The address translator never
+/// changes it. The rules are:
+///
+/// - An IPv4 or IPv6 literal matches only an `iPAddress` subject alternative
+///   name that holds the same address.
+/// - Any other name matches only a `dNSName` subject alternative name, in
+///   any case. The only wildcard is a left-most label of exactly `*`, which
+///   matches one non-empty label.
+/// - The subject CN is not an identifier, and there is no fallback to it.
+///   The client rejects a certificate that has only a CN, and an IP address
+///   that is present only as a `dNSName`.
 ///
 /// # Protocol versions
 ///
-/// `rustls` offers TLS 1.3 and TLS 1.2 unless the [`ClientConfig`] is built
-/// with `ClientConfig::builder_with_protocol_versions`, and the server
-/// picks the newest version it allows. A client limited to a version the
-/// server does not allow fails to connect with a TLS protocol error.
+/// `rustls` offers TLS 1.3 and TLS 1.2, unless the [`ClientConfig`] is built
+/// with `ClientConfig::builder_with_protocol_versions`. The server selects
+/// the newest version that it allows. A client limited to a version that
+/// the server does not allow fails to connect with a TLS protocol error.
 ///
-/// Under TLS 1.3 a server checks the client's certificate after the
-/// client's handshake is over, and reports a certificate it refuses on the
-/// first read of the connection. When the client presents a certificate
-/// over TLS 1.3 and no login follows, it confirms each new connection with
-/// one info request before a command uses it, so that a refused
-/// certificate fails the connection, as under TLS 1.2, and leaves no write
-/// in doubt.
+/// Under TLS 1.3, a server checks the certificate of the client after the
+/// handshake of the client is over. It reports a certificate that it
+/// refuses on the first read of the connection. When the client presents a
+/// certificate over TLS 1.3 and no login follows, the client confirms each
+/// new connection with one info request before a command uses it. A
+/// refused certificate then fails the connection, as under TLS 1.2, and
+/// leaves no write in doubt. A command can still read a fatal TLS alert as
+/// the first thing on a TLS 1.3 connection. That command counts its request
+/// as never sent: it is not in doubt, and it waits for another connection
+/// without a retry.
 ///
 /// # Examples
 ///
-/// Using cert files to allow for client authentication.
+/// Certificate files with client authentication.
 ///
 /// ```rust,edition2021,no_run
 /// # use rustls::RootCertStore;
@@ -143,7 +149,7 @@ impl std::fmt::Debug for AuthMode {
 /// let tls_policy = TlsPolicy::new(config);
 /// ```
 ///
-/// Using cert files without enforcing client authentication.
+/// Certificate files without client authentication.
 ///
 /// ```rust,edition2021,no_run
 /// # use rustls::RootCertStore;
@@ -173,26 +179,26 @@ pub struct TlsPolicy {
     /// root certificates, client certificate and revocation.
     pub config: Arc<ClientConfig>,
 
-    /// Encrypt only the authentication exchange, then run the data plane in
+    /// Encrypts only the authentication exchange. The data plane then runs in
     /// cleartext.
     ///
-    /// The credential exchange (`LOGIN`) always rides TLS. Once the server
-    /// issues a session token the client closes the TLS connection, asks the
-    /// node for its non-TLS address (`service-clear-*`) and reconnects there;
-    /// every pooled and tend connection afterwards is plain TCP and
-    /// authenticates with the token (`AUTHENTICATE`). No connection is ever
-    /// downgraded mid-stream: each one is wholly TLS or wholly cleartext for
-    /// its lifetime, and credentials never cross a cleartext socket — when
-    /// the token expires the client logs in over TLS again.
+    /// The credential exchange (`LOGIN`) always uses TLS. After the server
+    /// issues a session token, the client closes the TLS connection and asks
+    /// the node for its non-TLS address (`service-clear-*`). It connects there.
+    /// Every later pooled and tend connection is plain TCP and authenticates
+    /// with the token (`AUTHENTICATE`). The client never downgrades a
+    /// connection: each one is TLS or cleartext for its whole life. Credentials
+    /// never cross a cleartext socket. When the token expires, the client logs
+    /// in over TLS again.
     ///
-    /// **This trades away data-plane encryption.** Records, bin values and
+    /// **This setting gives up data-plane encryption.** Records, bin values and
     /// query results travel unencrypted. Enable it only when the network
-    /// between client and cluster is already trusted and the cost of
-    /// encrypting the data plane has been measured to matter.
+    /// between the client and the cluster is trusted, and when measurements
+    /// show that the cost of data-plane encryption matters.
     ///
     /// Requires an [`auth_mode`](ClientPolicy::auth_mode) other than
-    /// [`AuthMode::None`]: with no login to protect, this would merely
-    /// disable TLS, so it is rejected as a misconfiguration.
+    /// [`AuthMode::None`]. With no login to protect, the setting would only
+    /// disable TLS, so client construction rejects it.
     ///
     /// Default: `false`.
     pub for_login_only: bool,
@@ -210,7 +216,7 @@ impl TlsPolicy {
     }
 
     /// Sets [`for_login_only`](Self::for_login_only). Read its documentation
-    /// before enabling it: it leaves the data plane unencrypted.
+    /// before you enable it: it leaves the data plane unencrypted.
     #[must_use]
     pub const fn with_login_only(mut self, for_login_only: bool) -> Self {
         self.for_login_only = for_login_only;
@@ -233,7 +239,8 @@ impl From<Arc<ClientConfig>> for TlsPolicy {
 }
 
 /// Two policies are equal when they share the same `rustls` configuration
-/// object; `rustls::ClientConfig` itself cannot be compared.
+/// object and have the same `for_login_only`. `rustls::ClientConfig` itself
+/// cannot be compared.
 #[cfg(feature = "tls")]
 impl PartialEq for TlsPolicy {
     fn eq(&self, other: &Self) -> bool {
@@ -244,57 +251,54 @@ impl PartialEq for TlsPolicy {
 /// Minimum allowed value for [`ClientPolicy::tend_interval`], in milliseconds.
 pub const TEND_INTERVAL_MIN_MS: u32 = 250;
 
-/// `ClientPolicy` encapsulates parameters for client policy command.
+/// The settings of a client: authentication, TLS, timeouts, connection
+/// pools, buffers, cluster tending and seed discovery.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::derive_partial_eq_without_eq)] // `Eq` would hinge on the `tls` feature
 #[cfg_attr(feature = "dynamic-config", derive(aerospike_macro::Config))]
 #[allow(clippy::struct_excessive_bools)] // a policy is a bag of flags
 pub struct ClientPolicy {
-    /// User authentication to cluster.
+    /// The authentication mode. Default: [`AuthMode::None`].
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub auth_mode: AuthMode,
 
     /// TLS connection policy for TLS-enabled servers. `None` (the default)
-    /// means plaintext connections.
+    /// means cleartext connections.
     ///
-    /// See [`TlsPolicy`] for how to build one, and
-    /// [`TlsPolicy::for_login_only`] for encrypting only the login exchange
-    /// and leaving the data plane in the clear.
+    /// See [`TlsPolicy`] for how to build one. See
+    /// [`TlsPolicy::for_login_only`] to encrypt only the login exchange and
+    /// leave the data plane in cleartext.
     #[cfg(feature = "tls")]
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub tls_policy: Option<TlsPolicy>,
 
-    /// Socket timeout in milliseconds for a single **info/admin command**:
-    /// the `info` requests the tend loop issues every cycle (node refresh,
-    /// peer discovery, `replicas` partition fetch, rack info, keep-alive
-    /// probes) and the client's own info/admin calls
-    /// ([`Client::info`](crate::Client::info), index and UDF management,
-    /// `truncate`, security commands, …).
+    /// Socket timeout in milliseconds for one **info or admin command**. These
+    /// are the `info` requests of each tend (node refresh, peer discovery, the
+    /// `replicas` partition fetch, rack info, keep-alive probes) and the info
+    /// and admin calls of the client ([`Client::info`](crate::Client::info),
+    /// index and UDF management, `truncate`, security commands).
     ///
-    /// The timeout applies per socket operation within such a command, not to
-    /// a whole command or a whole tend cycle: a command that writes a request
-    /// and reads a header plus a body allows this long for each of those
-    /// steps. Lower it to detect an unresponsive node sooner; raise it for
-    /// links with high latency or for `replicas` responses on clusters with
-    /// very many namespaces.
+    /// The timeout applies to each socket operation of such a command, not to
+    /// the whole command or to a whole tend. A command that writes a request,
+    /// reads a header and reads a body allows this long for each step. Lower
+    /// the value to detect an unresponsive node sooner. Raise it for links with
+    /// high latency, or for `replicas` replies on clusters with very many
+    /// namespaces.
     ///
-    /// This value also serves as the fallback for
-    /// [`connect_timeout`](field@Self::connect_timeout) when that field is
-    /// `0`, so it transitively bounds establishing a connection too.
+    /// [`connect_timeout`](field@Self::connect_timeout) falls back to this
+    /// value when it is `0`, so this value then also bounds a connection open.
+    /// When both are `0`, a connection open has 30 seconds.
     ///
     /// # This does *not* bound cluster startup
     ///
-    /// [`Client::new`](crate::Client::new) does not return until the
-    /// partition table is fully formed and stable, and that wait is driven by
-    /// the cluster's own convergence — not by this field. A healthy cluster
-    /// stabilizes in one tend cycle, but each tend costs network round-trips
-    /// and, on a security-enabled cluster, a `LOGIN` handshake per node, so
-    /// how long it takes is a property of the cluster's size and
-    /// configuration. Bounding
-    /// it with a per-command timeout used to truncate convergence on larger
-    /// or secured clusters and hand back a client that could not route
-    /// anything; see [`ClientPolicy::fail_if_not_connected`](field@Self::fail_if_not_connected)
-    /// for the knob that controls startup failure instead.
+    /// [`Client::new`](crate::Client::new) does not return until the partition
+    /// table is formed and stable. The convergence of the cluster decides how
+    /// long that takes, not this field. A healthy cluster stabilizes in one
+    /// tend. Each tend costs network round trips and, on a cluster with
+    /// security on, one `LOGIN` for each node. So the time depends on the size
+    /// and the configuration of the cluster. See
+    /// [`ClientPolicy::fail_if_not_connected`](field@Self::fail_if_not_connected)
+    /// for the setting that controls a startup failure.
     ///
     /// Default: 1000
     pub timeout: u32,
@@ -305,182 +309,209 @@ pub struct ClientPolicy {
     /// connection-pool growth, `min_conns_per_node` fill).
     ///
     /// A hostname that resolves to several addresses does not cost one
-    /// connect timeout per unreachable address: its addresses are connected
-    /// a step apart, the one that last validated first, and the node is
-    /// validated on the first connection to complete. The step is 250 ms
-    /// for a seed. For a peer found on the tend it is the tend interval,
-    /// or this timeout when it is set and shorter, over the number of
-    /// addresses, between 100 and 250 ms. Each of those connects has this
-    /// timeout; for a peer validated in the tend, with one address or with
-    /// several, the connects and the validation after them also end by the
-    /// tend interval. A peer that fails there is tried again off the tend,
-    /// with no such bound. A node that fails three tends running is tried
-    /// on another address of its hostname, one address per tend, within the
+    /// connect timeout for each unreachable address. The client connects
+    /// the addresses a step apart, starting with the one that validated
+    /// last, and validates the node on the first connection that completes.
+    /// The step is 250 ms for a seed. For a peer found on the tend, the step
+    /// is the tend interval (or this timeout, when it is set and shorter)
+    /// divided by the number of addresses, between 100 and 250 ms.
+    ///
+    /// Each of those connects has this timeout. For a peer validated in the
+    /// tend, with one address or with several, the connects and the
+    /// validation after them also end by the tend interval. The client
+    /// tries a peer that fails there again off the tend, without that
+    /// bound. When a node fails three tends in a row, the client tries
+    /// another address of its hostname: one address per tend, within the
     /// smaller of this timeout and half the tend interval.
     ///
     /// `0` (the default) falls back to [`timeout`](field@Self::timeout).
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub connect_timeout: u32,
 
-    /// Timeout in milliseconds for the login/authentication exchange
-    /// (`LOGIN` or session-token `AUTHENTICATE`) performed on every freshly
-    /// opened connection when the cluster has security enabled.
+    /// Timeout in milliseconds for the login or authentication exchange
+    /// (`LOGIN`, or `AUTHENTICATE` with a session token). The client makes this
+    /// exchange on every new connection when the cluster has security on.
     ///
-    /// `0` falls back to [`connect_timeout`](field@Self::connect_timeout)
-    /// (and transitively to [`timeout`](field@Self::timeout)).
+    /// `0` falls back to [`connect_timeout`](field@Self::connect_timeout), and
+    /// through it to [`timeout`](field@Self::timeout).
     ///
     /// Default: 5000
     pub login_timeout: u32,
 
-    /// Connection idle timeout. Every time a connection is used, its idle
-    /// deadline will be extended by this duration. When this deadline is reached,
-    /// the connection will be closed and discarded from the connection pool.
+    /// Connection idle timeout in milliseconds. When a connection returns to
+    /// the pool, its idle deadline is this long from that moment. When the
+    /// deadline passes, the client closes the connection and removes it from
+    /// the pool. The tend does not close the connections that
+    /// [`min_conns_per_node`](Self::min_conns_per_node) reserves: it keeps them
+    /// alive with an info request.
     ///
-    /// Servers 8.1+ have deprecated proto-fd-idle-ms. When proto-fd-idle-ms is ultimately removed,
-    /// the server will stop automatically reaping based on socket idle timeouts.
+    /// Servers 8.1+ deprecate `proto-fd-idle-ms`. When the server removes that
+    /// setting, the server no longer closes idle sockets by itself.
     ///
-    /// `0` disables the idle check entirely: pooled connections are never
-    /// considered idle, so they are neither discarded nor kept alive by the
-    /// tend-time reaper.
+    /// `0` disables the idle check: the client never treats a pooled
+    /// connection as idle, so the tend neither closes it nor keeps it alive.
     ///
-    /// Default: 0 (disabled).
+    /// Default: 0 (disabled). In a YAML configuration file the value is in
+    /// seconds.
     #[cfg_attr(
         feature = "dynamic-config",
         config(rename = "max_socket_idle", with = crate::config::secs_to_ms)
     )]
     pub idle_timeout: u32,
 
-    /// Minimum number of connections allowed per server node.
-    /// Preallocate min connections on client node creation.
-    /// The client will periodically allocate new connections if count falls below min connections.
+    /// Minimum number of connections that the client keeps for each node. The
+    /// client opens them when it adds the node, and periodically opens new
+    /// ones when the count is below the minimum.
     ///
-    /// Server proto-fd-idle-ms may also need to be increased substantially if min connections are defined.
-    /// The proto-fd-idle-ms default directs the server to close connections that are idle for 60 seconds
-    /// which can defeat the purpose of keeping connections in reserve for a future burst of activity.
+    /// With a minimum set, the server `proto-fd-idle-ms` may need a much
+    /// larger value. Its default makes the server close connections that are
+    /// idle for 60 seconds, which defeats a reserve kept for a burst of
+    /// activity. If you change `proto-fd-idle-ms`, set
+    /// [`idle_timeout`](Self::idle_timeout) a few seconds below it.
     ///
-    /// If server proto-fd-idle-ms is changed, client `ClientPolicy.idle_timeout` should also be
-    /// changed to be a few seconds less than proto-fd-idle-ms.
+    /// Servers 8.1+ deprecate `proto-fd-idle-ms`. When the server removes that
+    /// setting, the server no longer closes idle sockets by itself.
     ///
-    ///  Servers 8.1+ have deprecated proto-fd-idle-ms. When proto-fd-idle-ms is ultimately removed,
-    ///  the server will stop automatically reaping based on socket idle timeouts.
+    /// Default: 0. Client construction fails when the value is above
+    /// [`max_conns_per_node`](Self::max_conns_per_node).
     #[cfg_attr(
         feature = "dynamic-config",
         config(rename = "min_connections_per_node", startup)
     )]
     pub min_conns_per_node: usize,
 
-    /// Maximum number of synchronous connections allowed per server node.
+    /// Maximum number of connections for each node, over all of its pools.
     ///
-    /// Default: 256. Zero is refused when the client is created.
+    /// Default: 256. Client construction refuses zero.
     #[cfg_attr(
         feature = "dynamic-config",
         config(rename = "max_connections_per_node", startup)
     )]
     pub max_conns_per_node: usize,
 
-    /// Number of connection pools used for each node. Machines with 8 CPU cores or less usually
-    /// need only one connection pool per node. Machines with larger number of CPU cores may have
-    /// their performance limited by contention for pooled connections. Contention for pooled
-    /// connections can be reduced by creating multiple mini connection pools per node.
+    /// Number of connection pools for each node. A machine with 8 CPU cores or
+    /// fewer usually needs one pool per node. On a machine with more cores,
+    /// contention for pooled connections can limit performance. Several small
+    /// pools per node reduce that contention.
     ///
-    /// Default: 1. Zero is taken as 1.
+    /// Default: 1. Zero means 1.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub conn_pools_per_node: u8,
 
-    /// Cluster-wide cap on the number of connections that may be in the middle
-    /// of being opened (TCP connect + TLS + login) at the same time. When a
-    /// command finds its node's pool empty, the connection is opened by a
-    /// background task while the command retries; this threshold bounds how
-    /// many such opens can run concurrently across all nodes, protecting the
-    /// cluster from a thundering herd after a cold start or mass disconnect.
+    /// Cluster-wide limit on the number of connections that the client opens
+    /// at the same time (TCP connect, TLS and login). When a command finds
+    /// the pool of its node empty, a background task opens the connection
+    /// while the command retries. This threshold bounds how many such opens
+    /// run at the same time across all nodes. It protects the cluster from
+    /// a burst of opens after a cold start or a mass disconnect.
+    ///
+    /// When the last background open to the node failed and the node holds
+    /// no open connection, the command fails at once with the error of that
+    /// open. While the node holds a connection, the command waits for one to
+    /// return to the pool. An open that started before the node last answered
+    /// does not count as a failure of the node.
     ///
     /// `0` (the default) means unlimited.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub opening_connection_threshold: usize,
 
-    /// Whether [`Client::new`](crate::Client::new) fails when the cluster
-    /// does not come up usable.
+    /// Whether [`Client::new`](crate::Client::new) fails when the cluster is
+    /// not usable at startup.
     ///
-    /// With `true` (the default) construction returns an error unless the
-    /// cluster is both reachable *and* routable: at least one seed connected,
-    /// and every known node has contributed to the partition table. The error
-    /// names every seed that failed, or reports that nodes were reachable but
-    /// never produced a partition map.
+    /// With `true` (the default), construction returns an error unless the
+    /// cluster is reachable and routable: at least one seed connected, and at
+    /// least one node gave a partition map. The error names every seed that
+    /// failed, or says that the client reached nodes but none gave a partition
+    /// map. A node that joined moments before can report its map on a later
+    /// tend. The client starts without that map and logs how many nodes have
+    /// no map yet.
     ///
-    /// With `false`, construction succeeds regardless and the tend loop keeps
-    /// trying in the background. Commands issued before the cluster becomes
-    /// routable fail with `InvalidNamespace` ("partition map empty"), so this
-    /// suits long-lived processes that must start before their database is
-    /// up and can tolerate early failures.
+    /// Construction also fails when the seeds left exactly one node and the
+    /// client could not reach at least one host it tried. The error,
+    /// `Peers not reachable: <host> <port>, ...`, names those hosts. This
+    /// occurs when the client reaches a seed through an endpoint that does
+    /// not front its peers.
     ///
-    /// Note that this flag decides *whether* to fail, not *how long* to wait:
-    /// the wait itself is bounded by the cluster's convergence, not by a
-    /// timeout (see [`timeout`](field@Self::timeout)).
+    /// With `false`, construction succeeds in every case and the tend keeps
+    /// trying in the background. A command issued before the cluster is
+    /// routable fails with `InvalidNamespace` ("partition map empty"). Use this
+    /// for a long-lived process that must start before its database is up and
+    /// can accept early failures.
+    ///
+    /// This flag decides whether construction fails, not how long it waits.
+    /// The convergence of the cluster bounds the wait, not a timeout (see
+    /// [`timeout`](field@Self::timeout)).
     ///
     /// Default: `true`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub fail_if_not_connected: bool,
 
-    /// Threshold at which the buffer attached to the connection will be shrunk by deallocating
-    /// memory instead of just resetting the size of the underlying vec.
-    /// Should be set to a value that covers as large a percentile of payload sizes as possible,
-    /// while also being small enough not to occupy a significant amount of memory for the life
-    /// of the connection pool.
+    /// Size above which the client frees the memory of a connection buffer
+    /// after use, instead of only resetting its length. Set it to cover as
+    /// large a share of the payload sizes as possible, but small enough that
+    /// the buffers do not hold much memory for the life of the connection
+    /// pool.
+    ///
+    /// With [`use_buffer_pool`](Self::use_buffer_pool) on, a connection grows
+    /// its own buffer only up to this size, and a larger command takes a
+    /// buffer from the pool. A connection always keeps up to 1024 bytes,
+    /// also when this value is smaller.
+    ///
+    /// Default: 65536 (64 KiB)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub buffer_reclaim_threshold: usize,
 
-    /// Use a tiered buffer pool for connection buffers that grow beyond
-    /// `buffer_reclaim_threshold`. Instead of freeing an oversized buffer
-    /// (and re-allocating on the next large command), the connection
-    /// returns it to a bounded pool of power-of-two size classes shared
-    /// by all of this client's connections, and checks buffers out of
-    /// that pool when a command needs one. Each client (cluster) owns its
-    /// own dedicated pool, sized by the `buffer_pool_*` fields below and
-    /// freed when the client is dropped. Pooled buffers that go unused
-    /// are aged out within about a minute (a victim-cache scheme driven
-    /// by the cluster tend loop). Set to `false` to restore the previous
-    /// allocate/`shrink_to_fit` behavior.
+    /// Uses a tiered buffer pool for connection buffers that grow past
+    /// [`buffer_reclaim_threshold`](Self::buffer_reclaim_threshold). A
+    /// connection does not free such a buffer and allocate again for the next
+    /// large command. It returns the buffer to a bounded pool of power-of-two
+    /// size classes, shared by all connections of this client, and takes a
+    /// buffer from that pool when a command needs one. Each client has its own
+    /// pool, sized by the `buffer_pool_*` fields, and frees it when the client
+    /// is dropped. The tend removes pooled buffers that stay unused for about
+    /// a minute. Set to `false` to allocate a large buffer for each large
+    /// command and free it afterwards.
     ///
     /// Default: true
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub use_buffer_pool: bool,
 
-    /// Smallest buffer kept by this client's tiered buffer pool. Must be
-    /// a power of two, at least 1024.
+    /// Smallest buffer that the buffer pool of this client keeps. Must be a
+    /// power of two, at least 1024.
     ///
     /// Default: 8192 (8 KiB)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub buffer_pool_min_size: usize,
 
-    /// Largest buffer kept by this client's tiered buffer pool; larger
-    /// buffers are allocated fresh and never retained. Must be a power of
-    /// two, >= `buffer_pool_min_size`.
+    /// Largest buffer that the buffer pool of this client keeps. The client
+    /// allocates a larger buffer fresh and never keeps it. Must be a power of
+    /// two, at least `buffer_pool_min_size`.
     ///
     /// Default: 1048576 (1 MiB)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub buffer_pool_max_size: usize,
 
-    /// Retention budget per pool tier, in bytes: each power-of-two size
-    /// class keeps at most `buffer_pool_tier_bytes / tier_size` buffers
-    /// (clamped to between 2 and 64). Bounds the pool's worst-case
-    /// footprint deterministically.
+    /// Memory budget for each pool tier, in bytes. Each power-of-two size class
+    /// keeps at most `buffer_pool_tier_bytes / tier_size` buffers, clamped to
+    /// between 2 and 64. This bounds the memory that the pool can hold. Must
+    /// be greater than 0.
     ///
     /// Default: 4194304 (4 MiB per tier)
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub buffer_pool_tier_bytes: usize,
 
-    /// Interval in milliseconds between cluster tends by the maintenance task.
-    /// Minimum allowed value is [`TEND_INTERVAL_MIN_MS`] (250 ms); a smaller value is
-    /// rejected when the client is created.
+    /// Interval in milliseconds between cluster tends. The minimum is
+    /// [`TEND_INTERVAL_MIN_MS`] (250 ms). Client construction rejects a smaller
+    /// value.
     ///
     /// Default: 1000
     pub tend_interval: u32,
 
-    /// Interval in milliseconds between dynamic-configuration reloads by the
-    /// config watcher (see the `dynamic-config` feature). Sourced from the
-    /// `static.client.config_interval` key (expressed in **seconds** in the
-    /// config file). Effective minimum is 1000 ms. Has no effect unless a
-    /// dynamic-config provider is active.
+    /// Interval in milliseconds between reloads of the dynamic configuration
+    /// by the config watcher (see the `dynamic-config` feature). The
+    /// `static.client.config_interval` key sets it, in **seconds** in the
+    /// configuration file. The effective minimum is 1000 ms. It has no effect
+    /// unless a dynamic-config provider is active.
     ///
     /// Default: 1000
     #[cfg_attr(
@@ -489,24 +520,24 @@ pub struct ClientPolicy {
     )]
     pub config_interval: u32,
 
-    /// A IP translation table is used in cases where different clients
-    /// use different server IP addresses. This may be necessary when
-    /// using clients from both inside and outside a local area
-    /// network. Default is no translation.
-    /// The key is the IP address returned from friend info requests to other servers.
-    /// The value is the real IP address used to connect to the server.
+    /// IP translation table, for a client that reaches the servers by other IP
+    /// addresses than the servers advertise. This can be necessary for clients
+    /// inside and outside a local area network. The key is the IP address that
+    /// a server advertises. The value is the IP address that the client
+    /// connects to. Default: `None`, no translation.
     ///
     /// This is the table of the default
-    /// [`StaticMapAddressTranslator`](crate::discovery::StaticMapAddressTranslator);
-    /// it is ignored when [`address_translator`](Self::address_translator) is
-    /// set. YAML key: `static.client.ip_map`.
+    /// [`StaticMapAddressTranslator`](crate::discovery::StaticMapAddressTranslator).
+    /// The client ignores it when
+    /// [`address_translator`](Self::address_translator) is set. YAML key:
+    /// `static.client.ip_map`.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub ip_map: Option<HashMap<String, String>>,
 
-    /// Source of the seed hosts used to discover the cluster. When set, its
-    /// hosts are combined with the seed hosts passed to the client
-    /// constructor according to
-    /// [`discovery_merge_policy`](Self::discovery_merge_policy). See the
+    /// Source of the seed hosts used to discover the cluster. When set, the
+    /// client combines its hosts with the seed hosts passed to the client
+    /// constructor, as
+    /// [`discovery_merge_policy`](Self::discovery_merge_policy) sets. See the
     /// [`discovery`](crate::discovery) module.
     ///
     /// Default: `None`, a
@@ -516,16 +547,17 @@ pub struct ClientPolicy {
     /// YAML key: `static.client.discovery.provider` (`static`, `dns`,
     /// `aws-tags` or a name registered with
     /// [`register_seed_candidate_provider`](Self::register_seed_candidate_provider)).
-    /// A provider built from YAML is built once, at client construction, and
-    /// kept when the file is reloaded.
+    /// The client builds a provider from YAML once, at client construction, and
+    /// keeps it when the file is reloaded.
     ///
-    /// [`SeedCandidateProvider::close`] is called on the provider once after
-    /// [`Client::close`](crate::Client::close).
+    /// The client calls [`SeedCandidateProvider::close`] on the provider once
+    /// after [`Client::close`](crate::Client::close).
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub seed_candidate_provider: Option<Arc<dyn SeedCandidateProvider>>,
 
-    /// Translator applied to every server-advertised address before the
-    /// client connects to it. When set, [`ip_map`](Self::ip_map) is ignored.
+    /// Translator that the client applies to every address a server
+    /// advertises, before it connects to the address. When set, the client
+    /// ignores [`ip_map`](Self::ip_map).
     /// Built-in translators: `static-map`
     /// ([`StaticMapAddressTranslator`](crate::discovery::StaticMapAddressTranslator)),
     /// `port-map`
@@ -542,15 +574,16 @@ pub struct ClientPolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub address_translator: Option<Arc<dyn AddressTranslator>>,
 
-    /// Action taken when the address translator has no mapping for a
-    /// server-advertised endpoint. Applies to every translator, including the
-    /// default built from [`ip_map`](Self::ip_map):
+    /// What the client does when the address translator has no mapping for an
+    /// advertised endpoint. This applies to every translator, including the
+    /// default built from [`ip_map`](Self::ip_map).
     /// [`PassThrough`](TranslationMissMode::PassThrough) connects to the
-    /// advertised endpoint unchanged; [`Strict`](TranslationMissMode::Strict)
-    /// does not connect and does not create a node for it, failing the miss
-    /// with [`ErrorKind::TranslationMiss`](crate::ErrorKind::TranslationMiss)
-    /// (a missed peer is logged at warning level and retried on the next
-    /// tend).
+    /// advertised endpoint unchanged. [`Strict`](TranslationMissMode::Strict)
+    /// does not connect and creates no node for the endpoint. The miss fails
+    /// with [`ErrorKind::TranslationMiss`](crate::ErrorKind::TranslationMiss).
+    /// The client logs a missed peer as a warning and tries it again on the
+    /// next tend. `Strict` applies to the seeds too: see
+    /// [`TranslationMissMode::Strict`].
     ///
     /// Default: [`TranslationMissMode::PassThrough`]. YAML key:
     /// `static.client.translation.on_miss`.
@@ -563,13 +596,12 @@ pub struct ClientPolicy {
     /// [`needs_periodic_refresh`](SeedCandidateProvider::needs_periodic_refresh)
     /// returns `true`: on a background task of the client
     /// ([`Thread`](DiscoveryExecutionMode::Thread)), or on the cluster tend
-    /// task ([`Tend`](DiscoveryExecutionMode::Tend)). In tend mode the
+    /// task ([`Tend`](DiscoveryExecutionMode::Tend)). In tend mode, the
     /// provider must return `true` from
-    /// [`supports_deadline`](SeedCandidateProvider::supports_deadline);
-    /// otherwise client construction fails. The `aws-tags` provider runs in
-    /// thread mode only. A provider that needs no periodic refresh is called
-    /// once, in the client constructor, and no task is started in either
-    /// mode.
+    /// [`supports_deadline`](SeedCandidateProvider::supports_deadline), or
+    /// client construction fails. The `aws-tags` provider runs in thread mode
+    /// only. The client calls a provider that needs no periodic refresh once,
+    /// in the client constructor, and starts no task in either mode.
     ///
     /// Default: [`DiscoveryExecutionMode::Thread`]. YAML key:
     /// `static.client.discovery.execution_mode`.
@@ -578,35 +610,35 @@ pub struct ClientPolicy {
 
     /// Interval in milliseconds between periodic
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refreshes.
-    /// In thread mode the discovery task refreshes once per interval; in
-    /// tend mode the provider is called on the cluster tend task every
-    /// `discovery_refresh_interval / tend_interval` tend iterations. The
-    /// value must be greater or equal to
-    /// [`tend_interval`](Self::tend_interval); otherwise client construction
-    /// fails. No periodic refresh is scheduled when the provider does not
-    /// need it.
+    /// In thread mode, the discovery task refreshes once per interval. In tend
+    /// mode, the tend task calls the provider every
+    /// `discovery_refresh_interval / tend_interval` tends. The value must be
+    /// greater than or equal to [`tend_interval`](Self::tend_interval), or
+    /// client construction fails. The client schedules no periodic refresh
+    /// when the provider does not need it.
     ///
     /// Default: 30000. YAML key: `static.client.discovery.refresh_interval_ms`.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub discovery_refresh_interval: u32,
 
-    /// Time in milliseconds one
+    /// Time in milliseconds that one
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refresh is
-    /// expected to finish in, in
-    /// [thread mode](DiscoveryExecutionMode::Thread). Measured, not
-    /// enforced: a refresh that takes longer logs a warning and its result
-    /// is still applied, however often that happens. Two things do wait
-    /// this long and no longer: client construction for the first refresh
-    /// (it then goes on with the seeds the merge policy leaves, or fails
-    /// with [`ErrorKind::SeedDiscoveryFailed`](crate::ErrorKind::SeedDiscoveryFailed)
-    /// when none are left, and the refresh is applied when it returns), and
-    /// [`Client::close`](crate::Client::close) for a refresh in flight,
-    /// which is cancelled after that.
+    /// expected to take, in [thread mode](DiscoveryExecutionMode::Thread). The
+    /// client measures it but does not enforce it: a refresh that takes longer
+    /// logs a warning, and the client still applies its result, each time. Two
+    /// things wait this long and no longer:
+    ///
+    /// - Client construction waits for the first refresh. It then continues
+    ///   with the seeds that the merge policy leaves, or fails with
+    ///   [`ErrorKind::SeedDiscoveryFailed`](crate::ErrorKind::SeedDiscoveryFailed)
+    ///   when none are left. The client applies the refresh when it returns.
+    /// - [`Client::close`](crate::Client::close) waits for a refresh in flight,
+    ///   then cancels it.
     ///
     /// When the provider needs periodic refresh in thread mode, this value
-    /// must be greater than zero, and the timeout of a built-in provider
-    /// must not exceed it; otherwise client construction fails. Not used in
-    /// tend mode.
+    /// must be greater than zero, and the timeout of a built-in provider must
+    /// not exceed it. Otherwise client construction fails. Not used in tend
+    /// mode.
     ///
     /// Default: 10000. YAML key: `static.client.discovery.refresh_timeout_ms`.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
@@ -614,20 +646,20 @@ pub struct ClientPolicy {
 
     /// Deadline in milliseconds for one periodic
     /// [`seed_candidate_provider`](Self::seed_candidate_provider) refresh on
-    /// the tend task, in [tend mode](DiscoveryExecutionMode::Tend); not used
-    /// in thread mode. The deadline is measured, not enforced: a refresh
-    /// that runs past it is not cancelled and holds the tend until it
-    /// returns. A warning is logged and the overrun counted; the answer is
-    /// still published, and the last good seed list is kept only when the
-    /// refresh fails. After three consecutive overruns the provider is no
-    /// longer called from the tend for the life of the client instance and
-    /// the seed list it published last is kept. A new client instance starts
-    /// with no overruns.
+    /// the tend task, in [tend mode](DiscoveryExecutionMode::Tend). Not used in
+    /// thread mode. The client measures the deadline but does not enforce it:
+    /// it does not cancel a refresh that runs past the deadline, and the
+    /// refresh holds the tend until it returns. The client logs a warning,
+    /// counts the overrun and still publishes the answer. It keeps the last
+    /// good seed list only when the refresh fails. After three consecutive
+    /// overruns, the tend no longer calls the provider for the life of the
+    /// client instance, and the client keeps the seed list that the provider
+    /// published last. A new client instance starts with no overruns.
     ///
-    /// When the provider needs periodic refresh in tend mode, this value
-    /// must be greater than zero and less or equal to
+    /// When the provider needs periodic refresh in tend mode, this value must
+    /// be greater than zero and at most
     /// [`tend_interval`](Self::tend_interval) / 2, and the timeout of a
-    /// built-in provider must not exceed it; otherwise client construction
+    /// built-in provider must not exceed it. Otherwise client construction
     /// fails.
     ///
     /// Default: 100. YAML key:
@@ -635,12 +667,12 @@ pub struct ClientPolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub discovery_tend_refresh_deadline: u32,
 
-    /// How the seed hosts passed to the client constructor (static seeds) and
-    /// the hosts returned by
-    /// [`seed_candidate_provider`](Self::seed_candidate_provider) (discovered
-    /// seeds) are combined into the seed list. The seed list is used at
-    /// cluster initialization and whenever the client re-seeds because no
-    /// node is active; it is rebuilt only when the provider is called. See
+    /// How the client combines the seed hosts passed to the client constructor
+    /// (static seeds) and the hosts that
+    /// [`seed_candidate_provider`](Self::seed_candidate_provider) returns
+    /// (discovered seeds) into the seed list. The client uses the seed list at
+    /// cluster initialization and each time it seeds again because no node is
+    /// active. It rebuilds the list only when it calls the provider. See
     /// [`SeedMergePolicy`].
     ///
     /// Default: [`SeedMergePolicy::Merge`]. YAML key:
@@ -648,8 +680,8 @@ pub struct ClientPolicy {
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub discovery_merge_policy: SeedMergePolicy,
 
-    /// The seed candidate provider and address translator factories a YAML
-    /// configuration file can select by name; see
+    /// The seed candidate provider and address translator factories that a
+    /// YAML configuration file can select by name. See
     /// [`register_seed_candidate_provider`](Self::register_seed_candidate_provider)
     /// and
     /// [`register_address_translator`](Self::register_address_translator).
@@ -657,98 +689,108 @@ pub struct ClientPolicy {
     #[config(skip)]
     pub discovery_registry: DiscoveryRegistry,
 
-    /// `UseServicesAlternate` determines if the client should use "services-alternate"
-    /// instead of "services" in info request during cluster tending.
-    /// "services-alternate" returns server configured external IP addresses that client
-    /// uses to talk to nodes. "services-alternate" can be used in place of
-    /// providing a client "ipMap".
-    /// This feature is recommended instead of using the client-side `IpMap` above.
+    /// Whether the client uses the alternate addresses that the servers
+    /// advertise, instead of the standard ones. The alternate addresses are
+    /// the external addresses that the server configuration sets
+    /// (`alternate-access-address`). Prefer this to a client-side
+    /// [`ip_map`](Self::ip_map).
     ///
-    /// "services-alternate" is available with Aerospike Server versions >= 3.7.1.
+    /// The client expects every node to advertise an alternate address. A seed
+    /// without one, whose standard peers list names other nodes, fails
+    /// construction with
+    /// [`ErrorKind::AlternateAddressMissing`](crate::ErrorKind::AlternateAddressMissing).
+    /// The client could not reach its peers, and no peer would name it, so the
+    /// client would see a one-node cluster that looks healthy. The client
+    /// connects a seed without one and without peers, with a warning: it
+    /// reaches the node by its seed address and seeds again when the node is
+    /// gone. It logs an error once if peers appear later. The client does not
+    /// connect a peer without an alternate address, and logs a warning.
     ///
-    /// Every node is expected to advertise an alternate address. A seed
-    /// without one whose standard peers list names other nodes fails
-    /// construction with [`ErrorKind::AlternateAddressMissing`](crate::ErrorKind::AlternateAddressMissing):
-    /// its peers could not be reached, and no peer would ever name it, so
-    /// the client would see a one-node cluster that looks healthy. A seed
-    /// without one and without peers is connected, with a warning, since it
-    /// is reached by its seed address and re-seeded when it is gone; an
-    /// error is logged once if peers appear later. A peer without an
-    /// alternate address is logged at error level and not connected.
+    /// Default: `false`
     #[cfg_attr(feature = "dynamic-config", config(rename = "use_service_alternate"))]
     pub use_services_alternate: bool,
 
-    /// Expected cluster name. If not `None`, server nodes must return this cluster name in order
-    /// to join the client's view of the cluster. Should only be set when connecting to servers
-    /// that support the "cluster-name" info command.
+    /// Expected cluster name. When set, a node must report this cluster name
+    /// to join the cluster view of the client. Set it only for servers that
+    /// support the `cluster-name` info command.
     ///
-    /// This is a *validation* knob only. The name the servers actually report
-    /// is discovered on every tend regardless of this setting and is available
-    /// through `Client::server_cluster_name`.
+    /// This setting only validates. The client reads the name that the servers
+    /// report on every tend, with or without this setting. See
+    /// `Client::server_cluster_name`.
+    ///
+    /// Default: `None`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub cluster_name: Option<String>,
 
-    /// Mark this client as belonging to a rack, and track server rack data. This field is useful when directing read commands to
-    /// the server node that contains the key and exists on the same rack as the client.
-    /// This serves to lower cloud provider costs when nodes are distributed across different
-    /// racks/data centers.
+    /// The racks that this client prefers. This field is also the switch for
+    /// rack awareness. With rack awareness, a read can go to the node that
+    /// holds the key and is on the same rack as the client. This lowers cloud
+    /// provider costs when the nodes are spread over racks or data centers.
     ///
-    /// Racks are tried in **preference order**: node selection scans the
-    /// replicas for a node on the first rack in the list, then the second,
-    /// and so on, before falling back to any other active node.
+    /// The client tries the racks in **preference order**. Node selection
+    /// looks among the replicas for a node on the first rack in the list, then
+    /// on the second, and so on. After that it uses any other active node.
     ///
-    /// Replica.PreferRack and server rack configuration must
-    /// also be set to enable this functionality.
+    /// Rack awareness also needs `Replica::PreferRack` on the policy of the
+    /// command, and a rack configuration on the server.
     ///
-    /// This one field carries both the switch and the preference list, so
-    /// `None` is how rack awareness is turned off. **`Some(vec![])` is
-    /// rejected** by validation.
+    /// `None` (the default) turns rack awareness off. Client construction
+    /// rejects `Some(vec![])`.
     pub rack_ids: Option<Vec<usize>>,
 
-    /// Application id is used to identify an application so that client operations can be correlated
-    /// with server side metrics.
+    /// Identifies the application, so that the server can correlate the
+    /// operations of the client with its own metrics. When this is `None` or
+    /// empty, the client sends the user name of the
+    /// [`auth_mode`](Self::auth_mode), or `not-set` when there is none.
     #[cfg_attr(feature = "dynamic-config", config(rename = "app_id"))]
     pub application_id: Option<String>,
 
-    /// Override the `client_id` in the `user_agent_id` payload sent to each node on connection
-    /// validation. When `Some(client_id)`, `client_id` is used verbatim as the
-    /// `user-agent-set:value=1,{client_id},{app_id}…` argument (still base64-encoded by the
-    /// client before transmission). When `None`, the client falls back to
-    /// the default `"rust-<version>"` format.
-    /// This is meant to be used in clients that are using the rust client internally,
-    /// and should not be used by third-party users.
+    /// Replaces the client id in the `user-agent-set` payload that the client
+    /// sends to each node. The payload is `1,{client_id},{app_id}`, which the
+    /// client encodes in base64. With `None` (the default), the client id is
+    /// `rust-<version>`.
+    ///
+    /// This is for products that embed the Rust client. Other users leave it
+    /// unset.
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub custom_client_id: Option<String>,
 
-    /// Maximum number of errors (network errors + server-side `TIMEOUT`,
-    /// `DEVICE_OVERLOAD`, `KEY_BUSY`) tolerated against a single node
-    /// within one `error_rate_window`. Once the count exceeds this
-    /// threshold the client trips a per-node circuit breaker and rejects
-    /// further commands targeted at that node with `ResultCode::MaxErrorRate`
-    /// until the next reset. Set to `0` to disable the breaker entirely.
-    /// Defaults to 100.
+    /// Maximum number of errors that the client accepts from one node within
+    /// one [`error_rate_window`](Self::error_rate_window). Network errors
+    /// count, and so do the server results `TIMEOUT`, `DEVICE_OVERLOAD` and
+    /// `KEY_BUSY`. When the count exceeds this value, the client refuses
+    /// further commands to that node with
+    /// [`ErrorKind::MaxErrorRate`](crate::ErrorKind::MaxErrorRate) until the
+    /// next reset. `0` disables this circuit breaker.
+    ///
+    /// Default: 100
     pub max_error_rate: usize,
 
-    /// Number of cluster tend iterations after which each node's error
-    /// counter is reset. Smaller values make the breaker more aggressive
-    /// (tighter recovery), larger values make it more lenient. Defaults
-    /// to 1.
+    /// Number of cluster tends after which the client resets the error count
+    /// of each node. A smaller window resets the count more often. With `0`,
+    /// the client never resets the count.
+    ///
+    /// Default: 1
     pub error_rate_window: usize,
 
-    /// Restrict the cluster view to the seed addresses. When `true`:
+    /// Restricts the cluster view to the seed addresses. When `true`:
     ///
-    /// - Peer discovery is disabled — nodes returned by `peers` info
-    ///   commands are ignored, even if other seeds advertise them.
-    /// - Seed nodes are retained across connection failures (the tend
-    ///   loop will not remove unresponsive seeds, and will re-seed
-    ///   whenever the live node count drops below the seed count).
-    /// - Load-balancer detection on seed validation is skipped — the
-    ///   client treats the seed address as the canonical service
-    ///   endpoint instead of resolving it to a backend node.
+    /// - The client does not discover peers. It ignores the nodes that the
+    ///   `peers` info commands return, also when other seeds advertise them.
+    /// - The client keeps the seed nodes across connection failures. The tend
+    ///   does not remove a seed that does not respond, and it seeds again when
+    ///   the number of live nodes is below the number of seeds. The cluster
+    ///   holds at most one node per seed. When a seed address starts to answer
+    ///   as another node, the client removes the old node and validates the
+    ///   address again on the next tend.
+    /// - The client skips load-balancer detection when it validates a seed. It
+    ///   uses the seed address as the service endpoint and does not resolve it
+    ///   to a backend node.
     ///
-    /// Useful when the client sits behind a fixed VIP / proxy that
-    /// fronts the cluster, or in tests that pin to a known seed list.
-    /// Defaults to `false`.
+    /// Use this when the client is behind a fixed VIP or proxy in front of the
+    /// cluster, or in tests that use a fixed seed list.
+    ///
+    /// Default: `false`
     #[cfg_attr(feature = "dynamic-config", config(skip))]
     pub seed_only_cluster: bool,
 }
@@ -1104,7 +1146,8 @@ impl ClientPolicy {
         }
     }
 
-    /// Set username and password to use when authenticating to the cluster.
+    /// Sets the authentication mode, with the user name and password it
+    /// carries.
     pub fn set_auth_mode(&mut self, auth_mode: AuthMode) {
         self.auth_mode = auth_mode;
     }

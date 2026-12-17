@@ -18,18 +18,19 @@ use crate::value::Value;
 use serde::Serialize;
 use std::convert::From;
 
-/// Container object for a record bin, comprising a name and a value.
+/// A record bin: a name and a value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bin {
-    /// Bin name
+    /// Bin name. At most 15 bytes: the client refuses a longer name with
+    /// `InvalidArgument` before it sends the command.
     pub name: String,
 
-    /// Bin value
+    /// Bin value.
     pub value: Value,
 }
 
 impl Bin {
-    /// Construct a new bin given a name and a value.
+    /// Constructs a bin from a name and a value.
     pub fn new(name: impl Into<String>, val: Value) -> Self {
         Bin {
             name: name.into(),
@@ -44,7 +45,7 @@ impl AsRef<Bin> for Bin {
     }
 }
 
-/// Construct a new bin from a name and an optional value (defaults to the empty value `nil`).
+/// Constructs a bin from a name and a value. `None` gives the empty value `nil`.
 #[macro_export]
 macro_rules! as_bin {
     ($bin_name:expr, None) => {{
@@ -55,7 +56,7 @@ macro_rules! as_bin {
     }};
 }
 
-/// Specify which, if any, bins to return in read operations.
+/// Selects the bins that a read returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serialization", derive(Serialize))]
 pub enum Bins {
@@ -65,17 +66,17 @@ pub enum Bins {
     /// Read the record header (generation, expiration) only.
     None,
 
-    /// Read specified bin names only.
+    /// Read only the bins with these names.
     Some(Vec<String>),
 }
 
 impl Bins {
-    /// Returns `true` if the bins selector is an `All` value.
+    /// Returns `true` if the selector is `All`.
     pub const fn is_all(&self) -> bool {
         matches!(*self, Bins::All)
     }
 
-    /// Returns `true` if the bins selector is a `None` value.
+    /// Returns `true` if the selector is `None`.
     pub const fn is_none(&self) -> bool {
         matches!(*self, Bins::None)
     }

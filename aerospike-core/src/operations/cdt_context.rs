@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Operation Context for nested Operations
+//! Operation context for operations on nested lists and maps.
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
 use crate::commands::buffer::Buffer;
@@ -45,11 +45,11 @@ pub(crate) enum CtxType {
 /// `CTX_EXP = 0x04` to produce the `0x204` context-tag value.
 const CTX_AND_BIT: u16 = 0x200;
 
-/// `CdtContext` defines Nested CDT context. Identifies the location of nested list/map to apply the operation.
+/// One level of a nested CDT context: it identifies the nested list or map
+/// that an operation applies to.
 ///
-/// for the current level.
-/// An array of CTX identifies location of the list/map on multiple
-/// levels on nesting.
+/// An array of contexts identifies a list or map that is nested several
+/// levels deep, one entry for each level.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CdtContext {
     /// Context Type — full encoded tag including any high-bit flags
@@ -69,8 +69,8 @@ pub struct CdtContext {
     pub(crate) expression: Option<Expression>,
 }
 
-/// Packs a context array to the byte stream that [`to_base64`] encodes;
-/// the inverse of [`ctx_from_bytes`].
+/// Packs a context array to the byte stream that [`to_base64`] encodes.
+/// The inverse of [`ctx_from_bytes`].
 pub fn to_bytes(ctx: &[CdtContext]) -> Result<Vec<u8>> {
     let size = pack_ctx_for_index(&mut None, ctx)?;
     let mut buf = Buffer::new(0);
@@ -79,25 +79,24 @@ pub fn to_bytes(ctx: &[CdtContext]) -> Result<Vec<u8>> {
     Ok(std::mem::take(&mut buf.data_buffer))
 }
 
-/// Converts a context array to base64 to be used in info commands.
+/// Converts a context array to base64, for use in info commands.
 pub fn to_base64(ctx: &[CdtContext]) -> Result<String> {
     Ok(BASE64.encode(to_bytes(ctx)?))
 }
 
-/// Restore a context array from the byte stream emitted by [`to_base64`]
-/// (after base64-decode) or any other source that produced the same
-/// CTX wire layout.
+/// Restores a context array from the byte stream that [`to_bytes`] gives, or
+/// from any source with the same context wire layout.
 ///
-/// Expression-form entries (e.g. created via [`ctx_all_children`],
-/// [`ctx_all_children_with_filter`], or [`ctx_and_filter`]) are restored
-/// with their raw packed bytes preserved — the expression tree itself is
-/// *not* reconstructed structurally. That's enough to round-trip the CTX
-/// (re-packing the restored CTX produces the same bytes), but reading the
-/// inner expression as Rust types requires the original
-/// [`Expression`] builder.
+/// An entry that holds an expression (from [`ctx_all_children`],
+/// [`ctx_all_children_with_filter`] or [`ctx_and_filter`]) keeps its packed
+/// bytes. The function does not rebuild the expression tree. The restored
+/// context therefore packs to the same bytes, but the caller cannot read
+/// the expression as an [`Expression`] tree.
 ///
 /// # Errors
-/// - `BadResponse` on a malformed array header / odd-length entry list.
+///
+/// `BadResponse` when the array header is malformed, when the entry list has
+/// an odd length, or when an entry does not decode.
 pub fn ctx_from_bytes(bytes: &[u8]) -> Result<Vec<CdtContext>> {
     let mut buf = Buffer::new(0);
     buf.data_buffer = bytes.to_vec();
@@ -148,8 +147,13 @@ pub fn ctx_from_bytes(bytes: &[u8]) -> Result<Vec<CdtContext>> {
     Ok(out)
 }
 
-/// Restore a context array from a base64-encoded byte stream — the
-/// reverse of [`to_base64`].
+/// Restores a context array from a base64 string. The inverse of
+/// [`to_base64`].
+///
+/// # Errors
+///
+/// `BadResponse` when the string is not valid base64, and in the cases of
+/// [`ctx_from_bytes`].
 pub fn ctx_from_base64(b64: &str) -> Result<Vec<CdtContext>> {
     let bytes = BASE64
         .decode(b64)
@@ -225,10 +229,11 @@ fn read_msgpack_bin(buf: &mut Buffer) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Defines Lookup list by index offset.
+/// Looks up a list by index offset.
 ///
-/// If the index is negative, the resolved index starts backwards from end of list.
-/// If an index is out of bounds, a parameter error will be returned.
+/// A negative index counts backwards from the end of the list.
+/// An index that is out of bounds fails with
+/// [`ResultCode::OpNotApplicable`](crate::ResultCode::OpNotApplicable).
 /// Examples:
 /// 0: First item.
 /// 4: Fifth item.
@@ -243,7 +248,8 @@ pub const fn ctx_list_index(index: i64) -> CdtContext {
     }
 }
 
-/// list with given type at index offset, given an order and pad.
+/// Looks up a list by index offset, with the create flags for the given list
+/// order and pad.
 pub const fn ctx_list_index_create(index: i64, order: ListOrderType, pad: bool) -> CdtContext {
     CdtContext {
         id: CtxType::ListIndex as u16,
@@ -253,7 +259,7 @@ pub const fn ctx_list_index_create(index: i64, order: ListOrderType, pad: bool) 
     }
 }
 
-/// Defines Lookup list by rank.
+/// Looks up a list by rank.
 /// 0 = smallest value
 /// N = Nth smallest value
 /// -1 = largest value
@@ -266,7 +272,7 @@ pub const fn ctx_list_rank(rank: i64) -> CdtContext {
     }
 }
 
-/// Defines Lookup list by value.
+/// Looks up a list by value.
 pub const fn ctx_list_value(key: Value) -> CdtContext {
     CdtContext {
         id: CtxType::ListValue as u16,
@@ -275,17 +281,16 @@ pub const fn ctx_list_value(key: Value) -> CdtContext {
         expression: None,
     }
 }
-/// Defines Lookup map by index offset.
+/// Looks up a map by index offset.
 ///
-/// If the index is negative, the resolved index starts backwards from end of map.
-/// If an index is out of bounds, a parameter error will be returned.
+/// A negative index counts backwards from the end of the map.
+/// An index that is out of bounds fails with
+/// [`ResultCode::OpNotApplicable`](crate::ResultCode::OpNotApplicable).
 /// Examples:
 /// 0: First item.
 /// 4: Fifth item.
 /// -1: Last item.
 /// -3: Third to last item.
-///
-/// Takes an integer position, not an arbitrary `Value`.
 pub const fn ctx_map_index(index: i64) -> CdtContext {
     CdtContext {
         id: CtxType::MapIndex as u16,
@@ -295,7 +300,7 @@ pub const fn ctx_map_index(index: i64) -> CdtContext {
     }
 }
 
-/// Defines Lookup map by rank.
+/// Looks up a map by rank.
 /// 0 = smallest value
 /// N = Nth smallest value
 /// -1 = largest value
@@ -308,7 +313,7 @@ pub const fn ctx_map_rank(rank: i64) -> CdtContext {
     }
 }
 
-/// Defines Lookup map by key.
+/// Looks up a map by key.
 pub const fn ctx_map_key(key: Value) -> CdtContext {
     CdtContext {
         id: CtxType::MapKey as u16,
@@ -318,7 +323,7 @@ pub const fn ctx_map_key(key: Value) -> CdtContext {
     }
 }
 
-/// Creates map with given type at map key.
+/// Looks up a map by key, with the create flag for the given map order.
 pub const fn ctx_map_key_create(key: Value, order: MapOrder) -> CdtContext {
     CdtContext {
         id: CtxType::MapKey as u16,
@@ -328,7 +333,7 @@ pub const fn ctx_map_key_create(key: Value, order: MapOrder) -> CdtContext {
     }
 }
 
-/// Defines Lookup map by value.
+/// Looks up a map by value.
 pub const fn ctx_map_value(key: Value) -> CdtContext {
     CdtContext {
         id: CtxType::MapValue as u16,
@@ -338,12 +343,11 @@ pub const fn ctx_map_value(key: Value) -> CdtContext {
     }
 }
 
-/// Creates a `CdtContext` for all children of the current collection that match the given
-/// filter expression. Requires Aerospike Server version >= 8.1.1.
+/// Selects the children of the current collection that match the filter
+/// expression. Needs Aerospike server 8.1.1 or later.
 ///
-/// # Errors
-///
-/// Returns an error if the expression cannot be packed.
+/// The client packs the expression when it builds the command. An expression
+/// that does not pack fails the command, not this function.
 pub const fn ctx_all_children_with_filter(exp: Expression) -> CdtContext {
     CdtContext {
         id: CtxType::Expression as u16,
@@ -353,11 +357,10 @@ pub const fn ctx_all_children_with_filter(exp: Expression) -> CdtContext {
     }
 }
 
-/// Select map entries whose keys are contained in the provided list.
+/// Selects the map entries whose keys are in the given list.
 ///
-/// Combine with [`ctx_and_filter`] to apply additional per-entry
-/// filtering on the selected keys.
-/// Requires Aerospike Server version >= 8.1.2.
+/// Add [`ctx_and_filter`] after it to filter the selected entries further.
+/// Needs Aerospike server 8.1.2 or later.
 ///
 /// # Examples
 /// ```rust
@@ -381,21 +384,19 @@ where
     }
 }
 
-/// Apply an additional expression filter at the current context level.
+/// Adds an expression filter at the current context level.
 ///
-/// Creates an AND filter combined with the preceding CTX entry. Entries
-/// must satisfy *both* the preceding context and this filter expression
-/// to be included.
-/// Requires Aerospike Server version >= 8.1.2.
+/// The filter is an AND with the context entry before it: the server selects
+/// an entry only when it matches both that context entry and this expression.
+/// Needs Aerospike server 8.1.2 or later.
 ///
 /// # Restrictions
 ///
-/// - Only one `and_filter` is allowed per context level. Combine multiple
-///   conditions inside the expression using boolean ops instead of
-///   chaining multiple `and_filter` entries.
-/// - The preceding CTX entry must not itself be an expression
-///   (`ctx_all_children` / `ctx_all_children_with_filter`).
-/// - `and_filter` cannot be the first entry in the chain.
+/// - A context level takes one `and_filter` only. To test several
+///   conditions, combine them in one expression with boolean operators.
+/// - The context entry before it must not be an expression
+///   (`ctx_all_children` or `ctx_all_children_with_filter`).
+/// - `and_filter` cannot be the first entry of the context array.
 pub const fn ctx_and_filter(exp: Expression) -> CdtContext {
     CdtContext {
         // CTX_AND | CTX_EXP = 0x200 | 0x04 = 0x204
@@ -406,8 +407,8 @@ pub const fn ctx_and_filter(exp: Expression) -> CdtContext {
     }
 }
 
-/// Selects all children (elements/entries) of the current collection context.
-/// Requires Aerospike Server version >= 8.1.1.
+/// Selects all children (list elements or map entries) of the current collection.
+/// Needs Aerospike server 8.1.1 or later.
 pub fn ctx_all_children() -> CdtContext {
     CdtContext {
         id: CtxType::Expression as u16,
@@ -419,13 +420,12 @@ pub fn ctx_all_children() -> CdtContext {
 
 // ===== Fluent path builder =================================================
 
-/// Fluent builder for CDT context paths. Chains [`CdtContext`] entries
-/// that target progressively-deeper levels of a nested list/map structure.
+/// Builder for CDT context paths. It chains [`CdtContext`] entries, each one
+/// level deeper in a nested list or map.
 ///
-/// `Path` is a strict superset of the standalone `ctx_*` factories — every
-/// step has a method on `Path` that delegates to the corresponding free
-/// function. The builder form is just easier to read for paths longer than
-/// a couple of steps.
+/// Each `ctx_*` function has a method on `Path` that appends its entry. The
+/// builder is easier to read than a context array for a path of more than
+/// two steps.
 ///
 /// # Examples
 ///
@@ -433,7 +433,7 @@ pub fn ctx_all_children() -> CdtContext {
 /// use aerospike::operations::cdt_context::Path;
 /// use aerospike::operations::path::{select_by_path, SelectFlag};
 ///
-/// // Equivalent of:  bin["book"].each.where(price > 10)
+/// // The "price" of every item under "book".
 /// let path = Path::new()
 ///     .map_key("book")
 ///     .all_children()
@@ -448,7 +448,7 @@ pub struct Path {
 }
 
 impl Path {
-    /// Start a new (empty) path.
+    /// Starts a new, empty path.
     pub fn new() -> Self {
         Self::default()
     }
@@ -495,9 +495,8 @@ impl Path {
         self
     }
 
-    /// Append [`ctx_map_key`]. Accepts anything that converts to a
-    /// [`Value`] so callers can write `.map_key("name")` or
-    /// `.map_key(42_i64)` directly.
+    /// Append [`ctx_map_key`]. The key is anything that converts to a
+    /// [`Value`]: `.map_key("name")` or `.map_key(42_i64)`.
     #[must_use]
     pub fn map_key<K: Into<Value>>(mut self, key: K) -> Self {
         self.entries.push(ctx_map_key(key.into()));
@@ -519,7 +518,7 @@ impl Path {
     }
 
     /// Append [`ctx_map_keys_in`].
-    /// Requires Aerospike Server version >= 8.1.2.
+    /// Needs Aerospike server 8.1.2 or later.
     #[must_use]
     pub fn map_keys_in<I, V>(mut self, keys: I) -> Self
     where
@@ -551,42 +550,41 @@ impl Path {
         self
     }
 
-    /// Append a pre-built [`CdtContext`] (escape hatch for entries that
-    /// don't have a dedicated builder method, e.g. results of
-    /// [`ctx_from_bytes`]).
+    /// Append a [`CdtContext`] that is already built. Use it for an entry
+    /// that has no builder method, such as a result of [`ctx_from_bytes`].
     #[must_use]
     pub fn push(mut self, ctx: CdtContext) -> Self {
         self.entries.push(ctx);
         self
     }
 
-    /// Append every entry from another path. Useful for composing reusable
-    /// path fragments.
+    /// Append every entry of another path. Use it to build a path from
+    /// parts.
     #[must_use]
     pub fn extend<I: IntoIterator<Item = CdtContext>>(mut self, other: I) -> Self {
         self.entries.extend(other);
         self
     }
 
-    /// Number of path entries chained so far.
+    /// The number of entries in the path.
     pub const fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// `true` when no entries have been appended.
+    /// `true` when the path has no entries.
     pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// View of the path as a slice. Use this to pass into
+    /// The path as a slice. Pass it to
     /// [`select_by_path`](crate::operations::path::select_by_path) or
     /// [`modify_by_path`](crate::operations::path::modify_by_path) without
-    /// cloning the underlying vector.
+    /// a clone of the entries.
     pub fn as_slice(&self) -> &[CdtContext] {
         &self.entries
     }
 
-    /// Consume the builder and return the underlying entry vector.
+    /// Consumes the builder and returns its entries.
     pub fn build(self) -> Vec<CdtContext> {
         self.entries
     }
