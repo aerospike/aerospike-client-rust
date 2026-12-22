@@ -107,7 +107,7 @@ pub struct Node {
     address: String,
 
     connection_pool: ConnectionPool,
-    /// The client's one password hash, read when the tend connection logs
+    /// The client's one login, read when the tend connection logs
     /// in. The pool has the same one.
     password_hash: PasswordHash,
     /// Long-lived dedicated socket used by `tend()` and friends:

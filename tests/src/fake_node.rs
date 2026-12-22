@@ -16,9 +16,10 @@
 //! A fake node on the loopback, shared by the `*_steps` tests that need no
 //! Aerospike server.
 //!
-//! A [`Fake`] answers the tend from a table, and answers each command the way
-//! the test scripted: with a result code, by closing the connection, or not
-//! at all. It keeps what it received, for the test to check.
+//! A [`Fake`] answers the tend from a table, takes the logins of a client,
+//! and answers each command the way the test scripted: with a result code,
+//! by closing the connection, or not at all. It keeps what it received, for
+//! the test to check.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -304,6 +305,59 @@ fn kind_of(payload: &[u8]) -> &'static str {
     }
 }
 
+/// The admin command of a client that logs in with its password, and the one
+/// of a client that gives the session token an earlier login got it.
+pub(super) const LOGIN: u8 = 20;
+pub(super) const AUTHENTICATE: u8 = 0;
+
+/// An admin command as a fake received it: its id, and the id and the value
+/// of each field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Admin {
+    pub(super) command: u8,
+    pub(super) fields: Vec<(u8, String)>,
+}
+
+impl Admin {
+    /// Reads the message after its 8 bytes of protocol header, as the server
+    /// does: as many fields as it counts, which end where it ends.
+    fn read(payload: &[u8]) -> Admin {
+        let mut rest = &payload[16..];
+        let mut fields = Vec::new();
+        for _ in 0..payload[3] {
+            let size = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            fields.push((
+                rest[4],
+                String::from_utf8_lossy(&rest[5..4 + size]).into_owned(),
+            ));
+            rest = &rest[4 + size..];
+        }
+        assert!(rest.is_empty(), "the fields end where the message ends");
+        Admin {
+            command: payload[2],
+            fields,
+        }
+    }
+
+    /// The answer of a server that takes the command, a login with a session
+    /// token in it, or that refuses it with `code`.
+    fn answer(&self, code: u8) -> Vec<u8> {
+        let mut body = vec![0u8; 16];
+        body[1] = code;
+        if code == 0 && self.command == LOGIN {
+            body[3] = 2;
+            body.extend_from_slice(&[0, 0, 0, 6, 5]);
+            body.extend_from_slice(b"token");
+            body.extend_from_slice(&[0, 0, 0, 5, 6]);
+            body.extend_from_slice(&3600u32.to_be_bytes());
+        }
+        let mut out = vec![2, 2];
+        out.extend_from_slice(&(body.len() as u64).to_be_bytes()[2..8]);
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
 #[derive(Default)]
 struct Script {
     /// The answers to the next commands, in order.
@@ -333,6 +387,10 @@ struct Script {
     compressed: bool,
     /// The requests that came compressed.
     came_compressed: usize,
+    /// The admin commands received, in order.
+    admins: Vec<Admin>,
+    /// The result codes the next session tokens are refused with, in order.
+    refused_sessions: VecDeque<u8>,
 }
 
 /// Sends an answer piece by piece. `false` when the client is gone.
@@ -474,6 +532,22 @@ impl Fake {
                         if proto[1] == 4 {
                             (proto, payload) = inflated(&payload);
                             script.lock().unwrap().came_compressed += 1;
+                        }
+                        if proto[1] == 2 {
+                            let answer = {
+                                let mut script = script.lock().unwrap();
+                                let admin = Admin::read(&payload);
+                                let refused = (admin.command == AUTHENTICATE)
+                                    .then(|| script.refused_sessions.pop_front())
+                                    .flatten();
+                                let answer = admin.answer(refused.unwrap_or(0));
+                                script.admins.push(admin);
+                                answer
+                            };
+                            if sock.write_all(&answer).await.is_err() {
+                                return;
+                            }
+                            continue;
                         }
                         let info_pieces = if proto[1] == 1 {
                             script.lock().unwrap().info_pieces.pop_front()
@@ -783,6 +857,17 @@ impl Fake {
         let mut script = self.script.lock().unwrap();
         script.batches.clear();
         script.batch_rows.clear();
+    }
+
+    /// The admin commands received since this was last asked, in order.
+    pub(super) fn take_admins(&self) -> Vec<Admin> {
+        std::mem::take(&mut self.script.lock().unwrap().admins)
+    }
+
+    /// Refuses the next session token with this result code.
+    pub(super) fn refuse_session(&self, code: u8) -> &Self {
+        self.script.lock().unwrap().refused_sessions.push_back(code);
+        self
     }
 
     pub(super) fn accepted(&self) -> usize {

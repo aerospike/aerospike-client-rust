@@ -291,8 +291,7 @@ struct SharedQueue {
     recovering: AtomicUsize,
     host: Host,
     policy: ClientPolicy,
-    /// The client's one password hash, read at each login: a changed
-    /// password is used from the next connection on.
+    /// The client's login, read each time so that a changed password is used.
     password_hash: PasswordHash,
     /// Latest session token produced by a successful LOGIN against this
     /// host. Subsequent connections in the same pool authenticate via

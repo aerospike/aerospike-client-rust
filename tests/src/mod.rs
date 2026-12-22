@@ -67,6 +67,8 @@ mod retry_steps;
 #[cfg(feature = "rt-tokio")]
 mod error_steps;
 #[cfg(feature = "rt-tokio")]
+mod login_test;
+#[cfg(feature = "rt-tokio")]
 mod version_steps;
 #[cfg(feature = "rt-tokio")]
 mod txn_steps;
