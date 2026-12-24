@@ -193,20 +193,36 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
+// A build with the `fips` feature hashes and signs on the FIPS module, whether
+// or not FIPS mode is on. `aws-lc-rs` has the API of `ring`.
+#[cfg(feature = "fips")]
+use aws_lc_rs::{digest, hmac};
+#[cfg(not(feature = "fips"))]
+use ring::{digest, hmac};
+
 pub(crate) fn sha256(bytes: &[u8]) -> Vec<u8> {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .to_vec()
+    digest::digest(&digest::SHA256, bytes).as_ref().to_vec()
 }
 
 fn hmac(key: &[u8], data: &str) -> Vec<u8> {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
-    ring::hmac::sign(&key, data.as_bytes()).as_ref().to_vec()
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&key, data.as_bytes()).as_ref().to_vec()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Known answers: SHA-256 of the empty input, and HMAC-SHA-256 test case
+    /// 2 of RFC 4231. They hold on `ring` and, with `fips`, on the FIPS module.
+    #[test]
+    fn hashing_and_signing_give_the_published_answers() {
+        assert_eq!(hex(&sha256(b"")), EMPTY_HASH);
+        assert_eq!(
+            hex(&hmac(b"Jefe", "what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 
     const SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
     const EMPTY_HASH: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

@@ -801,6 +801,14 @@ impl Default for ClientPolicy {
 
 impl ClientPolicy {
     pub(crate) fn validate(&self) -> Result<()> {
+        // Before the password is hashed: FIPS mode runs no bcrypt.
+        let fips = crate::fips::is_enabled();
+        crate::fips::check_auth_mode(fips, &self.auth_mode)?;
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &self.tls_policy {
+            crate::fips::check_fips_tls_config(fips, &tls.config)?;
+        }
+
         // Reported here so that the pools and nodes, which hash the same
         // password later, never meet a password bcrypt refuses.
         self.hashed_pass()?;

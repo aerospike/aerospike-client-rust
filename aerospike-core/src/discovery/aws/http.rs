@@ -152,15 +152,22 @@ impl From<std::io::Error> for HttpError {
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
+// A build with the `fips` feature reaches the endpoints on the FIPS provider,
+// whether or not FIPS mode is on: two providers are compiled in, and rustls
+// picks neither by itself.
 static TLS_CONFIG: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
     let roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.into(),
     };
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    #[cfg(feature = "fips")]
+    let builder = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::default_fips_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the FIPS provider supports its default TLS versions");
+    #[cfg(not(feature = "fips"))]
+    let builder = ClientConfig::builder();
+    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
 });
 
 /// The time left before `deadline`.
@@ -516,6 +523,12 @@ pub(crate) mod stub {
 mod tests {
     use super::stub::{ok, StubHttpServer};
     use super::*;
+
+    #[cfg(feature = "fips")]
+    #[test]
+    fn a_build_with_the_fips_feature_reaches_the_endpoints_over_fips_tls() {
+        assert!(TLS_CONFIG.fips(), "the TLS config of the AWS endpoints is not FIPS");
+    }
 
     #[test]
     fn url_parsing() {

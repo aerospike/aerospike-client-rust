@@ -3466,6 +3466,7 @@ impl Client {
         password: &str,
         roles: &[&str],
     ) -> Result<()> {
+        crate::fips::check_password_hashing(crate::fips::is_enabled())?;
         let cluster = self.cluster.clone();
         AdminCommand::create_user(policy, &cluster, user, password, roles).await
     }
@@ -3512,7 +3513,7 @@ impl Client {
         roles: &[&str],
     ) -> Result<()> {
         let cluster = self.cluster.clone();
-        AdminCommand::create_user(policy, &cluster, user, "nopassword", roles).await
+        AdminCommand::create_pki_user(policy, &cluster, user, roles).await
     }
 
     /// Removes a user from the cluster.
@@ -3589,6 +3590,7 @@ impl Client {
         user: &str,
         password: &str,
     ) -> Result<()> {
+        crate::fips::check_password_hashing(crate::fips::is_enabled())?;
         let cluster = self.cluster.clone();
         let auth_mode = self.cluster.client_policy().auth_mode;
         match auth_mode {

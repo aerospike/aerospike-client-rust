@@ -293,6 +293,56 @@ Under TLS 1.3 a server checks the client's certificate after the client's handsh
 aerospike = { version = "...", features = ["tls"] }
 ```
 
+#### FIPS 140-3 mode
+
+FIPS mode is off by default. It is turned on once, for the whole process, and stays on until the process exits.
+
+The `fips` feature and FIPS mode are two things. The feature compiles the FIPS crypto module into the binary and refuses nothing. `aerospike::fips::enable()` puts the process in FIPS mode, and only then does the client refuse what is listed below.
+
+1. Install CMake, Go and a C compiler. The FIPS crypto module (AWS-LC) is compiled from source.
+2. Enable the `fips` feature:
+
+   ```toml
+   [dependencies]
+   aerospike = { version = "...", features = ["fips"] }
+   ```
+
+3. Call `aerospike::fips::enable()` as the first line of `main`.
+4. After that call, build the TLS config and create the client. Log in with `AuthMode::Pki` or `AuthMode::External`.
+
+```rust
+// First line of main.
+aerospike::fips::enable()?;
+
+// The TLS config is built the same way as above. It is a FIPS config
+// because `enable()` was called first.
+let mut policy = ClientPolicy::default();
+policy.auth_mode = AuthMode::Pki;
+policy.tls_policy = Some(TlsPolicy::new(tls_config_with_client_auth(
+    "/path/to/ca-cert.pem",
+    "/path/to/client-cert.pem",
+    "/path/to/client-key.pem",
+)));
+
+let client = Client::new(&policy, "tls-cluster.example.com:4333").await?;
+```
+
+In FIPS mode the client refuses anything that needs bcrypt, which is not FIPS-approved, and any TLS that is not FIPS:
+
+- Creating a client with `AuthMode::Internal` fails with `ResultCode::SecuritySchemeNotSupported`.
+- `create_user` and `change_password` fail with the same code. `create_pki_user` works.
+- Creating a client with a TLS config that is not on a FIPS crypto provider fails.
+- A client with no `tls_policy` is allowed: FIPS mode does not turn TLS on.
+
+AWS seed discovery (the `discovery-aws` feature) does not wait for `enable()`: in a build with the `fips` feature its TLS connections and its request signing always run on the FIPS module.
+
+Do not:
+
+- Install another `rustls` crypto provider before `enable()`: `enable()` then returns an error.
+- Build a TLS config or create a client before `enable()`.
+- Enable the `fips` feature and leave `enable()` out: `rustls::ClientConfig::builder()` then panics, unless you install a `rustls` crypto provider yourself.
+- Try to turn FIPS mode off in a running process. Remove the `enable()` call and restart.
+
 ### CRUD operations
 
 ```rust

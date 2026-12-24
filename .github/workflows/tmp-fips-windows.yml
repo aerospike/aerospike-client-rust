@@ -1,0 +1,261 @@
+# TEMPORARY, not for merge: does the client build and pass its tests on
+# Windows, with the `fips` feature and without it? It runs on the self-hosted
+# Windows runner. The fips job also starts an Enterprise server and logs in
+# with a client certificate, as fips.yml does on Linux: the shared
+# setup-aerospike-server action starts the server and makes its certificates.
+# The runner's Docker engine is on its paired Linux VM. The permanent FIPS job
+# is fips.yml, on Linux.
+
+name: TEMP fips build on Windows
+
+# Runs on each push to the ticket branch. workflow_dispatch works only for a
+# workflow that is on the default branch, which this one never is.
+on:
+  push:
+    branches:
+      - CLIENT-6334-fips-comply
+  workflow_dispatch:
+
+permissions:
+  id-token: write  # JFrog OIDC login
+  contents: read
+
+# One run at a time: the runner and the server container name are shared.
+concurrency:
+  group: tmp-fips-windows
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # The MSRV, for this workflow only: the runner's default toolchain is left alone.
+  RUSTUP_TOOLCHAIN: "1.87"
+  SERVER_TAG: "8.2.0.0"
+  # The action names the one node `<prefix>-1`.
+  SERVER_CONTAINER: fips-windows-1
+
+jobs:
+  build:
+    name: windows / ${{ matrix.mode }}
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [default, fips]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      # A self-hosted runner keeps what was installed before, so each tool is
+      # installed only when it is missing.
+      - name: Install Rust 1.87 (MSRV)
+        run: |
+          $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+          if (-not (Test-Path (Join-Path $cargoBin 'rustup.exe'))) {
+            $installer = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile $installer
+            & $installer -y --default-toolchain none --profile minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $cargoBin >> $env:GITHUB_PATH
+          & (Join-Path $cargoBin 'rustup.exe') toolchain install 1.87 --profile minimal
+
+      # Rust links with the MSVC linker.
+      - name: Install the MSVC build tools
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $found = if (Test-Path $vswhere) {
+            & $vswhere -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          }
+          if ($found) { Write-Host "MSVC build tools: $found"; exit 0 }
+          choco install visualstudio2022buildtools --yes --no-progress `
+            --package-parameters "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive"
+
+      # The AWS-LC FIPS module is built from source with CMake, Go, NASM and Ninja.
+      - name: Install CMake, Go, NASM and Ninja (fips)
+        if: ${{ matrix.mode == 'fips' }}
+        run: |
+          $tools = [ordered]@{
+            cmake = @{ package = 'cmake';  dir = 'C:\Program Files\CMake\bin' }
+            go    = @{ package = 'golang'; dir = 'C:\Program Files\Go\bin' }
+            nasm  = @{ package = 'nasm';   dir = 'C:\Program Files\NASM' }
+            ninja = @{ package = 'ninja';  dir = $null }
+          }
+          foreach ($name in $tools.Keys) {
+            $tool = $tools[$name]
+            if ($tool.dir) { $env:Path = "$($tool.dir);$env:Path" }
+            if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+              choco install $tool.package --yes --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            if ($tool.dir) { $tool.dir >> $env:GITHUB_PATH }
+          }
+
+      - name: Show the tool versions
+        run: |
+          rustc --version
+          cargo --version
+          if ('${{ matrix.mode }}' -eq 'fips') {
+            cmake --version
+            go version
+            nasm -v
+            ninja --version
+          }
+
+      - name: Build (default features)
+        if: ${{ matrix.mode == 'default' }}
+        run: cargo build --no-default-features --features async,serialization,rt-tokio,tls,dynamic-config
+
+      - name: Unit tests (default features)
+        if: ${{ matrix.mode == 'default' && !cancelled() }}
+        run: cargo test -p aerospike-core --lib --no-default-features --features serialization,rt-tokio,tls,dynamic-config
+
+      - name: Build (fips)
+        if: ${{ matrix.mode == 'fips' }}
+        run: cargo build --no-default-features --features async,serialization,rt-tokio,tls,fips
+
+      - name: Unit tests of FIPS mode and AWS discovery (fips)
+        if: ${{ matrix.mode == 'fips' && !cancelled() }}
+        run: cargo test -p aerospike-core --lib --no-default-features --features serialization,rt-tokio,tls,discovery-aws,fips -- fips::tests discovery::aws
+
+      # A file, so that the name the server config gives the feature key is
+      # known. Its path has forward slashes: the action takes its basename in bash.
+      - name: Write the features file (fips)
+        if: ${{ matrix.mode == 'fips' }}
+        id: features
+        shell: bash
+        env:
+          FEATURES_CONF: ${{ secrets.AEROSPIKE_SERVER_FEATURES_CONF }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${FEATURES_CONF}" ]]; then
+            echo "::error::AEROSPIKE_SERVER_FEATURES_CONF is required to run the FIPS tests."
+            exit 1
+          fi
+          file="$(cygpath -m "${RUNNER_TEMP}")/features.conf"
+          printf '%s' "${FEATURES_CONF}" > "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          # A server left by a cancelled run would take the name.
+          docker rm -f "${SERVER_CONTAINER}" >/dev/null 2>&1 || true
+
+      # The config is given in full because the action's TLS template sets
+      # tls-authenticate-client false, which rules out a PKI login.
+      - name: Set up Aerospike Database (TLS, security, client certificates) (fips)
+        if: ${{ matrix.mode == 'fips' }}
+        id: aerospike
+        uses: aerospike/shared-workflows/.github/actions/setup-aerospike-server@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+        with:
+          server-tag: ${{ env.SERVER_TAG }}
+          container-name-prefix: fips-windows
+          network-name: fips-windows-net
+          enable-tls: "true"
+          enable-security: "true"
+          startup-timeout: "60"
+          features-file: ${{ steps.features.outputs.file }}
+          config-content: |
+            service {
+                feature-key-file /etc/aerospike-custom/features.conf
+                cluster-name docker
+                proto-fd-max 15000
+            }
+
+            logging {
+                console {
+                    context any info
+                }
+            }
+
+            security {
+            }
+
+            network {
+                tls aerospike-tls {
+                    cert-file /etc/aerospike/tls/server.crt
+                    key-file  /etc/aerospike/tls/server.key
+                    ca-file   /etc/aerospike/tls/ca.crt
+                }
+                service {
+                    address any
+                    port 3000
+                    tls-port 4333
+                    tls-authenticate-client any
+                    tls-name aerospike-tls
+                }
+                heartbeat {
+                    mode mesh
+                    port 3002
+                }
+                fabric {
+                    port 3001
+                }
+            }
+
+            namespace test {
+                replication-factor 1
+                storage-engine memory {
+                    data-size 1G
+                }
+            }
+          oidc-provider: ${{ vars.OIDC_PROVIDER_NAME }}
+          oidc-audience: ${{ vars.OIDC_AUDIENCE }}
+
+      # The common name of a client certificate is the user it logs in as:
+      # `admin`, which every server starts with, and `fips-user`, which the
+      # test creates. Both are signed by the CA the action made. FIPS_DIR is
+      # that directory as a Windows path, for the tests.
+      - name: Sign the client certificates of admin and fips-user (fips)
+        if: ${{ matrix.mode == 'fips' }}
+        shell: bash
+        env:
+          TLS_CERT_DIR: ${{ steps.aerospike.outputs.tls-cert-dir }}
+          # Keeps the subject from being read as a path.
+          MSYS_NO_PATHCONV: 1
+        run: |
+          set -euo pipefail
+          cd "${TLS_CERT_DIR}"
+          printf 'basicConstraints = CA:FALSE\nextendedKeyUsage = clientAuth\n' > client.ext
+          for user in admin fips-user; do
+            openssl req -newkey rsa:2048 -nodes -keyout "$user.key" -out "$user.csr" -subj "/CN=$user"
+            openssl x509 -req -in "$user.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
+              -out "$user.crt" -days 365 -extfile client.ext
+          done
+          rm -f ./*.csr ./*.srl client.ext
+          echo "FIPS_DIR=$(cygpath -m "$PWD")" >> "$GITHUB_ENV"
+
+      # The server is on the machine of the Docker engine.
+      - name: Resolve the server host (fips)
+        if: ${{ matrix.mode == 'fips' }}
+        run: |
+          $serverHost = if ($env:DOCKER_HOST) { $env:DOCKER_HOST -replace '^tcp://', '' -replace ':\d+$', '' } else { '127.0.0.1' }
+          "FIPS_HOST=$serverHost" >> $env:GITHUB_ENV
+
+      # The whole of tests/fips.rs. The server tests fail without FIPS_DIR: they never skip.
+      - name: FIPS mode tests, PKI login included (fips)
+        if: ${{ matrix.mode == 'fips' && !cancelled() }}
+        env:
+          FIPS_NAME: aerospike-tls
+          FIPS_PORT: ${{ steps.aerospike.outputs.tls-service-ports }}
+          FIPS_NAMESPACE: test
+        run: cargo test --test fips --no-default-features --features async,serialization,rt-tokio,tls,fips -- --nocapture --test-threads 1
+
+      - name: Server log and removal (fips)
+        if: ${{ matrix.mode == 'fips' && always() }}
+        run: |
+          docker logs --tail 50 $env:SERVER_CONTAINER
+          docker rm -f $env:SERVER_CONTAINER 2>$null
+          docker network rm fips-windows-net 2>$null
+          exit 0
+
+      # Fails unless the linked AWS-LC reports itself as the FIPS module.
+      - name: Record the AWS-LC version in the run summary
+        if: ${{ matrix.mode == 'fips' && !cancelled() }}
+        run: |
+          $output = cargo test -p aerospike-core --lib --no-default-features --features serialization,rt-tokio,tls,discovery-aws,fips -- --exact fips::tests::the_aws_lc_library_linked_with_the_fips_feature_is_its_fips_module --nocapture
+          if ($LASTEXITCODE -ne 0) { $output; exit $LASTEXITCODE }
+          $version = $output | Select-String -Pattern '^AWS-LC version: ' | Select-Object -First 1
+          if (-not $version) { Write-Error 'the test did not print the AWS-LC version'; exit 1 }
+          "### FIPS 140-3 mode on $($env:RUNNER_OS): $($version.Line)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

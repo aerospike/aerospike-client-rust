@@ -640,6 +640,28 @@ impl AdminCommand {
         password: &str,
         roles: &[&str],
     ) -> Result<()> {
+        let hash = AdminCommand::hash_password(password)?;
+        AdminCommand::create_user_with_hash(policy, cluster, user, &hash, roles).await
+    }
+
+    /// A PKI user logs in with a certificate, so the server is given the
+    /// same placeholder hash for each: no bcrypt runs, in any mode.
+    pub(crate) async fn create_pki_user(
+        policy: &AdminPolicy,
+        cluster: &Cluster,
+        user: &str,
+        roles: &[&str],
+    ) -> Result<()> {
+        AdminCommand::create_user_with_hash(policy, cluster, user, NO_PASSWORD_HASH, roles).await
+    }
+
+    async fn create_user_with_hash(
+        policy: &AdminPolicy,
+        cluster: &Cluster,
+        user: &str,
+        hash: &str,
+        roles: &[&str],
+    ) -> Result<()> {
         let node = cluster.get_random_node()?;
         let mut conn = AdminCommand::get_paced_connection(&node).await?;
 
@@ -647,7 +669,7 @@ impl AdminCommand {
         conn.buffer.reset_offset();
         AdminCommand::write_header(&mut conn, CREATE_USER, 3)?;
         AdminCommand::write_field_str(&mut conn, USER, user)?;
-        AdminCommand::write_field_str(&mut conn, PASSWORD, &AdminCommand::hash_password(password)?)?;
+        AdminCommand::write_field_str(&mut conn, PASSWORD, hash)?;
         AdminCommand::write_roles(&mut conn, roles)?;
 
         AdminCommand::execute(policy, conn).await
@@ -1172,9 +1194,18 @@ const PASSWORD_SALT: [u8; 16] = [
 /// bcrypt cost (2^10 rounds), fixed by the server-side format.
 const PASSWORD_HASH_COST: u32 = 10;
 
+/// The hash of `"nopassword"`, which a PKI user is created with.
+const NO_PASSWORD_HASH: &str = "$2a$10$7EqJtq98hPqEX7fNZaFWoOePA2sZy..tlOF99W2N0g5KZ3dLaw8WO";
+
 #[cfg(test)]
 mod tests {
-    use super::AdminCommand;
+    use super::{AdminCommand, NO_PASSWORD_HASH};
+
+    /// A PKI user is created with this hash and no bcrypt, in every mode.
+    #[test]
+    fn the_hash_a_pki_user_is_created_with_is_the_bcrypt_hash_of_nopassword() {
+        assert_eq!(NO_PASSWORD_HASH, AdminCommand::hash_password("nopassword").unwrap());
+    }
 
     /// Known answers produced by the previous hasher (`pwhash 1.0`) with the
     /// same salt, cost and `$2a$` variant; the server stores exactly these.
