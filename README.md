@@ -343,6 +343,42 @@ Do not:
 - Enable the `fips` feature and leave `enable()` out: `rustls::ClientConfig::builder()` then panics, unless you install a `rustls` crypto provider yourself.
 - Try to turn FIPS mode off in a running process. Remove the `enable()` call and restart.
 
+##### Turning FIPS mode off
+
+You can't switch FIPS mode off while the app is running. There is no `disable()`. You change the app, then restart it.
+
+Pick the case that fits you:
+
+**You don't need FIPS at all any more**
+
+1. Delete the `aerospike::fips::enable()` call.
+2. Take `fips` out of the feature list in `Cargo.toml`.
+3. Rebuild and restart.
+
+That's it. You are back on the normal client, and the build no longer needs CMake, Go or a C compiler.
+
+**You want one binary that can run with FIPS on or off**
+
+Keep the `fips` feature, and decide once, at the very top of `main`:
+
+```rust
+if fips_wanted {
+    aerospike::fips::enable()?;
+} else {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+```
+
+`fips_wanted` is yours: read it from your own config file or an environment variable.
+
+Don't skip the `else` line. The `fips` feature builds two crypto providers into the binary, and `rustls` won't choose between them for you. `enable()` picks the FIPS one. If you leave `enable()` out and pick nothing, `rustls::ClientConfig::builder()` panics.
+
+**What changes once FIPS mode is off**
+
+- The client stops refusing things. `AuthMode::Internal`, `create_user` and `change_password` work again, and they use bcrypt.
+- Your process is not in FIPS mode. This is true even if you installed the FIPS crypto provider yourself: the provider only covers TLS, and only `enable()` turns the mode on.
+- AWS seed discovery is the one exception. In a build with the `fips` feature it stays on the FIPS module either way.
+
 ### CRUD operations
 
 ```rust
