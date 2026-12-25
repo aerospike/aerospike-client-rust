@@ -18,10 +18,12 @@ use std::sync::Arc;
 
 use hazarc::AtomicArc;
 
+use crate::commands::admin_command::AdminCommand;
 use crate::errors::Result;
 use crate::policy::{AuthMode, ClientPolicy};
 
-/// The hash of the client's password, as a node is given it in a login.
+/// What the client logs in with: the hash of its password, or with external
+/// authentication the password itself.
 ///
 /// A client has one, shared by its cluster, its nodes and their connection
 /// queues. Hashing takes tens of milliseconds, so it is done when the client
@@ -30,18 +32,35 @@ use crate::policy::{AuthMode, ClientPolicy};
 #[derive(Clone)]
 pub struct PasswordHash(Arc<AtomicArc<Option<Login>>>);
 
-/// What a login gives a node for the password: its hash, and with external
-/// authentication the password itself, which the server passes on to the
-/// directory that knows the user.
+/// The credential a login sends, by auth mode: exactly one field is `Some`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Login {
-    pub(crate) hash: String,
-    /// `Some` in the external auth modes only.
+    /// The bcrypt hash of the password, for internal authentication.
+    pub(crate) hash: Option<String>,
+    /// The password itself, for external authentication (LDAP).
     pub(crate) clear: Option<String>,
 }
 
-/// Neither is printed: with internal authentication the hash is the
-/// credential.
+impl Login {
+    /// The login of an auth mode, `None` without a password; only `Internal` runs bcrypt.
+    pub(crate) fn of(auth_mode: &AuthMode) -> Result<Option<Self>> {
+        Ok(match auth_mode {
+            AuthMode::Internal(_, password) => Some(Self {
+                hash: Some(AdminCommand::hash_password(password)?),
+                clear: None,
+            }),
+            AuthMode::External(_, password) | AuthMode::ExternalInsecure(_, password) => {
+                Some(Self {
+                    hash: None,
+                    clear: Some(password.clone()),
+                })
+            }
+            AuthMode::Pki | AuthMode::None => None,
+        })
+    }
+}
+
+/// Not printed: the hash is as much a credential as the password itself.
 impl fmt::Debug for Login {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Login(set)")
@@ -49,30 +68,25 @@ impl fmt::Debug for Login {
 }
 
 impl PasswordHash {
-    /// Hashes the password of the policy; `None` in an auth mode that has
-    /// no password.
+    /// Holds the [`Login`] of the policy's auth mode.
     pub(crate) fn of(policy: &ClientPolicy) -> Result<Self> {
-        Ok(Self::holding(policy.hashed_pass()?, policy))
+        Login::of(&policy.auth_mode).map(Self::holding)
     }
 
-    fn holding(hash: Option<String>, policy: &ClientPolicy) -> Self {
-        let clear = match &policy.auth_mode {
-            AuthMode::External(_, password) | AuthMode::ExternalInsecure(_, password) => Some(password.clone()),
-            _ => None,
-        };
-        Self(Arc::new(AtomicArc::from(hash.map(|hash| Login { hash, clear }))))
+    fn holding(login: Option<Login>) -> Self {
+        Self(Arc::new(AtomicArc::from(login)))
     }
 
     /// As [`of`](Self::of) for a node or a pool a test makes with no
-    /// cluster. `ClientPolicy::validate` has proved the password hashable.
+    /// cluster. A password bcrypt refuses gives no login.
     #[cfg(test)]
     pub(crate) fn of_tested(policy: &ClientPolicy) -> Self {
-        Self::holding(policy.hashed_pass().ok().flatten(), policy)
+        Self::holding(Login::of(&policy.auth_mode).ok().flatten())
     }
 
-    /// The hash to log in with now.
+    /// The hash to log in with now, `None` when the login has no hash.
     pub(crate) fn get(&self) -> Option<String> {
-        self.login().map(|login| login.hash)
+        self.login().and_then(|login| login.hash)
     }
 
     /// What to log in with now.
@@ -80,23 +94,34 @@ impl PasswordHash {
         (*self.0.load().clone()).clone()
     }
 
-    /// Takes a new password with the hash the caller has made of it, and
-    /// the password itself where the login sends it. One
-    /// hash takes tens of milliseconds, and the command that changed the
-    /// password has sent this one to the server.
+    /// Takes a new password, in the form the login sends it. The caller has
+    /// the hash already: one takes tens of milliseconds, and the command that
+    /// changed the password has sent this one to the server. A client that
+    /// was closed stays without a login.
     pub(crate) fn take(&self, password: &str, hash: String) {
-        let clear = self.login().and_then(|login| login.clear).map(|_| password.to_owned());
-        self.0.store(Arc::new(Some(Login { hash, clear })));
+        let Some(login) = self.login() else { return };
+        let login = if login.clear.is_some() {
+            Login {
+                hash: None,
+                clear: Some(password.to_owned()),
+            }
+        } else {
+            Login {
+                hash: Some(hash),
+                clear: None,
+            }
+        };
+        self.0.store(Arc::new(Some(login)));
     }
 
-    /// Forgets the hash, when the client is closed.
+    /// Forgets the login, when the client is closed.
     pub(crate) fn clear(&self) {
         self.0.store(Arc::new(None));
     }
 }
 
-/// For internal authentication the hash is the credential, so it is not
-/// printed with the node or the queue that holds it.
+/// The login is a credential, so it is not printed with the node or the queue
+/// that holds it.
 impl fmt::Debug for PasswordHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if self.0.load().is_some() { "PasswordHash(set)" } else { "PasswordHash(none)" })

@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commands::admin_command::AdminCommand;
 #[cfg(feature = "dynamic-config")]
 use crate::config::{AddressTranslatorFactory, DiscoveryRegistry, SeedCandidateProviderFactory};
 use crate::discovery::{
@@ -801,9 +800,6 @@ impl Default for ClientPolicy {
 
 impl ClientPolicy {
     pub(crate) fn validate(&self) -> Result<()> {
-        // Reported here so that the pools and nodes, which hash the same
-        // password later, never meet a password bcrypt refuses.
-        self.hashed_pass()?;
         if self.max_conns_per_node == 0 {
             return Err(Error::invalid_argument(
                 "ClientPolicy.max_conns_per_node is 0: a node allowed no connection can run no \
@@ -1107,21 +1103,6 @@ impl ClientPolicy {
     /// Set username and password to use when authenticating to the cluster.
     pub fn set_auth_mode(&mut self, auth_mode: AuthMode) {
         self.auth_mode = auth_mode;
-    }
-
-    /// The bcrypt hash of the password the auth mode carries, `None` for the
-    /// modes without one. [`validate`](Self::validate) checks that the hash
-    /// can be computed, so a password bcrypt refuses is reported when the
-    /// client is built rather than at the first connection.
-    pub(crate) fn hashed_pass(&self) -> Result<Option<String>> {
-        match self.auth_mode {
-            AuthMode::External(_, ref password)
-            | AuthMode::ExternalInsecure(_, ref password)
-            | AuthMode::Internal(_, ref password) => {
-                Ok(Some(AdminCommand::hash_password(password)?))
-            }
-            _ => Ok(None),
-        }
     }
 
     #[cfg(feature = "tls")]
@@ -1515,22 +1496,11 @@ mod tests {
     }
 
     #[test]
-    fn external_insecure_uses_same_credentials_as_external() {
-        // Both external modes hash the password for the CREDENTIAL field;
-        // the login exchange itself is identical (USER + bcrypt CREDENTIAL +
-        // CLEAR_PASSWORD) — only the TLS requirement differs.
-        let external = ClientPolicy {
-            auth_mode: AuthMode::External("user".into(), "pass".into()),
-            ..ClientPolicy::default()
-        };
-        let insecure = ClientPolicy {
+    fn the_application_id_of_an_external_insecure_login_is_its_user() {
+        let policy = ClientPolicy {
             auth_mode: AuthMode::ExternalInsecure("user".into(), "pass".into()),
             ..ClientPolicy::default()
         };
-        let hashed = insecure.hashed_pass().unwrap();
-        assert!(hashed.is_some());
-        assert_eq!(external.hashed_pass().unwrap(), hashed);
-        // The user name is reported as the application id for both modes.
-        assert_eq!(insecure.application_id(), "user");
+        assert_eq!(policy.application_id(), "user");
     }
 }
