@@ -165,10 +165,23 @@ jobs:
       - name: Record the AWS-LC version in the run summary
         run: |
           set -euo pipefail
-          version="$(cargo test -p aerospike-core --lib --no-default-features \
+          mkdir -p target/fips
+          log=target/fips/aws-lc.log
+          # The test writes to a file and runs to its end before the file is
+          # read: reading from a pipe can close it while the test still writes.
+          if ! cargo test -p aerospike-core --lib --no-default-features \
             --features serialization,rt-tokio,tls,discovery-aws,fips -- \
             --exact fips::tests::the_aws_lc_library_linked_with_the_fips_feature_is_its_fips_module \
-            --nocapture | grep -m1 '^AWS-LC version: ')"
+            --nocapture > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          version="$(sed -n '/^AWS-LC version: /{p;q;}' "$log")"
+          if [[ -z "$version" ]]; then
+            cat "$log"
+            echo "::error::The test did not print the AWS-LC version."
+            exit 1
+          fi
           echo "### FIPS 140-3 mode on ${RUNNER_OS}: ${version}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the test log

@@ -121,6 +121,22 @@ async fn pki_client(dir: &str, user: &str) -> Result<Client, Error> {
     Client::new(&policy, &seed()).await
 }
 
+/// Waits until the server reports `user` with exactly `roles`. The server
+/// answers a create before the user and its roles are readable, so the tests
+/// act on the user only from here on.
+async fn wait_for_user(admin: &Client, user: &str, roles: &[&str]) {
+    let policy = AdminPolicy::default();
+    let mut seen = admin.query_users(&policy, Some(user)).await;
+    for _ in 0..50 {
+        if seen.as_ref().is_ok_and(|users| users.len() == 1 && users[0].roles == roles) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seen = admin.query_users(&policy, Some(user)).await;
+    }
+    panic!("the server never reported user {user} with roles {roles:?}; last answer: {seen:?}");
+}
+
 #[test]
 fn enabling_fips_mode_makes_the_plain_rustls_builder_give_a_fips_config() {
     enable_fips();
@@ -214,18 +230,7 @@ fn a_pki_user_logs_in_over_fips_tls_and_reads_back_what_it_writes() {
             .create_pki_user(&admin_policy, PKI_USER, &["read-write"])
             .await
             .expect("create the PKI user");
-        // The server answers the create before the user is readable.
-        let mut users = admin.query_users(&admin_policy, Some(PKI_USER)).await;
-        for _ in 0..50 {
-            if users.is_ok() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            users = admin.query_users(&admin_policy, Some(PKI_USER)).await;
-        }
-        let users = users.expect("query the PKI user");
-        assert_eq!(users.len(), 1, "{users:?}");
-        assert_eq!(users[0].roles, vec!["read-write".to_string()]);
+        wait_for_user(&admin, PKI_USER, &["read-write"]).await;
         admin.close().await.expect("close");
 
         let client = pki_client(&dir, PKI_USER).await.expect("PKI login of the new user");
