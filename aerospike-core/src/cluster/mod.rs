@@ -3463,6 +3463,54 @@ mod tend_tests {
         assert_eq!(node.password_hashes(), vec![cluster.hashed_pass(); 5]);
     }
 
+    /// Making a client runs bcrypt once with `Internal`, whose logins send the
+    /// hash, and never with the other auth modes (CLIENT-6329). The client then
+    /// holds what its logins send: the hash, the password itself, or nothing.
+    #[aerospike_macro::test]
+    async fn only_an_internal_client_hashes_its_password_when_it_is_made() {
+        use crate::AuthMode;
+
+        let hashes = || crate::commands::admin_command::PASSWORD_HASHES.with(std::cell::Cell::get);
+        let hash = Login {
+            hash: Some(AdminCommand::hash_password("password").unwrap()),
+            clear: None,
+        };
+        let password = Login {
+            hash: None,
+            clear: Some("password".into()),
+        };
+        for (auth_mode, hashed, login) in [
+            (AuthMode::Internal("ann".into(), "password".into()), 1, Some(hash)),
+            (AuthMode::ExternalInsecure("ann".into(), "password".into()), 0, Some(password.clone())),
+            // These two are refused without TLS.
+            #[cfg(feature = "tls")]
+            (AuthMode::External("ann".into(), "password".into()), 0, Some(password)),
+            #[cfg(feature = "tls")]
+            (AuthMode::Pki, 0, None),
+        ] {
+            let name = format!("{auth_mode:?}");
+            let policy = ClientPolicy {
+                auth_mode,
+                #[cfg(feature = "tls")]
+                tls_policy: Some(crate::policy::TlsPolicy::new(
+                    tokio_rustls::rustls::ClientConfig::builder()
+                        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+                        .with_no_client_auth(),
+                )),
+                // With no seed the client opens without a node.
+                fail_if_not_connected: false,
+                ..ClientPolicy::default()
+            };
+
+            let before = hashes();
+            let client = crate::Client::new(&policy, &Vec::<Host>::new()).await.unwrap();
+
+            assert_eq!(hashes() - before, hashed, "{name}: bcrypt runs to make the client");
+            assert!(client.cluster.login() == login, "{name}: what the client logs in with");
+            client.close().await.unwrap();
+        }
+    }
+
     /// The command that changes a password has hashed it for the server, and
     /// the cluster takes that hash: none is made to keep it.
     #[test]
