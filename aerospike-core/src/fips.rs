@@ -48,6 +48,7 @@ static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// default, so `rustls::ClientConfig::builder()` gives a FIPS config.
 ///
 /// There is no way back: to leave FIPS mode, remove the call and restart.
+/// The first call that succeeds logs it at `info` level.
 ///
 /// # Errors
 ///
@@ -76,7 +77,9 @@ pub fn enable() -> Result<()> {
             ));
         }
     }
-    ENABLED.store(true, std::sync::atomic::Ordering::Release);
+    if !ENABLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        info!("FIPS 140-3 mode is on for this process");
+    }
     Ok(())
 }
 
