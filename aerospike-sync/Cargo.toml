@@ -38,6 +38,7 @@ serialization = ["aerospike-core/serialization"]
 tls = ["aerospike-core/tls"]
 discovery-aws = ["aerospike-core/discovery-aws"]
 lua = ["aerospike-core/lua"]
+fips = ["aerospike-core/fips"]
 
 [package.metadata.docs.rs]
 features = ["rt-tokio", "serialization", "tls", "dynamic-config", "lua"]

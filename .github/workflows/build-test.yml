@@ -547,6 +547,17 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
+  # FIPS 140-3 mode on one Enterprise node: PKI login with the `fips` feature.
+  # A reusable-workflow call cannot read `env`, so the server tag is repeated;
+  # keep it equal to SERVER_VERSION.
+  fips:
+    name: FIPS 140-3 mode
+    uses: ./.github/workflows/fips.yml
+    with:
+      server-container-repo: database-docker-virtual/aerospike-server-enterprise
+      server-tag: "8.2.0.0"
+    secrets: inherit
+
   merge-coverage:
     name: merge-coverage
     runs-on: ubuntu-22.04

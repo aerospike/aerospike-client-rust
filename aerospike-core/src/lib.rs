@@ -237,6 +237,7 @@ mod common;
 pub mod config;
 pub mod discovery;
 pub mod expressions;
+pub mod fips;
 mod flags;
 mod locks;
 #[cfg(feature = "lua")]

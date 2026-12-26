@@ -75,6 +75,9 @@ rt-async-std = ["aerospike-core?/rt-async-std", "aerospike-macro/rt-async-std", 
 tls = ["aerospike-core?/tls", "aerospike-sync?/tls"]
 # The AWS EC2 tag seed candidate provider; needs `tls` (Tokio only).
 discovery-aws = ["aerospike-core?/discovery-aws", "aerospike-sync?/discovery-aws"]
+# The FIPS 140-3 crypto module and `fips::enable`. Off by default: building it
+# needs CMake, Go and a C compiler.
+fips = ["aerospike-core?/fips", "aerospike-sync?/fips"]
 
 [[bench]]
 name = "client_server"
@@ -117,6 +120,12 @@ required-features = ["async", "rt-tokio", "tls"]
 [[test]]
 name = "tls13"
 required-features = ["async", "rt-tokio", "tls"]
+
+# FIPS 140-3 mode, a process-wide switch, so in a test binary of its own.
+# tests/tls/run_fips.sh starts the server its PKI login needs.
+[[test]]
+name = "fips"
+required-features = ["async", "rt-tokio", "tls", "fips"]
 
 [workspace]
 resolver = "3"
