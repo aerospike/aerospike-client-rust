@@ -19,9 +19,9 @@ use crate::src::count_results;
 
 use aerospike::expressions::lists::*;
 use aerospike::expressions::*;
-use aerospike::operations::cdt_context::ctx_map_key;
-use aerospike::operations::exp::{read_exp, ExpReadFlags};
-use aerospike::operations::lists::{ListPolicy, ListReturnType};
+use aerospike::operations::cdt_context::{ctx_list_index_create, ctx_map_key};
+use aerospike::operations::exp::{read_exp, write_exp, ExpReadFlags, ExpWriteFlags};
+use aerospike::operations::lists::{ListOrderType, ListPolicy, ListReturnType};
 use aerospike::query::PartitionFilter;
 use aerospike::*;
 use std::sync::Arc;
@@ -759,6 +759,53 @@ async fn expression_list_join_as_a_filter() {
     )
     .await;
     assert_eq!(count_results(rs).await, 1, "JOIN AS FILTER Test Failed");
+
+    client.close().await.unwrap();
+}
+
+/// A create context inside an expression creates the list that is missing, as it does in an
+/// operation, and pads up to its index when asked to.
+#[aerospike_macro::test]
+async fn expression_list_append_creates_missing_list() {
+    let client = common::client().await;
+    let namespace = common::namespace();
+    let set_name = common::rand_str(10);
+    let wpolicy = WritePolicy::default();
+    let key = as_key!(namespace, &set_name, "create");
+
+    for (index, pad, expected) in [
+        (0, false, as_list!(as_list!(7))),
+        (2, true, as_list!(Value::Nil, Value::Nil, as_list!(7))),
+    ] {
+        common::delete_durably(&client, &wpolicy, &key)
+            .await
+            .unwrap();
+        client
+            .put(&wpolicy, &key, &[as_bin!("l", Value::List(vec![]))])
+            .await
+            .unwrap();
+
+        let exp = append(
+            ListPolicy::default(),
+            int_val(7),
+            list_bin("l"),
+            &[ctx_list_index_create(index, ListOrderType::Unordered, pad)],
+        );
+        client
+            .operate(
+                &wpolicy,
+                &key,
+                &[write_exp("l", exp, ExpWriteFlags::DEFAULT)],
+            )
+            .await
+            .unwrap();
+
+        let rec = client
+            .get(&ReadPolicy::default(), &key, Bins::All)
+            .await
+            .unwrap();
+        assert_eq!(rec.bins["l"], expected, "index {index}, pad {pad}");
+    }
 
     client.close().await.unwrap();
 }

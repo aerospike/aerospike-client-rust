@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+* **Bug Fixes**
+  * [CLIENT-6370] A create context (`ctx_map_key_create`, `ctx_list_index_create`) inside a list or
+    map expression was sent without its create flags, so the expression looked the container up
+    instead of creating it, and failed with `OpNotApplicable` when it was missing. An operation with
+    the same context was not affected.
+
 ## [3.1.0]
 
 Upgrading from 3.0: see the [migration guide](https://github.com/aerospike/aerospike-client-rust/blob/v3/MIGRATION.md#30-to-31).
