@@ -19,6 +19,9 @@ use crate::src::count_results;
 
 use aerospike::expressions::maps::*;
 use aerospike::expressions::*;
+use aerospike::operations::cdt_context::ctx_map_key_create;
+use aerospike::operations::exp::{write_exp, ExpWriteFlags};
+use aerospike::operations::maps::MapOrder;
 use aerospike::query::PartitionFilter;
 use aerospike::*;
 use std::collections::HashMap;
@@ -817,6 +820,67 @@ async fn ordered_map_expression_comparisons() {
                 "{label}: expected a clean FilteredOut evaluation"
             );
         }
+    }
+
+    client.close().await.unwrap();
+}
+
+/// A create context inside an expression creates the maps that are missing, as it does in an
+/// operation, and the map it is looked up in gets the order it names.
+#[aerospike_macro::test]
+async fn expression_map_put_creates_missing_maps() {
+    let client = common::client().await;
+    let namespace = common::namespace();
+    let set_name = common::rand_str(10);
+    let wpolicy = WritePolicy::default();
+    let key = as_key!(namespace, &set_name, "create");
+
+    for order in [MapOrder::KeyOrdered, MapOrder::Unordered] {
+        common::delete_durably(&client, &wpolicy, &key)
+            .await
+            .unwrap();
+        client
+            .put(&wpolicy, &key, &[as_bin!("m", as_map!("a" => 5))])
+            .await
+            .unwrap();
+
+        let exp = put(
+            &MapPolicy::default(),
+            string_val("color"),
+            string_val("red"),
+            map_bin("m"),
+            &[
+                ctx_map_key_create(as_val!("prefs"), MapOrder::KeyOrdered),
+                ctx_map_key_create(as_val!("theme"), order),
+            ],
+        );
+        client
+            .operate(
+                &wpolicy,
+                &key,
+                &[write_exp("m", exp, ExpWriteFlags::DEFAULT)],
+            )
+            .await
+            .unwrap();
+
+        let rec = client
+            .get(&ReadPolicy::default(), &key, Bins::All)
+            .await
+            .unwrap();
+        let m = &rec.bins["m"];
+        assert_eq!(
+            *m,
+            as_map!("a" => 5, "prefs" => as_map!("theme" => as_map!("color" => "red"))),
+            "{order:?}"
+        );
+        let Value::OrderedMap(m) = m else {
+            panic!("{order:?}: the bin's own map changed its order: {m:?}");
+        };
+        assert_eq!(
+            matches!(m[&as_val!("prefs")], Value::SortedMap(_)),
+            matches!(order, MapOrder::KeyOrdered),
+            "{order:?}: {m:?}"
+        );
     }
 
     client.close().await.unwrap();

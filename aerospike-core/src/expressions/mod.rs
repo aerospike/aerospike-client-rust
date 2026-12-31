@@ -316,7 +316,9 @@ impl Expression {
                                     size += pack_array_begin(buf, ctx.len() * 2);
 
                                     for c in ctx {
-                                        size += pack_integer(buf, i64::from(c.id));
+                                        // The create flags go with the id, as in an operation.
+                                        size +=
+                                            pack_integer(buf, i64::from(c.id | u16::from(c.flags)));
                                         if let Some(ref exp) = c.expression {
                                             size += exp.pack_binary(buf)?;
                                         } else {
@@ -2008,6 +2010,9 @@ mod vector_type_tests {
 
 /// Pack CDT context in "flat" format used by path-based operations.
 /// Expression values are written directly (no binary wrapper).
+///
+/// The create flags are left out: a path creates nothing, and server 8.1.2 refuses a path whose
+/// context carries them.
 pub(crate) fn pack_flat_ctx(buf: &mut Option<&mut Buffer>, ctx: &[CdtContext]) -> Result<usize> {
     let mut size = 0;
     size += pack_array_begin(buf, ctx.len() * 2);
@@ -2755,6 +2760,66 @@ mod tests {
         let b64 = expr.base64().unwrap();
         let decoded = from_base64(&b64).unwrap();
         assert_eq!(b64, decoded.base64().unwrap());
+    }
+
+    // Contexts with the id each one packs to: 0x22 is a map key and 0x10 a list index, and the
+    // high bits are the create flags.
+    fn contexts_and_packed_ids() -> [(CdtContext, &'static [u8]); 5] {
+        use crate::operations::cdt_context::{
+            ctx_list_index, ctx_list_index_create, ctx_map_key, ctx_map_key_create,
+        };
+        use crate::operations::lists::ListOrderType;
+        use crate::operations::maps::MapOrder;
+
+        [
+            (ctx_map_key(Value::from("k")), &[0x22]),
+            (
+                ctx_map_key_create(Value::from("k"), MapOrder::KeyOrdered),
+                &[0xcc, 0xa2],
+            ),
+            (ctx_list_index(0), &[0x10]),
+            (
+                ctx_list_index_create(0, ListOrderType::Ordered, false),
+                &[0xcc, 0xd0],
+            ),
+            (
+                ctx_list_index_create(0, ListOrderType::Unordered, true),
+                &[0xcc, 0x90],
+            ),
+        ]
+    }
+
+    #[test]
+    fn module_call_context_keeps_its_create_flags() {
+        for (ctx, id) in contexts_and_packed_ids() {
+            let exp = lists::size(list_bin("b"), std::slice::from_ref(&ctx));
+            let packed = BASE64.decode(exp.base64().unwrap()).unwrap();
+            // [0xff, [id, value], op]
+            let expected = [&[0x93, 0xcc, 0xff, 0x92], id].concat();
+            assert!(
+                packed.windows(expected.len()).any(|w| w == expected),
+                "{ctx:?}: expected {expected:02x?} in {packed:02x?}"
+            );
+        }
+    }
+
+    // Server 8.1.2 answers a create flag in a path with a parameter error.
+    #[test]
+    fn path_context_leaves_out_its_create_flags() {
+        for (ctx, _) in contexts_and_packed_ids() {
+            let id = ctx.id as u8;
+            let ctx = [ctx];
+            let mut buf = Buffer::new(0);
+            buf.resize_buffer(pack_flat_ctx(&mut None, &ctx).unwrap())
+                .unwrap();
+            pack_flat_ctx(&mut Some(&mut buf), &ctx).unwrap();
+            // [id, value]
+            assert!(
+                buf.data_buffer.starts_with(&[0x92, id]),
+                "{ctx:?}: {:02x?}",
+                buf.data_buffer
+            );
+        }
     }
 
     #[test]
