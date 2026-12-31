@@ -97,21 +97,6 @@ impl SessionInfo {
 
 pub struct AdminCommand {}
 
-/// The fields of a login request. It has no `Debug`: two of them are
-/// credentials.
-pub struct LoginFields<'a> {
-    pub(crate) user: Option<&'a str>,
-    pub(crate) hash: Option<&'a str>,
-    /// The password itself, in the external auth modes.
-    pub(crate) clear: Option<&'a str>,
-}
-
-impl LoginFields<'_> {
-    fn count(&self) -> u8 {
-        u8::from(self.user.is_some()) + u8::from(self.hash.is_some()) + u8::from(self.clear.is_some())
-    }
-}
-
 impl AdminCommand {
     pub const fn new() -> Self {
         AdminCommand {}
@@ -466,24 +451,12 @@ impl AdminCommand {
     pub(crate) async fn authenticate(
         conn: &mut Connection,
         auth_mode: &AuthMode,
-        hashed_pass: Option<&Login>,
+        login: Option<&Login>,
     ) -> Result<Option<SessionInfo>> {
         conn.buffer.resize_buffer(1024)?;
         conn.buffer.reset_offset();
-        match AdminCommand::login_fields(auth_mode, hashed_pass)? {
-            None => return Ok(None),
-            Some(fields) => {
-                AdminCommand::write_header(conn, LOGIN, fields.count())?;
-                if let Some(user) = fields.user {
-                    AdminCommand::write_field_str(conn, USER, user)?;
-                }
-                if let Some(hash) = fields.hash {
-                    AdminCommand::write_field_bytes(conn, CREDENTIAL, hash.as_bytes())?;
-                }
-                if let Some(clear) = fields.clear {
-                    AdminCommand::write_field_str(conn, CLEAR_PASSWORD, clear)?;
-                }
-            }
+        if !AdminCommand::write_login(conn, auth_mode, login)? {
+            return Ok(None);
         }
 
         conn.buffer.size_buffer()?;
@@ -711,31 +684,44 @@ impl AdminCommand {
         Ok(())
     }
 
-    /// What a login sends in this auth mode, `None` for a client with no
-    /// authentication. The user is the policy's. The password is the one the
-    /// client logs in with now, which is the policy's only until it is
-    /// changed.
-    pub(crate) fn login_fields<'a>(
-        auth_mode: &'a AuthMode,
-        login: Option<&'a Login>,
-    ) -> Result<Option<LoginFields<'a>>> {
-        fn hash(login: Option<&Login>) -> Result<&str> {
-            login.map(|login| login.hash.as_str()).ok_or_else(|| {
-                Error::client_error("the auth mode needs a password hash and none was computed")
-            })
-        }
-        Ok(match auth_mode {
-            AuthMode::Internal(user, _) => {
-                Some(LoginFields { user: Some(user), hash: Some(hash(login)?), clear: None })
+    /// Writes the login request for the auth mode into the connection's buffer.
+    /// Returns `false` if the mode is `None` and there is no login to send.
+    fn write_login(
+        conn: &mut Connection,
+        auth_mode: &AuthMode,
+        login: Option<&Login>,
+    ) -> Result<bool> {
+        let user = match auth_mode {
+            AuthMode::Internal(user, _)
+            | AuthMode::External(user, _)
+            | AuthMode::ExternalInsecure(user, _) => user,
+            AuthMode::Pki => {
+                AdminCommand::write_header(conn, LOGIN, 0)?;
+                return Ok(true);
             }
-            AuthMode::External(user, password) | AuthMode::ExternalInsecure(user, password) => {
-                // The password beside the hash is the one the hash is of.
-                let clear = login.and_then(|login| login.clear.as_deref()).unwrap_or(password);
-                Some(LoginFields { user: Some(user), hash: Some(hash(login)?), clear: Some(clear) })
+            AuthMode::None => return Ok(false),
+        };
+        let (field, credential) = match login {
+            Some(Login {
+                clear: Some(password),
+                ..
+            }) => (CLEAR_PASSWORD, password),
+            Some(Login {
+                hash: Some(hash), ..
+            }) => (CREDENTIAL, hash),
+            // The client was closed. Do not fall back to the policy's
+            // password: it may have been changed since.
+            _ => {
+                return Err(Error::client_error(
+                    "the auth mode needs a password and the client holds none",
+                ))
             }
-            AuthMode::Pki => Some(LoginFields { user: None, hash: None, clear: None }),
-            AuthMode::None => None,
-        })
+        };
+
+        AdminCommand::write_header(conn, LOGIN, 2)?;
+        AdminCommand::write_field_str(conn, USER, user)?;
+        AdminCommand::write_field_str(conn, field, credential)?;
+        Ok(true)
     }
 
     /// The hash of the password the user has now, which the server asks for
@@ -747,7 +733,9 @@ impl AdminCommand {
     pub(crate) fn old_password_hash(cluster: &Cluster) -> Result<String> {
         match cluster.client_policy().auth_mode {
             AuthMode::Pki => Err(Error::client_error("Can't change PKI user's password")),
-            // None with no user, and none in a client that was closed.
+            // None with no user, none in a client that was closed, and none
+            // with external authentication: the server keeps no password of
+            // such a user and refuses to change it, whatever it is given.
             _ => Ok(cluster.hashed_pass().unwrap_or_default()),
         }
     }
@@ -1174,7 +1162,11 @@ const PASSWORD_HASH_COST: u32 = 10;
 
 #[cfg(test)]
 mod tests {
-    use super::AdminCommand;
+    use std::cell::Cell;
+
+    use super::{AdminCommand, PASSWORD_HASHES};
+    use crate::net::Login;
+    use crate::policy::AuthMode;
 
     /// Known answers produced by the previous hasher (`pwhash 1.0`) with the
     /// same salt, cost and `$2a$` variant; the server stores exactly these.
@@ -1484,19 +1476,122 @@ mod tests {
         assert_eq!(fields[2], (super::WHITELIST, addresses.join(",").into_bytes()));
     }
 
+    /// The fields of the login request a client of this auth mode sends, and
+    /// how many times it ran bcrypt to make them.
+    async fn login_of(auth_mode: AuthMode) -> (Vec<(u8, Vec<u8>)>, usize) {
+        let mut conn = connection().await;
+        let before = PASSWORD_HASHES.with(Cell::get);
+        let login = Login::of(&auth_mode).unwrap();
+        assert!(AdminCommand::write_login(&mut conn, &auth_mode, login.as_ref()).unwrap());
+        (written(&conn), PASSWORD_HASHES.with(Cell::get) - before)
+    }
+
+    /// `Internal`: the server compares the bcrypt hash with the one it
+    /// stores, so the login sends the user and the hash. The password itself
+    /// never leaves the client.
+    #[aerospike_macro::test]
+    async fn internal_login_sends_the_user_and_the_hash_but_not_the_password() {
+        let (fields, hashed) = login_of(AuthMode::Internal("ann".into(), "password".into())).await;
+        let hash = b"$2a$10$7EqJtq98hPqEX7fNZaFWoOqUH6KN8IKy3Yk5Kz..RHGKNAUCoP/LG";
+        assert_eq!(
+            fields,
+            [
+                (super::USER, b"ann".to_vec()),
+                (super::CREDENTIAL, hash.to_vec())
+            ]
+        );
+        assert_eq!(hashed, 1);
+    }
+
+    /// `External` and `ExternalInsecure`: the server passes the password on
+    /// to LDAP and has no use for a hash of it (CLIENT-6329), so the login
+    /// sends the user and the password, and bcrypt does not run. The two
+    /// modes differ in whether they insist on TLS, not in what they send.
+    #[aerospike_macro::test]
+    async fn external_login_sends_the_user_and_the_password_but_no_hash() {
+        for auth_mode in [
+            AuthMode::External("ann".into(), "password".into()),
+            AuthMode::ExternalInsecure("ann".into(), "password".into()),
+        ] {
+            let name = format!("{auth_mode:?}");
+            let (fields, hashed) = login_of(auth_mode).await;
+            assert_eq!(
+                fields,
+                [
+                    (super::USER, b"ann".to_vec()),
+                    (super::CLEAR_PASSWORD, b"password".to_vec())
+                ],
+                "{name}"
+            );
+            assert_eq!(hashed, 0, "{name} runs no bcrypt");
+        }
+    }
+
+    /// `Pki`: the server takes the user from the client's certificate and
+    /// refuses a login that carries a credential, so the login has no field,
+    /// and bcrypt does not run.
+    #[aerospike_macro::test]
+    async fn pki_login_sends_no_field_and_runs_no_bcrypt() {
+        assert_eq!(login_of(AuthMode::Pki).await, (vec![], 0));
+    }
+
+    /// Closing a client logs its user out. Until then a login sends the
+    /// user's current password. From then on it fails with nothing written:
+    /// the policy still has the password the client was made with, and that
+    /// is not sent in its place.
+    #[aerospike_macro::test]
+    async fn a_user_is_logged_out_once_the_client_is_closed() {
+        for auth_mode in [
+            AuthMode::Internal("ann".into(), "first".into()),
+            AuthMode::External("ann".into(), "first".into()),
+            AuthMode::ExternalInsecure("ann".into(), "first".into()),
+        ] {
+            let name = format!("{auth_mode:?}");
+            // With no seed the client opens without a node.
+            let policy = crate::ClientPolicy {
+                auth_mode: auth_mode.clone(),
+                fail_if_not_connected: false,
+                ..crate::ClientPolicy::default()
+            };
+            let cluster = crate::cluster::Cluster::new(policy, &[]).await.unwrap();
+            cluster.update_password("ann", "second").unwrap();
+
+            let mut conn = connection().await;
+            AdminCommand::write_login(&mut conn, &auth_mode, cluster.login().as_ref()).unwrap();
+            let (field, secret) = match auth_mode {
+                AuthMode::Internal(..) => (
+                    super::CREDENTIAL,
+                    AdminCommand::hash_password("second").unwrap(),
+                ),
+                _ => (super::CLEAR_PASSWORD, "second".to_owned()),
+            };
+            assert_eq!(
+                written(&conn)[1],
+                (field, secret.into_bytes()),
+                "{name}: while open"
+            );
+
+            cluster.close().await.unwrap();
+
+            assert!(cluster.login().is_none(), "{name}: the login is forgotten");
+            let mut conn = connection().await;
+            let error = AdminCommand::write_login(&mut conn, &auth_mode, cluster.login().as_ref())
+                .expect_err("a closed client has nothing to log in with");
+            assert!(
+                matches!(error.kind(), crate::ErrorKind::Client),
+                "{name}: {error}"
+            );
+            assert_eq!(conn.buffer.data_offset, 0, "{name}: nothing is written");
+        }
+    }
+
     /// The clear password of an external login is as long as its user made
     /// it, a token of some kilobytes included.
     #[aerospike_macro::test]
     async fn a_login_with_a_long_password_is_written() {
-        let mut conn = connection().await;
         let password = "p".repeat(5000);
-        AdminCommand::write_header(&mut conn, super::LOGIN, 3).unwrap();
-        AdminCommand::write_field_str(&mut conn, super::USER, "ann").unwrap();
-        AdminCommand::write_field_bytes(&mut conn, super::CREDENTIAL, &[7; 60]).unwrap();
-        AdminCommand::write_field_str(&mut conn, super::CLEAR_PASSWORD, &password).unwrap();
-
-        let fields = written(&conn);
-        assert_eq!(fields[2], (super::CLEAR_PASSWORD, password.into_bytes()));
+        let (fields, _) = login_of(AuthMode::External("ann".into(), password.clone())).await;
+        assert_eq!(fields[1], (super::CLEAR_PASSWORD, password.into_bytes()));
     }
 
     /// The admin protocol counts roles and privileges, and measures a role
